@@ -220,8 +220,28 @@ static bool Mounted(void* unit)
     return desc && *(const DWORD*)(desc + kDesc_MountDisplay) != 0;
 }
 
+// Reads a surface file on demand (a tiled DJS2 file stays open while we are on its map).
+class FileReader : public DoubleJump::Reader {
+public:
+    explicit FileReader(HANDLE h) : m_h(h) {}
+    ~FileReader() { CloseHandle(m_h); }
+    bool Read(uint32_t offset, void* dst, uint32_t size)
+    {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = offset;
+        DWORD got = 0;
+        return ReadFile(m_h, dst, size, &got, &ov) && got == size;
+    }
+private:
+    HANDLE m_h;
+};
+
+// Tiles a DJS2 surface keeps inflated: the 3x3 around the player plus slack.
+static const uint32_t kClientMaxTiles = 12;
+
 // The legit-surface data for the map we are on, or NULL (no data = no double jump).
-static const DoubleJump::Surface* SurfaceHere()
+static DoubleJump::Surface* SurfaceHere()
 {
     DWORD map = *(const DWORD*)kMapId;
     if (map != g_surfaceMap) {
@@ -232,19 +252,27 @@ static const DoubleJump::Surface* SurfaceHere()
         HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) {
-            DWORD size = GetFileSize(h, NULL), got = 0;
-            if (size != INVALID_FILE_SIZE && size < 64u * 1024 * 1024) {
-                BYTE* buf = new BYTE[size ? size : 1];
-                if (ReadFile(h, buf, size, &got, NULL) && got == size)
-                    g_surface.Load(buf, size);
-                delete[] buf;
-            }
-            CloseHandle(h);
+            DWORD size = GetFileSize(h, NULL);
+            if (size == INVALID_FILE_SIZE)
+                size = 0;
+            g_surface.Open(new FileReader(h), size, kClientMaxTiles);   // owns h from here
         }
-        Log("map %u: surface data %s (version %u)", map,
-            g_surface.Loaded() ? "loaded" : "absent", g_surface.DataVersion());
+        Log("map %u: surface data %s (%s, version %u)", map,
+            g_surface.Loaded() ? "loaded" : "absent", g_surface.Tiled() ? "tiled" : "flat",
+            g_surface.DataVersion());
     }
     return g_surface.Loaded() ? &g_surface : NULL;
+}
+
+// Keep the tiles around the local player inflated (tiled data only; cheap when
+// the player has not left the centre tile).
+static void FocusSurface(void* mv)
+{
+    DoubleJump::Surface* s = SurfaceHere();
+    if (s && s->Tiled()) {
+        const float* p = (const float*)((BYTE*)mv + kMv_Pos);
+        s->Focus(p[0], p[1]);
+    }
 }
 
 // Ground right under (x, y) starting just above z: legit or not. No ground = not.
@@ -271,7 +299,7 @@ static bool GroundUnder(float x, float y, float z, float* gz)
     return any;
 }
 
-static bool ColumnLegit(const DoubleJump::Surface* s, float x, float y, float z)
+static bool ColumnLegit(DoubleJump::Surface* s, float x, float y, float z)
 {
     float gz;
     if (!GroundUnder(x, y, z, &gz))
@@ -289,6 +317,7 @@ static bool MayAirJump(void* unit, void* mv)
         return false;
     if (!SurfaceHere())
         return false;
+    FocusSurface(mv);                                // tiled data: usually already done at the ground jump
     // Not while flung: a knockback launches harder or faster than a jump/run.
     // (The server tracks knockbacks exactly; this only avoids a predicted jump
     // it would refuse.)
@@ -308,6 +337,10 @@ static int __fastcall LocalJump(void* mv, void* /*edx*/, int arg)
         if (r) {
             g_used = false;                          // a jump from the ground: fresh phase
             g_guard = false;
+            // Inflate the tiles around us now, not at the air jump.
+            void* me = LocalUnit();
+            if (me && (BYTE*)me + kOff_Movement == mv && HasAura(me, g_aura))
+                FocusSurface(mv);
             return r;
         }
         void* me = LocalUnit();
@@ -391,7 +424,7 @@ bool DoubleJump_ClipStep(void* mv, float* dx, float* dy)
         }
         if (*dx == 0.0f && *dy == 0.0f)
             return false;
-        const DoubleJump::Surface* s = SurfaceHere();
+        DoubleJump::Surface* s = SurfaceHere();
         if (!s)
             return false;
         const float* p = (const float*)((BYTE*)mv + kMv_Pos);
