@@ -247,15 +247,34 @@ static const DoubleJump::Surface* SurfaceHere()
 }
 
 // Ground right under (x, y) starting just above z: legit or not. No ground = not.
+// The ground the player would stand on at (x, y): the HIGHEST hit under the
+// whole footprint, not just under the centre. A thin fence or rail carries the
+// body while the centre column still sees the ground beside it, and the server
+// judges the landing by the player's real height - so the client must too.
+static const float kFoot = 0.4f;   // ~ player collision radius
+static bool GroundUnder(float x, float y, float z, float* gz)
+{
+    static const float off[5][2] = { { 0, 0 }, { kFoot, 0 }, { -kFoot, 0 }, { 0, kFoot }, { 0, -kFoot } };
+    bool any = false;
+    for (int i = 0; i < 5; ++i) {
+        float start[3] = { x + off[i][0], y + off[i][1], z + 0.25f };
+        float end[3]   = { start[0], start[1], z - 250.0f };
+        float hit[3]   = { start[0], start[1], end[2] };
+        float frac = 1.0f;
+        if (!pIntersect(start, end, hit, &frac, 0x100111, 0))
+            continue;
+        if (!any || hit[2] > *gz)
+            *gz = hit[2];                            // stock (0x714B60) reads the hit point
+        any = true;
+    }
+    return any;
+}
+
 static bool ColumnLegit(const DoubleJump::Surface* s, float x, float y, float z)
 {
-    float start[3] = { x, y, z + 0.25f };
-    float end[3]   = { x, y, z - 250.0f };
-    float hit[3]   = { 0, 0, 0 };
-    float frac = 1.0f;
-    if (!pIntersect(start, end, hit, &frac, 0x100111, 0))
+    float gz;
+    if (!GroundUnder(x, y, z, &gz))
         return false;
-    float gz = start[2] + frac * (end[2] - start[2]);
     return s->IsLegitGround(x, y, gz);
 }
 
