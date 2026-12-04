@@ -23,6 +23,8 @@
 #include <windows.h>
 #include <stdio.h>
 #include <math.h>
+#include <float.h>
+#include <string.h>
 #include <intrin.h>                                  // _ReturnAddress
 
 #include "playercollide.h"
@@ -2153,6 +2155,8 @@ static bool InstallDetour(DWORD site, const BYTE* sig, size_t siglen, DWORD resu
     return true;
 }
 
+#include "groundforce.inc"
+
 // ==================== client-tweaks attestation (anti-cheat) ================
 //
 // Proves to the server that this DLL is present and collision is enabled, so a
@@ -2366,6 +2370,8 @@ void PlayerCollide_LoadSettings(const char* dir)
 
 void PlayerCollide_Install()
 {
+    InstallGroundForce();
+
     if (!g_enabled)
         return;
     if (!AnyCollisionSpell()) {

@@ -225,9 +225,17 @@ static void MoveTestTick(const DWORD* eye)
 // below (which use x87) are safe.
 // =====================================================================
 static int   g_summonEnabled = 0;
+static int   g_wallPreviewEnabled = 1;
 static int   g_summonArmed   = 0;                   // sigs verified at install
 static void* g_previewModel  = 0;                   // live CM2Model* (0 = none)
 static int   g_previewSpell  = 0;                   // spell id the model is for
+static int const kWallSpell = 81801;
+static DWORD const kWallPreviewDisplay = 169;       // placeholder for the local preview unit
+static float const kWallScale = 1.3472702f;
+static char const kWallModel[] = "World\\Custom\\Centurion\\WallOfFaith.m2";
+static char const kWaveModel[] = "World\\Custom\\Centurion\\TidalWave.m2";
+static bool g_buildWallPreview = false;
+static bool g_capstoneModelHook = false;
 BYTE         g_fpuSave[108];                         // referenced by the naked stub
 
 // verified callables (byte-sig checked at install)
@@ -363,6 +371,50 @@ typedef void  (__cdecl*    MatMul_t)(float* dest, const float* a, const float* b
 typedef void  (__thiscall* MatCopy_t)(void* dst, const float* src);                 // 0x407F80 copy 16 floats
 typedef void  (__thiscall* BoneCtor_t)(void* boneRec);                               // 0x82BD60 init bone-runtime rec (identity SRT + 0xFFFF)
 typedef void  (__thiscall* PrepBuffers_t)(void* model);                              // 0x832EA0 build per-instance GPU vertex/index buffers
+
+static bool HasCapstoneModel(const char* path)
+{
+    using Open_t = int (__stdcall*)(void*, const char*, DWORD, void**);
+    using Close_t = void (__stdcall*)(void*);
+    void* file = nullptr;
+    if (!((Open_t)0x00424B50)(nullptr, path, 0, &file) || !file)
+        return false;
+    ((Close_t)0x00422910)(file);
+    return true;
+}
+
+static void* __fastcall CreateCapstoneModel(void* manager, void* unit, const char* path, int flags)
+{
+    if (g_buildWallPreview)
+        path = kWallModel;
+    else
+    {
+        DWORD lo = *(DWORD*)((char*)unit + 0x30), hi = *(DWORD*)((char*)unit + 0x34);
+        if ((hi >> 16) == 0xF130 && ((hi & 0xFFFF) << 8 | lo >> 24) == 922202)
+        {
+            static bool const waveExists = HasCapstoneModel(kWaveModel);
+            if (waveExists)
+                path = kWaveModel;
+        }
+    }
+    return ((CreateModel_t)kCreateModel)(manager, path, flags);
+}
+
+__declspec(naked) static void CreateCapstoneModelStub()
+{
+    __asm {
+        mov edx, esi             // creature being finalized at the call site
+        jmp CreateCapstoneModel  // original thiscall stack arguments untouched
+    }
+}
+
+static void FinalizePreviewUnit(void* unit)
+{
+    using Finalize_t = void (__thiscall*)(void*);
+    g_buildWallPreview = g_previewSpell == kWallSpell;
+    ((Finalize_t)0x00743760)(unit);
+    g_buildWallPreview = false;
+}
 
 // spell id -> summoned creature_template entry (0 = not a creature summon).
 static DWORD SummonEntryForSpell(int spellId)
@@ -681,10 +733,12 @@ static void PlaceLocalUnitModel()
         float len = sqrtf(vx * vx + vy * vy);
         if (len > 1e-4f) { dx = vx / len; dy = vy / len; }
     }
+    float scale = g_previewSpell == kWallSpell ? kWallScale : 1.0f;
+    if (g_previewSpell == kWallSpell) { dx = -dx; dy = -dy; }
     float* M = (float*)((char*)mdl + 0xB4);
-    M[0]= dx;  M[1]= dy;  M[2]=0.0f; M[3]=0.0f;   // local +X -> toward camera (facing)
-    M[4]=-dy;  M[5]= dx;  M[6]=0.0f; M[7]=0.0f;   // local +Y -> left
-    M[8]=0.0f; M[9]=0.0f; M[10]=1.0f;M[11]=0.0f;  // local +Z -> up
+    M[0]= dx*scale;  M[1]= dy*scale;  M[2]=0.0f; M[3]=0.0f;
+    M[4]=-dy*scale;  M[5]= dx*scale;  M[6]=0.0f; M[7]=0.0f;
+    M[8]=0.0f; M[9]=0.0f; M[10]=scale; M[11]=0.0f;
     M[12]=cx;  M[13]=cy;  M[14]=cz;  M[15]=1.0f;   // translation = cursor
     // Refresh the CULL matrix m+0xF4 = m+0xB4 * VIEW (mgr+0x84). The frustum cull (0x81CFF0)
     // transforms the M2 local bbox by m+0xF4, which is a model->VIEW matrix (the engine rebuilds it
@@ -776,11 +830,7 @@ static void RebuildLocalUnitModel(DWORD newDisplayId)
     void* d0 = *(void**)((char*)unit + 0xD0);
     if (d0) *(DWORD*)((char*)d0 + 0xF4) = newDisplayId;
     *(DWORD*)((char*)unit + 0x9C0) = newDisplayId;
-    __asm {                                             // finalize 0x743760 -> new model at unit+0xB4
-        mov  ecx, unit
-        mov  eax, 0x00743760
-        call eax
-    }
+    FinalizePreviewUnit(unit);
     g_builtDisplayId = newDisplayId;
     PlaceLocalUnitModel();
 }
@@ -877,11 +927,7 @@ static void SummonPreview_CreateLocalGO()
     // finalize 0x743760(ecx=unit, ret 0): GetDisplayId -> CreateModel(path) -> store model at
     // unit+0xB4, then insert the world cull node at unit+0xB8. This is the engine's own drawable
     // build. Log BEFORE so a crash isolates here.
-    __asm {
-        mov  ecx, obj
-        mov  eax, 0x00743760
-        call eax
-    }
+    FinalizePreviewUnit(obj);
     {
         char b[192];
         DWORD uB4 = *(DWORD*)((char*)obj + 0xB4);
@@ -978,20 +1024,29 @@ static void SummonPreview_Tick()
     if (!ctx) { PreviewDestroy(); return; }
 
     int spellId = *(int*)((char*)ctx + 0x20);
-    DWORD entry = SummonEntryForSpell(spellId);
-    if (!entry) { PreviewDestroy(); return; }               // aiming a non-summon spell
-
-    // Resolve the aimed creature's display id (find-only lookup in the creature cache). If it is
-    // not cached yet, kick a one-time preload and keep the preview hidden until it lands.
-    void* dispRec = 0, *mdlRec = 0;
-    const char* path = ResolveModel(entry, &dispRec, &mdlRec);
-    if (!path || !dispRec)
+    bool const wall = g_wallPreviewEnabled && g_capstoneModelHook && spellId == kWallSpell;
+    if (wall)
     {
-        PreloadCreature(entry);      // async cache fill (once per entry); find-only resolves once it lands
-        PreviewDestroy();            // nothing resolvable yet -> keep the preview hidden
-        return;
+        static bool const wallExists = HasCapstoneModel(kWallModel);
+        if (!wallExists) { PreviewDestroy(); return; }
     }
-    DWORD displayId = *(DWORD*)dispRec;                     // CreatureDisplayInfo id (dispRec+0)
+    DWORD displayId = kWallPreviewDisplay;
+    if (!wall)
+    {
+        DWORD entry = g_summonEnabled ? SummonEntryForSpell(spellId) : 0;
+        if (!entry) { PreviewDestroy(); return; }
+        void* dispRec = 0, *mdlRec = 0;
+        const char* path = ResolveModel(entry, &dispRec, &mdlRec);
+        if (!path || !dispRec)
+        {
+            PreloadCreature(entry);
+            PreviewDestroy();
+            return;
+        }
+        displayId = *(DWORD*)dispRec;
+    }
+    bool const modelChanged = (g_previewSpell == kWallSpell) != wall;
+    g_previewSpell = spellId;
 
     // Build the ONE fake unit the first time; swap its single model when the aimed creature
     // changes. finalize (inside these) builds the model itself from the display id, so there is
@@ -1005,7 +1060,7 @@ static void SummonPreview_Tick()
             g_workshopDisplayId = displayId;
             SummonPreview_CreateLocalGO();
         }
-        else if (displayId != g_builtDisplayId)
+        else if (modelChanged || displayId != g_builtDisplayId)
         {
             g_workshopDisplayId = displayId;
             RebuildLocalUnitModel(displayId);              // keeps exactly ONE model in memory
@@ -1037,12 +1092,21 @@ static void SummonPreview_Tick()
     }
 }
 
+bool GOEditor_HasWallPreview()
+{
+    if (!g_wallPreviewEnabled || g_previewSpell != kWallSpell || !g_localGO || !g_hitAValid)
+        return false;
+    void* model = *(void**)((char*)g_localGO + 0xB4);
+    void* asset = model ? *(void**)((char*)model + 0x2C) : nullptr;
+    return asset && (*(BYTE*)((char*)asset + 8) & 1) != 0;
+}
+
 // Called by the stub. startPtr/endPtr point at Vec3 (3 floats); copied as raw
 // dwords, never touched as FP here.
 extern "C" void __cdecl GOEditorProbeLog(DWORD caller, const DWORD* startPtr,
                                          const DWORD* endPtr, DWORD flags)
 {
-    if (g_summonEnabled) SummonPreview_Tick();       // creature preview (opt-in)
+    if (g_summonEnabled || g_wallPreviewEnabled) SummonPreview_Tick();
     MaybeDumpGOs();                                 // one-shot GO memory dump (opt-in)
     if (g_moveTest && flags == 0x01000124)          // cursor-pick call: start == eye
         MoveTestTick(startPtr);
@@ -1085,7 +1149,7 @@ static char __cdecl IntersectWrapper(const float* start, const float* end, void*
 
     char r = pIntersectReal(start, end, hitOut, pFrac, flags, a6);   // the real CWorld::Intersect
 
-    if (g_summonEnabled && r && pFrac && start && end)
+    if ((g_summonEnabled || g_wallPreviewEnabled) && r && pFrac && start && end)
     {
         __asm { fnsave g_fpuSave }
         float t  = *pFrac;                                // in=1.0, out=hit fraction
@@ -1756,6 +1820,7 @@ void GOEditor_LoadSettings(const char* dir)
     g_dumpDelayMs = GetPrivateProfileIntA("GOEditorProbe", "DumpDelayMs", 5000, ini);
     g_moveTest    = GetPrivateProfileIntA("GOEditorProbe", "MoveTest", 0, ini);
     g_summonEnabled = GetPrivateProfileIntA("SummonPreview", "Enabled", 0, ini);
+    g_wallPreviewEnabled = GetPrivateProfileIntA("SummonPreview", "WallOfFaith", 1, ini);
 }
 
 // True if `n` bytes at `va` are readable and match `sig`.
@@ -1766,7 +1831,7 @@ static bool SigOk(DWORD va, const BYTE* sig, size_t n)
 
 void GOEditor_Install()
 {
-    if (!g_enabled && !g_summonEnabled)              // the hook drives both features
+    if (!g_enabled && !g_summonEnabled && !g_wallPreviewEnabled)
         return;
 
     BYTE* p = (BYTE*)kSite;
@@ -1777,7 +1842,7 @@ void GOEditor_Install()
     }
 
     // Arm the summon preview only if all its callable signatures still match.
-    if (g_summonEnabled)
+    if (g_summonEnabled || g_wallPreviewEnabled)
     {
         if (SigOk(kCreateModel, kCreateModelSig, sizeof(kCreateModelSig)) &&
             SigOk(kGetRecord,   kGetRecordSig,   sizeof(kGetRecordSig)) &&
@@ -1795,8 +1860,36 @@ void GOEditor_Install()
         else
         {
             g_summonEnabled = 0;
+            g_wallPreviewEnabled = 0;
             Note("summonpreview: DISABLED - a client signature did not match this build\r\n");
         }
+    }
+
+    {
+        const BYTE openSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0xA1, 0, 0, 0, 0, 0x6A, 0xFF };
+        const BYTE closeSig[] = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x85, 0xF6 };
+        if (!SigOk(0x00424B50, openSig, sizeof(openSig)) || !SigOk(0x00422910, closeSig, sizeof(closeSig)))
+            g_wallPreviewEnabled = 0;
+    }
+    if (g_wallPreviewEnabled)
+    {
+        // Only this call inside stock creature finalization is changed, and
+        // the model path is overridden only while building our local preview.
+        BYTE* site = (BYTE*)0x0074378E;
+        const BYTE callSig[] = { 0xE8, 0x5D, 0xC1, 0x0D, 0x00 };
+        DWORD oldProtect;
+        if (SigOk(DWORD(site), callSig, sizeof(callSig)) &&
+            VirtualProtect(site, sizeof(callSig), PAGE_EXECUTE_READWRITE, &oldProtect))
+        {
+            DWORD offset = DWORD(CreateCapstoneModelStub) - (DWORD(site) + sizeof(callSig));
+            memcpy(site + 1, &offset, sizeof(offset));
+            FlushInstructionCache(GetCurrentProcess(), site, sizeof(callSig));
+            DWORD unused;
+            VirtualProtect(site, sizeof(callSig), oldProtect, &unused);
+            g_capstoneModelHook = true;
+        }
+        else
+            g_wallPreviewEnabled = 0;
     }
 
     InitializeCriticalSection(&g_lock);
