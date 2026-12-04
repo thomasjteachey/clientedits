@@ -8,7 +8,8 @@
 # default https://centurionpvp.com/downloads/). The launcher fetches
 # "<name>.version" to decide whether to (re)download "<name>.zip".
 #
-# Only dinput8.dll ships. AnimSpeedFix.ini is deliberately NOT included: the
+# dinput8.dll ships, plus whatever is under assets\ (loose client files at their
+# client-root paths). AnimSpeedFix.ini is deliberately NOT included: the
 # defaults are compiled in, so shipping it would clobber any local edits on
 # every patch update. Power users can drop their own ini alongside and the
 # launcher will leave it alone.
@@ -52,9 +53,25 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 # so dinput8.dll must sit at the archive root, not in a subfolder.
 Copy-Item $dll $stage
 
+# Loose client files that ship with the DLL (doublejump\489.djs, ...) live in
+# assets\ under their client-root paths, e.g. assets\doublejump\489.djs.
+$assets = Join-Path $root 'assets'
+if (Test-Path $assets) { Copy-Item (Join-Path $assets '*') $stage -Recurse -Force }
+
+# Zip by hand: Windows PowerShell 5.1's Compress-Archive writes nested entry
+# names with BACKSLASHES, which the launcher's unzipper (yauzl) rejects.
 $zip = Join-Path $dist "$Name.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zs = [System.IO.Compression.ZipFile]::Open($zip, 'Create')
+try {
+    $stageFull = (Resolve-Path $stage).Path.TrimEnd('\') + '\'
+    Get-ChildItem $stage -Recurse -File | ForEach-Object {
+        $entry = $_.FullName.Substring($stageFull.Length).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zs, $_.FullName, $entry, 'Optimal') | Out-Null
+    }
+} finally { $zs.Dispose() }
 Remove-Item $stage -Recurse -Force
 
 # .version must be the bare string, no trailing newline surprises (launcher trims)
