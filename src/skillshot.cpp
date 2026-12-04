@@ -359,7 +359,7 @@ void SkillShot_LoadSettings(const char* dir)
 
     char buf[256];
     // spell[:length in yards], comma separated
-    GetPrivateProfileStringA("SkillShot", "Spells", "81600:30", buf, sizeof(buf), ini);
+    GetPrivateProfileStringA("SkillShot", "Spells", "81600:30,81803:30", buf, sizeof(buf), ini);
     ParseSpells(buf);
     GetPrivateProfileStringA("SkillShot", "ZPad", "5", buf, sizeof(buf), ini);
     g_zPad = (float)atof(buf);
