@@ -12,3 +12,7 @@ void DoubleJump_Install();
 // step, before the client's own world clip. `movement` is the CMovement being
 // stepped. May shorten the horizontal step; returns true when it did.
 bool DoubleJump_ClipStep(void* movement, float* dx, float* dy);
+
+// Asked by JumpFlip when a JumpStart animation starts: true (once) when this
+// unit air-jumped in the last moment. The air jump always flips, Acrobatics or not.
+bool DoubleJump_TakeFlip(void* unit);

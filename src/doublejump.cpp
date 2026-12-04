@@ -121,6 +121,28 @@ static int  g_installed = 0;
 static bool g_used = false;       // the extra jump is spent for this airborne phase
 static bool g_guard = false;      // terrain guard armed (after a double jump, until landing)
 
+// Units that just air-jumped: their JumpStart animation is the Acrobatics flip.
+struct FlipNote { void* unit; DWORD tick; };
+static FlipNote g_flip[8];
+static int g_flipNext = 0;
+static void NoteFlip(void* unit)
+{
+    g_flip[g_flipNext].unit = unit;
+    g_flip[g_flipNext].tick = GetTickCount();
+    g_flipNext = (g_flipNext + 1) % 8;
+}
+
+bool DoubleJump_TakeFlip(void* unit)
+{
+    DWORD now = GetTickCount();
+    for (int i = 0; i < 8; ++i)
+        if (g_flip[i].unit == unit && unit && now - g_flip[i].tick < 500) {
+            g_flip[i].unit = 0;
+            return true;
+        }
+    return false;
+}
+
 static DoubleJump::Surface g_surface;
 static DWORD g_surfaceMap = 0xFFFFFFFF;   // map g_surface was (tried to be) loaded for
 
@@ -272,14 +294,27 @@ static int __fastcall LocalJump(void* mv, void* /*edx*/, int arg)
         if (!me || (BYTE*)me + kOff_Movement != mv || !MayAirJump(me, mv))
             return r;
         DWORD& f = Flags(mv);
+        DWORD const saved = f;
+        // Keys pressed or released in the air do not change the move flags: the
+        // start/stop handlers (e.g. StartStrafe 0x988B00) only record PENDING_*
+        // bits that landing applies. Apply them now, as landing would, so the
+        // relaunch takes the keys held NOW (and MSG_MOVE_JUMP carries them).
+        if (f & 0x4000)  f &= ~0x3u;                 // PENDING_STOP: forward/back released
+        if (f & 0x8000)  f &= ~0xCu;                 // PENDING_STRAFE_STOP
+        if (f & 0x10000) f = (f & ~0x2u) | 0x1u;     // PENDING_FORWARD
+        if (f & 0x20000) f = (f & ~0x1u) | 0x2u;     // PENDING_BACKWARD
+        if (f & 0x40000) f = (f & ~0x8u) | 0x4u;     // PENDING_STRAFE_LEFT
+        if (f & 0x80000) f = (f & ~0x4u) | 0x8u;     // PENDING_STRAFE_RIGHT
+        f &= ~0xFC000u;
         f &= ~kMoveFalling;                          // let the stock jump run once more
         r = pJump(mv, arg);
         if (!r) {
-            f |= kMoveFalling;
+            f = saved;
             return r;
         }
         g_used = true;
         g_guard = g_guardOn != 0;
+        NoteFlip(me);
         if (g_debug) {
             const float* p = (const float*)((BYTE*)mv + kMv_Pos);
             Log("air jump at (%.2f, %.2f, %.2f) hspeed %.2f", p[0], p[1], p[2],
@@ -311,6 +346,8 @@ static int __fastcall RemoteJump(void* mv, void* /*edx*/, int arg)
         r = pJump(mv, arg);
         if (!r)
             Flags(mv) |= kMoveFalling;
+        else
+            NoteFlip(unit);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return r;

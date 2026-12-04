@@ -21,6 +21,7 @@
 //                      +0x114 UNIT_FIELD_MOUNTDISPLAYID (0 = not mounted)
 
 #include "jumpflip.h"
+#include "doublejump.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -415,6 +416,28 @@ extern "C" void __cdecl JumpFlipAnim(void* model, DWORD* args)
         return;                                          // caller chose a variation itself
 
     DWORD now = GetTickCount();
+    // Wyvern's Leap: the air jump always flips, with or without Acrobatics, and
+    // replaces whatever the ground jump decided a moment ago.
+    if (int fpos = JumpFlip_FlipPosition(model)) {
+        void* funit = fpos > 0 ? g_unitForModel(model) : 0;
+        if (funit && DoubleJump_TakeFlip(funit)) {
+            Decision* d = 0;
+            for (int i = 0; i < kDecisions && !d; ++i)
+                if (g_dec[i].model == model && now - g_dec[i].tick < kDecisionMs)
+                    d = &g_dec[i];
+            if (!d) {
+                d = &g_dec[g_decNext];
+                g_decNext = (g_decNext + 1) % kDecisions;
+            }
+            d->model = model;
+            d->tick = now;
+            d->variation = fpos;
+            args[2] = (DWORD)fpos;
+            if (g_debug)
+                Log("JumpStart model=%p unit=%p -> FLIP (air jump)", model, funit);
+            return;
+        }
+    }
     for (int i = 0; i < kDecisions; ++i) {
         if (g_dec[i].model == model && now - g_dec[i].tick < kDecisionMs) {
             if (g_dec[i].variation >= 0)
