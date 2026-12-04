@@ -26,6 +26,7 @@
 #include <intrin.h>                                  // _ReturnAddress
 
 #include "playercollide.h"
+#include "doublejump.h"
 
 // ---------------------------------------------------------------- addresses
 //
@@ -1752,6 +1753,17 @@ static int __fastcall ClipWrapper(void* self, void* /*edx*/, void* a1, void* a2,
                     }
                 }
             }
+        }
+    }
+    // Survival double jump terrain guard (doublejump.cpp): after an air jump,
+    // refuse a step into the airspace over ground that is not legit for this
+    // map. Runs whether or not any collision spell is active.
+    {
+        float gdx = dx, gdy = dy;
+        if (DoubleJump_ClipStep(self, &dx, &dy)) {
+            clipped = true;
+            shortx += gdx - dx;
+            shorty += gdy - dy;
         }
     }
     int r = g_origClip(self, a1, a2, dx, dy, dz);

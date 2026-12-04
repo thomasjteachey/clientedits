@@ -51,6 +51,7 @@
 #include "spectate.h"
 #include "unitbars.h"
 #include "jumpflip.h"
+#include "doublejump.h"
 #include "reactive.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
@@ -494,6 +495,12 @@ static void Install(HMODULE self)
     // that StartTrace places, so it has to be set up first.
     JumpFlip_LoadSettings(g_dir);
     JumpFlip_Install();
+
+    // Survival double jump: its own [DoubleJump] section, ON by default. Re-points
+    // two `call CMovement::Jump` sites; its terrain guard runs from PlayerCollide's
+    // movement-clip detour.
+    DoubleJump_LoadSettings(g_dir);
+    DoubleJump_Install();
 
     // Tracing and SwingGuard are independent of the gameplay patch, so you can
     // run either with [AnimSpeed] Enabled=0.
