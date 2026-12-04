@@ -56,3 +56,4 @@ bool JumpFlip_WantsAnimHook();
 // args points at the stack arguments: args[1] = animation id, args[2] =
 // variation (-1 = let the engine roll). May rewrite args[2]. No floating point.
 extern "C" void __cdecl JumpFlipAnim(void* model, DWORD* args);
+void JumpFlip_PlayFlip(void* unit);   // Wyvern's Leap air jump: play the flip now

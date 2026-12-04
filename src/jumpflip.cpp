@@ -483,6 +483,35 @@ extern "C" void __cdecl JumpFlipAnim(void* model, DWORD* args)
 }
 
 // ------------------------------------------------------------- setup
+// Wyvern's Leap: the air jump plays JumpStart as the flip, Acrobatics or not.
+// The relaunch never toggles FALLING off and on where the unit animation code
+// can see it, so no JumpStart is requested by the game; play it here, the way
+// the unit code calls PlayAnimation (bone -1, rate 1.0, 1, 1).
+typedef void (__thiscall* PlayAnim_t)(void* model, int bone, int anim, int variation, int a3, float rate, int a5, int a6);
+void JumpFlip_PlayFlip(void* unit)
+{
+    if (!g_installed || !g_on || !unit)
+        return;
+    __try {
+        void* model = *(void**)((BYTE*)unit + kOff_Model);
+        if (!model || !Readable(model, 0x30))
+            return;
+        int pos = JumpFlip_FlipPosition(model);
+        if (pos <= 0)
+            return;                                      // stock model: no flip sequence
+        DWORD now = GetTickCount();
+        Decision* d = &g_dec[g_decNext];
+        g_decNext = (g_decNext + 1) % kDecisions;
+        d->model = model;
+        d->tick = now;
+        d->variation = pos;
+        ((PlayAnim_t)0x00832AB0)(model, -1, (int)kAnimJumpStart, pos, 0, 1.0f, 1, 1);
+        if (g_debug)
+            Log("air jump: JumpStart FLIP played model=%p unit=%p pos=%d", model, unit, pos);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void JumpFlip_LoadSettings(const char* dir)
 {
     _snprintf_s(g_log, sizeof(g_log), _TRUNCATE, "%sAnimSpeedFix.log", dir);

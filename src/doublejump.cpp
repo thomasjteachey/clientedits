@@ -50,6 +50,7 @@
 #include <string.h>
 #include <math.h>
 #include "doublejump.h"
+#include "jumpflip.h"
 #include "djsurface.h"
 
 // ---------------------------------------------------------------- addresses
@@ -334,6 +335,7 @@ static int __fastcall LocalJump(void* mv, void* /*edx*/, int arg)
         g_used = true;
         g_guard = g_guardOn != 0;
         NoteFlip(me);
+        JumpFlip_PlayFlip(me);
         if (g_debug) {
             const float* p = (const float*)((BYTE*)mv + kMv_Pos);
             Log("air jump at (%.2f, %.2f, %.2f) hspeed %.2f", p[0], p[1], p[2],
@@ -367,6 +369,8 @@ static int __fastcall RemoteJump(void* mv, void* /*edx*/, int arg)
             Flags(mv) |= kMoveFalling;
         else
             NoteFlip(unit);
+        if (r)
+            JumpFlip_PlayFlip(unit);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return r;
