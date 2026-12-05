@@ -237,6 +237,7 @@ static char const kWaveModel[] = "World\\Custom\\Centurion\\TidalWave.m2";
 static bool g_buildWallPreview = false;
 static bool g_builtWallPreview = false;
 static bool g_capstoneModelHook = false;
+static bool g_previewRayHook = false;
 BYTE         g_fpuSave[108];                         // referenced by the naked stub
 
 // verified callables (byte-sig checked at install)
@@ -382,6 +383,14 @@ static bool HasCapstoneModel(const char* path)
         return false;
     ((Close_t)0x00422910)(file);
     return true;
+}
+
+bool GOEditor_ReplacesGroundReticle(int spellId)
+{
+    if (spellId != kWallSpell || !g_wallPreviewEnabled || !g_capstoneModelHook || !g_previewRayHook)
+        return false;
+    static bool const wallExists = HasCapstoneModel(kWallModel);
+    return wallExists;
 }
 
 static void* __fastcall CreateCapstoneModel(void* manager, void* unit, const char* path, int flags)
@@ -1027,12 +1036,7 @@ static void SummonPreview_Tick()
     if (!ctx || !g_hitAValid) { PreviewDestroy(); return; }
 
     int spellId = *(int*)((char*)ctx + 0x20);
-    bool const wall = g_wallPreviewEnabled && g_capstoneModelHook && spellId == kWallSpell;
-    if (wall)
-    {
-        static bool const wallExists = HasCapstoneModel(kWallModel);
-        if (!wallExists) { PreviewDestroy(); return; }
-    }
+    bool const wall = GOEditor_ReplacesGroundReticle(spellId);
     DWORD displayId = kWallPreviewDisplay;
     if (!wall)
     {
@@ -1943,6 +1947,7 @@ void GOEditor_Install()
     p[5] = 0x90;                                          // pad the 6th stolen byte
     VirtualProtect(p, sizeof(kSig), old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(kSig));
+    g_previewRayHook = true;
 
     // Plant the scene-collect-walk hook (0x7BBC10) that injects the preview model
     // into the live render bucket at the correct frame time. Only when summon is

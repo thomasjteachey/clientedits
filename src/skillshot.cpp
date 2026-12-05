@@ -50,6 +50,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "goeditor.h"
 #include "skillshot.h"
 #include "skillshot_math.h"
 
@@ -277,9 +278,12 @@ static void __cdecl DecalHook(SkillShotBox* box, DWORD* color, float* extra,
 {
     BYTE* const cast = kPendingCast;
     int const idx = kShadowIdx;
-    if (g_installed && cast && !extra && (idx == 0 || idx == 1) && g_arrowTex[idx] &&
-        Readable(cast + kCast_SpellId, 4)) {
-        float const length = SpellLength(*(int*)(cast + kCast_SpellId));
+    int const spellId = cast && !extra && (idx == 0 || idx == 1) && Readable(cast + kCast_SpellId, 4)
+        ? *(int*)(cast + kCast_SpellId) : 0;
+    if (GOEditor_ReplacesGroundReticle(spellId))
+        return;
+    if (g_installed && spellId && g_arrowTex[idx]) {
+        float const length = SpellLength(spellId);
         float caster[4];
         if (length > 0.0f && CasterPos(cast, caster)) {
             void* const gx = pGetGxTex(g_arrowTex[idx], 0, 0);
@@ -372,11 +376,15 @@ void SkillShot_LoadSettings(const char* dir)
 // ------------------------------------------------------------------- install
 void SkillShot_Install()
 {
+    // The Wall of Faith preview replaces the decal even with skillshot arrows disabled.
+    if (!Sig(kDecal, kDecalSig, sizeof(kDecalSig), "terrain decal") || !CallTargets(kSiteDecal, kDecal))
+        return;
+    PatchCall(kSiteDecal, (void*)&DecalHook);
+
     if (!g_enabled || g_spellCount == 0)
         return;
     if (!Sig(kTexCreateCtxAt, kTexCreateCtx, sizeof(kTexCreateCtx), "texture-create loop") ||
         !Sig(kTexCloseCtxAt,  kTexCloseCtx,  sizeof(kTexCloseCtx),  "texture-close loop") ||
-        !Sig(kDecal,     kDecalSig,     sizeof(kDecalSig),     "terrain decal") ||
         !Sig(kMatBuild,  kMatBuildSig,  sizeof(kMatBuildSig),  "decal matrices") ||
         !Sig(kGetGxTex,  kGetGxTexSig,  sizeof(kGetGxTexSig),  "TextureGetGxTex") ||
         !Sig(kRsSet,     kRsSetSig,     sizeof(kRsSetSig),     "CGxDevice::RsSet") ||
@@ -385,14 +393,12 @@ void SkillShot_Install()
         !Sig(kSFileClose, kSFileCloseSig, sizeof(kSFileCloseSig), "SFile::Close"))
         return;
     if (!CallTargets(kSiteTexCreate, kTexCreate) ||
-        !CallTargets(kSiteTexClose,  kTexClose)  ||
-        !CallTargets(kSiteDecal,     kDecal)) {
+        !CallTargets(kSiteTexClose,  kTexClose)) {
         Log("disabled: a call site is not the stock call (another patch?)");
         return;
     }
     PatchCall(kSiteTexCreate, (void*)&TexCreateHook);
     PatchCall(kSiteTexClose,  (void*)&TexCloseHook);
-    PatchCall(kSiteDecal,     (void*)&DecalHook);
     g_installed = true;
     Log("installed: %d spell(s), first %d at %.0f yd, zpad %.1f, texture %s, debug=%d",
         g_spellCount, g_spellId[0], g_spellLen[0], g_zPad, g_texBase, g_debug);

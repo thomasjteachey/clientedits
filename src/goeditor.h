@@ -5,4 +5,5 @@
 
 void GOEditor_LoadSettings(const char* dir);
 void GOEditor_Install();
+bool GOEditor_ReplacesGroundReticle(int spellId);
 void GOEditor_Shutdown();   // flush + close the probe log (call on DLL detach)
