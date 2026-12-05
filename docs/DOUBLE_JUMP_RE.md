@@ -28,6 +28,9 @@ now at the current move speed (`0x987EF0` path), normal height, JumpStart
 animation, and the pump sends MSG_MOVE_JUMP itself. No new physics. Observers run the
 same retry in `RemoteJump` for players carrying marker aura 81541, so they recompute
 the launch from the packet's keys/facing/position — the same inputs the jumper used.
+When `0x6ED990` queues a future-dated packet, the immediate hook is skipped. After
+the queue applies a jump event (type `0xA`) at `0x6ED718`, the observer runs the same
+replay against the newly applied position and flags.
 
 ## Terrain guard
 

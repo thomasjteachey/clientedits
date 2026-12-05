@@ -25,9 +25,10 @@
 //   Remote players: the MSG_MOVE_JUMP handler (0x6F0DD8) applies the packet,
 //   which already marks the unit falling, so its own Jump(1) at 0x6F0DF5 is
 //   refused and the observer would keep the old horizontal direction. RemoteJump
-//   retries it the same way for players that carry the marker aura, so
-//   observers recompute the jumper's launch from the packet's keys, facing and
-//   position - the same numbers the jumper's client used.
+//   retries it for players carrying the marker aura. If the event timestamp is
+//   in the future, the handler only queues it and never reaches Jump. The
+//   queued-event hook also replays the launch, once the stored position and
+//   movement flags have been applied.
 //
 // THE TERRAIN GUARD
 //   During the airborne phase after a double jump, every movement step goes
@@ -58,6 +59,9 @@ static const DWORD kJump        = 0x009883F0;   // CMovement::Jump, thiscall(int
 static const BYTE  kJumpSig[]   = { 0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x08, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF1 };
 static const DWORD kLocalCall   = 0x006EFCCF;   // local pump, event 0xA: call Jump
 static const DWORD kRemoteCall  = 0x006F0DF5;   // MSG_MOVE_JUMP from others: call Jump
+static const DWORD kQueuedApplyCall = 0x006ED718;  // movement event pump: apply saved MovementInfo
+static const DWORD kQueuedApply = 0x006EA9B0;
+static const BYTE kQueuedApplySig[] = { 0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0x7D, 0x08 };
 static const DWORD kIntersect   = 0x0077F310;   // CWorld::Intersect thunk (cdecl)
 static const DWORD kMapId       = 0x00ADFBC4;   // current map id (cmp with 0x212 = Outland)
 static const DWORD kGetSpeed    = 0x00987570;   // CMovement GetCurrentSpeed, thiscall(int) -> st0
@@ -72,6 +76,7 @@ static const DWORD kGetAuraInfo = 0x004F8870;
 static const BYTE  kAuraInfoSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xB9, 0xD0, 0x0D, 0x00, 0x00, 0xFF };
 
 typedef int   (__thiscall* Jump_t)(void* movement, int arg);
+typedef int   (__thiscall* ApplyQueuedMove_t)(void* movement, const void* event);
 typedef char  (__cdecl* Intersect_t)(const float* start, const float* end, float* hit,
                                      float* frac, DWORD flags, DWORD zero);
 typedef float (__thiscall* GetSpeed_t)(void* movement, int arg);
@@ -409,6 +414,14 @@ static int __fastcall RemoteJump(void* mv, void* /*edx*/, int arg)
     return r;
 }
 
+static int __fastcall ApplyQueuedMove(void* mv, void* /*edx*/, const void* event)
+{
+    int const applied = ((ApplyQueuedMove_t)kQueuedApply)(mv, event);
+    if (applied && g_remote && *(const DWORD*)((const BYTE*)event + 0x0C) == 0x0A)
+        RemoteJump(mv, nullptr, 1);
+    return applied;
+}
+
 bool DoubleJump_ClipStep(void* mv, float* dx, float* dy)
 {
     if (!g_installed || !g_guard)
@@ -503,6 +516,8 @@ void DoubleJump_Install()
         return;
     if (g_remote && !PatchCall(kRemoteCall, kJump, (void*)RemoteJump, "remote jump call"))
         g_remote = 0;                                // local still works
+    if (g_remote && Sig(kQueuedApply, kQueuedApplySig, sizeof(kQueuedApplySig), "queued movement application"))
+        PatchCall(kQueuedApplyCall, kQueuedApply, (void*)ApplyQueuedMove, "queued movement application call");
     g_installed = 1;
     Log("on: aura %d, remote %d, guard %d", g_aura, g_remote, g_guardOn);
 }
