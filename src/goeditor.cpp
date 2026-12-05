@@ -17,6 +17,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <atomic>
 #include <stdio.h>
 #include <math.h>
 
@@ -343,10 +344,8 @@ typedef char (__cdecl* IntersectFn_t)(const float* start, const float* end, void
 static IntersectFn_t pIntersectReal = 0;
 static BYTE* g_intersectTramp = 0;
 static DWORD g_hitA[3] = {0,0,0};   // flags 0x01020124 hit (placement source)
-static DWORD g_hitB[3] = {0,0,0};   // flags 0x00100151 hit
-static DWORD g_hitC[3] = {0,0,0};   // flags 0x00120171 hit
 static int   g_hitAValid = 0;
-static DWORD g_hitSeenA = 0, g_hitSeenB = 0, g_hitSeenC = 0;
+static DWORD g_hitSeenA = 0;
 static DWORD g_abMs = 0;            // throttle for the steady-state A/B matrix dump
 
 static const DWORD ALPHA_04 = 0x3ECCCCCD;           // 0.4f bit pattern
@@ -462,6 +461,10 @@ static void* g_realModel = 0;            // a real, rendering model captured fro
 static int   g_dumped = 0;               // one-shot: dumped the preview-vs-real field comparison
 static int   g_listed = 0;               // whether the preview model's one-time setup is done
 static void* g_localGO = 0;              // client-only local CGUnit_C that owns the preview model
+static void* g_localPreviewModel = nullptr;
+static constexpr DWORD kPreviewGuidLo = 0x7F000002;
+static constexpr DWORD kPreviewGuidHi = 0xF1300000;
+static std::atomic<DWORD> g_previewThread{0};
 static DWORD g_workshopDisplayId = 0;    // CreatureDisplayInfo id (dispRec+0) of the CURRENTLY-aimed creature
 static DWORD g_builtDisplayId    = 0;    // display id currently built into g_localGO's model (unit+0xB4)
 static DWORD g_cullLogMs         = 0;    // throttle for the cull-gate diagnostic
@@ -469,6 +472,7 @@ static DWORD g_preloadedEntries[16] = {0}; // creature entries we've already iss
 static int   g_preloadedCount    = 0;
 static void* g_lastCM2   = 0;            // last-seen CM2 manager [0xCD754C] (zone-change detection)
 static void* g_lastWScene = 0;           // last-seen world scene [0xCE04A8]
+static void* g_lastPreviewPlayer = nullptr;
 static int   g_assetReresolved = 0;      // rebuilt once after the M2 asset finished streaming (submesh fix)
 static float g_lastPlayerX = 0, g_lastPlayerY = 0;  // last player pos (teleport = large jump -> rebuild)
 static int   g_lastPlayerValid = 0;
@@ -524,6 +528,33 @@ static const char* ResolveModel(DWORD entry, void** outDisplayRec, void** outMod
     return *(const char**)((char*)cmd + 8);                 // ModelName (absolute char*)
 }
 
+static bool IsReadable(const void* addr, size_t len, bool writable = false);
+
+static void ForgetLocalPreview()
+{
+    g_localGO = nullptr;
+    g_localPreviewModel = nullptr;
+    g_builtDisplayId = 0;
+    g_builtWallPreview = false;
+    g_previewSpell = 0;
+}
+
+static void ValidateLocalPreview()
+{
+    if (!g_localGO)
+        return;
+
+    char const* unit = static_cast<char const*>(g_localGO);
+    // The object pool can reclaim a preview before the scene pointers change.
+    // Confirm that both allocations still belong to the preview before using them.
+    if (!IsReadable(unit, 0xF60, true) ||
+        *(DWORD const*)(unit + 0x30) != kPreviewGuidLo ||
+        *(DWORD const*)(unit + 0x34) != kPreviewGuidHi ||
+        *(void* const*)(unit + 0xB4) != g_localPreviewModel ||
+        (g_localPreviewModel && !IsReadable(g_localPreviewModel, 0x2D8, true)))
+        ForgetLocalPreview();
+}
+
 static void PreviewDestroy()
 {
     if (g_previewModel)
@@ -538,18 +569,15 @@ static void PreviewDestroy()
     // crash-prone); instead collapse its world matrix to ZERO SCALE so the skinning palette
     // (manager recomputes it from model+0xB4 each frame) collapses every vertex to a point ->
     // renders nothing. PlaceLocalUnitModel restores identity scale on the next aim.
-    if (g_localGO)
+    if (g_previewSpell && g_localPreviewModel)
     {
-        void* mdl = *(void**)((char*)g_localGO + 0xB4);
-        if (mdl)
-        {
-            DWORD* M = (DWORD*)((char*)mdl + 0xB4);
-            for (int i = 0; i < 16; i++) M[i] = 0;
-            M[15] = ONE_F;                              // valid homogeneous matrix, zero scale
-            DWORD* C = (DWORD*)((char*)mdl + 0xF4);     // collapse the cull matrix too
-            for (int i = 0; i < 16; i++) C[i] = M[i];
-            *(DWORD*)((char*)mdl + 0x10) |= 0x8000;     // placement dirty
-        }
+        char* mdl = static_cast<char*>(g_localPreviewModel);
+        DWORD* M = (DWORD*)(mdl + 0xB4);
+        for (int i = 0; i < 16; i++) M[i] = 0;
+        M[15] = ONE_F;                                 // valid homogeneous matrix, zero scale
+        DWORD* C = (DWORD*)(mdl + 0xF4);                // collapse the cull matrix too
+        for (int i = 0; i < 16; i++) C[i] = M[i];
+        *(DWORD*)(mdl + 0x10) |= 0x8000;                // placement dirty
     }
     g_listed = 0;
     g_previewSpell = 0;
@@ -608,7 +636,6 @@ static void DumpModelHex(const char* label, char* m)
     }
 }
 
-static bool IsReadable(const void* addr, size_t len);   // fwd decl (defined later)
 // Dump the exact alpha factors the draw's per-batch cull (0x8347AE) multiplies:
 //   final = base(m+0x19c) * color[m+0xa0 + idx*0x20 + 0x1c] * transparency(geo+0x94...)
 // esi is the model throughout, so m+0xa0 (per-instance COLOR array) is the only
@@ -664,7 +691,6 @@ static void DumpMatrix(const char* label, char* m, DWORD off)
     Note(nb);
 }
 
-static bool IsReadable(const void* addr, size_t len);   // fwd decl (defined later)
 // Dump the per-instance bone-runtime array at *[m+0x94] (0xAC stride/bone). Read-only,
 // so no hang risk. Lets us compare our (unposed) bones' matrices + parent links against
 // a real posed model's - the parent link (boneRuntime+0x98) is what the concat walks.
@@ -714,7 +740,7 @@ static void* GetLocalPlayer()
 static void PlaceLocalUnitModel()
 {
     if (!g_localGO || !g_hitAValid) return;
-    void* mdl = *(void**)((char*)g_localGO + 0xB4);   // finalize stored the display model here
+    void* mdl = g_localPreviewModel;
     if (!mdl) return;
     // Force the STATIC-bbox cull path (0x81CFF0 uses m+0xF4 * M2-local-bbox only when
     // m+0x2d4==3; otherwise it uses an animated per-bone bounds that ignores our m+0xF4 and
@@ -822,7 +848,7 @@ static void RebuildLocalUnitModel(DWORD newDisplayId)
 {
     if (!g_localGO || !newDisplayId) return;
     void* unit = g_localGO;
-    void* old  = *(void**)((char*)unit + 0xB4);
+    void* old = g_localPreviewModel;
     {
         char b[128];
         _snprintf_s(b, sizeof(b), _TRUNCATE, "localunit: rebuild %08X->%08X oldModel=%08X refc=%d\r\n",
@@ -842,8 +868,9 @@ static void RebuildLocalUnitModel(DWORD newDisplayId)
     if (d0) *(DWORD*)((char*)d0 + 0xF4) = newDisplayId;
     *(DWORD*)((char*)unit + 0x9C0) = newDisplayId;
     FinalizePreviewUnit(unit);
+    g_localPreviewModel = *(void**)((char*)unit + 0xB4);
     g_builtDisplayId = newDisplayId;
-    PlaceLocalUnitModel();
+    ValidateLocalPreview();
 }
 
 // INCREMENT 1 of the client-only local-object approach: allocate + construct a
@@ -856,7 +883,7 @@ static void RebuildLocalUnitModel(DWORD newDisplayId)
 static void SummonPreview_CreateLocalGO()
 {
     if (g_localGO) return;                       // built once; finalize builds its own model (no g_previewModel)
-    DWORD gLo = 0x7F000002, gHi = 0xF1300000;   // fake local UNIT GUID (reserved range, not the player)
+    DWORD gLo = kPreviewGuidLo, gHi = kPreviewGuidHi;
     void* obj = 0;
     // alloc typeid 3 (UNIT) - the workshop is a creature model, so use the verified CGUnit
     // + SetModel attach chain (§6) rather than a GameObject (whose display can't hold a creature model).
@@ -949,8 +976,9 @@ static void SummonPreview_CreateLocalGO()
         Note(b);
     }
     g_localGO = obj;
+    g_localPreviewModel = *(void**)((char*)obj + 0xB4);
     g_builtDisplayId = g_workshopDisplayId;   // the model finalize just built is this creature
-    PlaceLocalUnitModel();                    // initial placement at the cursor
+    ValidateLocalPreview();
 }
 
 // Issue the one-time creature-info query so an un-seen creature caches (entry -> displayId) and the
@@ -985,6 +1013,7 @@ static void PreloadCreature(DWORD entry)
 static void SummonPreview_Tick()
 {
     if (!g_summonArmed) return;
+    void* player = GetLocalPlayer();
 
     // A zone change (.tele / loading screen) rebuilds the CM2 manager and world-scene singletons,
     // orphaning our unit + its model/world-node in the old scene (preview vanishes). Detect the
@@ -993,14 +1022,20 @@ static void SummonPreview_Tick()
     {
         void* cm2 = *(void**)0x00CD754C;
         void* wscene = *(void**)0x00CE04A8;
-        if ((g_lastCM2 && cm2 != g_lastCM2) || (g_lastWScene && wscene != g_lastWScene))
+        if (cm2 != g_lastCM2 || wscene != g_lastWScene || player != g_lastPreviewPlayer)
         {
             if (g_localGO) Note("summonpreview: scene rebuilt (zone change) - dropping stale local unit\r\n");
-            g_localGO = 0;
-            g_builtDisplayId = 0;
+            ForgetLocalPreview();
+            g_lastPlayerValid = 0;
         }
         g_lastCM2 = cm2;
         g_lastWScene = wscene;
+        g_lastPreviewPlayer = player;
+        if (!cm2 || !wscene || !player)
+        {
+            g_hitAValid = 0;
+            return;
+        }
     }
 
     // A TELEPORT (cross-map or long) leaves our unit's world node stranded in the pre-teleport scene
@@ -1008,7 +1043,7 @@ static void SummonPreview_Tick()
     // manager-pointer check above doesn't fire; those pointers are stable). Detect the teleport as a
     // large player-position jump and drop the stale unit so the next aim rebuilds it in the live scene.
     {
-        void* pl = GetLocalPlayer();
+        void* pl = player;
         if (pl)
         {
             void* pb = *(void**)((char*)pl + 0xD8);
@@ -1021,8 +1056,7 @@ static void SummonPreview_Tick()
                     if (ddx * ddx + ddy * ddy > 100.0f * 100.0f)   // >100 yd in one frame = teleport
                     {
                         if (g_localGO) Note("summonpreview: teleport detected - dropping stale unit\r\n");
-                        g_localGO = 0;
-                        g_builtDisplayId = 0;
+                        ForgetLocalPreview();
                     }
                 }
                 g_lastPlayerX = px; g_lastPlayerY = py; g_lastPlayerValid = 1;
@@ -1030,6 +1064,7 @@ static void SummonPreview_Tick()
         }
     }
 
+    ValidateLocalPreview();
     void* ctx = *(void**)kAimCtxPtr;                        // aiming context (null = not aiming)
     if (!ctx)
         g_hitAValid = 0;
@@ -1081,7 +1116,7 @@ static void SummonPreview_Tick()
     // DIAGNOSTIC (throttled) - only when diagnostics are enabled.
     if (g_diag && g_localGO)
     {
-        void* mdl = *(void**)((char*)g_localGO + 0xB4);
+        void* mdl = g_localPreviewModel;
         DWORD now = GetTickCount();
         if (mdl && now - g_cullLogMs >= 500)
         {
@@ -1146,33 +1181,38 @@ static char __cdecl IntersectWrapper(const float* start, const float* end, void*
 
     char r = pIntersectReal(start, end, hitOut, pFrac, flags, a6);   // the real CWorld::Intersect
 
-    static thread_local bool updatingPreview = false;
-    if ((g_summonEnabled || g_wallPreviewEnabled) && !updatingPreview)
+    if (!g_summonArmed)
+        return r;
+
+    // Physics also calls the generic intersection routine. Only the targeting
+    // thread may manipulate the scene unit, and only while aiming or cancelling it.
+    bool const cursorRay = (DWORD)flags == 0x01020124;
+    DWORD owner = g_previewThread.load(std::memory_order_relaxed);
+    DWORD const thread = GetCurrentThreadId();
+    bool const aiming = *(void**)kAimCtxPtr != nullptr;
+    if (!owner && cursorRay && aiming && GetLocalPlayer())
     {
-        __asm { fnsave fpuState }
-        if ((DWORD)flags == 0x01020124)
-            g_hitAValid = 0;
-        if (r && pFrac && start && end)
-        {
-            DWORD* d = 0;
-            if      ((DWORD)flags == 0x01020124) { d = g_hitA; ++g_hitSeenA; }
-            else if ((DWORD)flags == 0x00100151) { d = g_hitB; ++g_hitSeenB; }
-            else if ((DWORD)flags == 0x00120171) { d = g_hitC; ++g_hitSeenC; }
-            if (d)
-            {
-                float t = *pFrac;
-                float hit[3] = { start[0] + t * (end[0] - start[0]),
-                    start[1] + t * (end[1] - start[1]), start[2] + t * (end[2] - start[2]) };
-                memcpy(d, hit, sizeof(hit));
-                if (d == g_hitA)
-                    g_hitAValid = 1;
-            }
-        }
-        updatingPreview = true;
-        SummonPreview_Tick();
-        updatingPreview = false;
-        __asm { frstor fpuState }
+        if (g_previewThread.compare_exchange_strong(owner, thread, std::memory_order_relaxed))
+            owner = thread;
     }
+    static thread_local bool updatingPreview = false;
+    if (owner != thread || updatingPreview || !(aiming ? cursorRay : g_previewSpell != 0))
+        return r;
+
+    __asm { fnsave fpuState }
+    g_hitAValid = aiming && r && pFrac && start && end;
+    if (g_hitAValid)
+    {
+        float const t = *pFrac;
+        float const hit[3] = { start[0] + t * (end[0] - start[0]),
+            start[1] + t * (end[1] - start[1]), start[2] + t * (end[2] - start[2]) };
+        memcpy(g_hitA, hit, sizeof(hit));
+        ++g_hitSeenA;
+    }
+    updatingPreview = true;
+    SummonPreview_Tick();
+    updatingPreview = false;
+    __asm { frstor fpuState }
     return r;
 }
 
@@ -1798,13 +1838,14 @@ __declspec(naked) static void GOEditorReticleHook()
     }
 }
 
-static bool IsReadable(const void* addr, size_t len)
+static bool IsReadable(const void* addr, size_t len, bool writable)
 {
     MEMORY_BASIC_INFORMATION mbi;
     if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT)
         return false;
-    const DWORD ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                     PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const DWORD write = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const DWORD read = write | PAGE_READONLY | PAGE_EXECUTE_READ;
+    const DWORD ok = writable ? write : read;
     if (!(mbi.Protect & ok) || (mbi.Protect & PAGE_GUARD))
         return false;
     const BYTE* end = (const BYTE*)mbi.BaseAddress + mbi.RegionSize;
