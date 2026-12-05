@@ -235,6 +235,7 @@ static float const kWallScale = 1.3472702f;
 static char const kWallModel[] = "World\\Custom\\Centurion\\WallOfFaith.m2";
 static char const kWaveModel[] = "World\\Custom\\Centurion\\TidalWave.m2";
 static bool g_buildWallPreview = false;
+static bool g_builtWallPreview = false;
 static bool g_capstoneModelHook = false;
 BYTE         g_fpuSave[108];                         // referenced by the naked stub
 
@@ -413,6 +414,7 @@ static void FinalizePreviewUnit(void* unit)
     using Finalize_t = void (__thiscall*)(void*);
     g_buildWallPreview = g_previewSpell == kWallSpell;
     ((Finalize_t)0x00743760)(unit);
+    g_builtWallPreview = g_buildWallPreview;
     g_buildWallPreview = false;
 }
 
@@ -970,8 +972,7 @@ static void PreloadCreature(DWORD entry)
     { char b[80]; _snprintf_s(b, sizeof(b), _TRUNCATE, "summonpreview: preload query for entry %u\r\n", entry); Note(b); }
 }
 
-// Called every Intersect (i.e. every frame). Integer-only on our side; the
-// client model calls are FPU-safe because the stub fnsave/frstor's around us.
+// Run after the latest cursor intersection so the model uses the current hit.
 static void SummonPreview_Tick()
 {
     if (!g_summonArmed) return;
@@ -1021,7 +1022,9 @@ static void SummonPreview_Tick()
     }
 
     void* ctx = *(void**)kAimCtxPtr;                        // aiming context (null = not aiming)
-    if (!ctx) { PreviewDestroy(); return; }
+    if (!ctx)
+        g_hitAValid = 0;
+    if (!ctx || !g_hitAValid) { PreviewDestroy(); return; }
 
     int spellId = *(int*)((char*)ctx + 0x20);
     bool const wall = g_wallPreviewEnabled && g_capstoneModelHook && spellId == kWallSpell;
@@ -1045,7 +1048,7 @@ static void SummonPreview_Tick()
         }
         displayId = *(DWORD*)dispRec;
     }
-    bool const modelChanged = (g_previewSpell == kWallSpell) != wall;
+    bool const modelChanged = g_builtWallPreview != wall;
     g_previewSpell = spellId;
 
     // Build the ONE fake unit the first time; swap its single model when the aimed creature
@@ -1092,21 +1095,11 @@ static void SummonPreview_Tick()
     }
 }
 
-bool GOEditor_HasWallPreview()
-{
-    if (!g_wallPreviewEnabled || g_previewSpell != kWallSpell || !g_localGO || !g_hitAValid)
-        return false;
-    void* model = *(void**)((char*)g_localGO + 0xB4);
-    void* asset = model ? *(void**)((char*)model + 0x2C) : nullptr;
-    return asset && (*(BYTE*)((char*)asset + 8) & 1) != 0;
-}
-
 // Called by the stub. startPtr/endPtr point at Vec3 (3 floats); copied as raw
 // dwords, never touched as FP here.
 extern "C" void __cdecl GOEditorProbeLog(DWORD caller, const DWORD* startPtr,
                                          const DWORD* endPtr, DWORD flags)
 {
-    if (g_summonEnabled || g_wallPreviewEnabled) SummonPreview_Tick();
     MaybeDumpGOs();                                 // one-shot GO memory dump (opt-in)
     if (g_moveTest && flags == 0x01000124)          // cursor-pick call: start == eye
         MoveTestTick(startPtr);
@@ -1136,36 +1129,45 @@ extern "C" void __cdecl GOEditorProbeLog(DWORD caller, const DWORD* startPtr,
 // The detour at 0x7A3B70 jmps here (cdecl, same signature as CWorld::Intersect).
 // Entered via jmp, so the caller's return address is on top of the stack and this
 // behaves as a normal cdecl call: [ebp+8]=start ... its `ret` returns to Intersect's
-// caller. We run the entry work (summon tick + optional ray log), then call the
-// REAL Intersect through the trampoline, then read the now-filled *pFrac to compute
-// the cursor->terrain hit. x87 is fnsave/frstor-bracketed around our own FP work so
+// caller. Log the ray, then call the real Intersect and use its current hit
+// to place or hide the preview. x87 is bracketed around our FP work so
 // the x87-heavy caller's state is preserved (same discipline as the old naked stub).
 static char __cdecl IntersectWrapper(const float* start, const float* end, void* hitOut,
                                      float* pFrac, int flags, int a6)
 {
-    __asm { fnsave g_fpuSave }
+    BYTE fpuState[108];
+    __asm { fnsave fpuState }
     GOEditorProbeLog(0, (const DWORD*)start, (const DWORD*)end, (DWORD)flags);
-    __asm { frstor g_fpuSave }
+    __asm { frstor fpuState }
 
     char r = pIntersectReal(start, end, hitOut, pFrac, flags, a6);   // the real CWorld::Intersect
 
-    if ((g_summonEnabled || g_wallPreviewEnabled) && r && pFrac && start && end)
+    static thread_local bool updatingPreview = false;
+    if ((g_summonEnabled || g_wallPreviewEnabled) && !updatingPreview)
     {
-        __asm { fnsave g_fpuSave }
-        float t  = *pFrac;                                // in=1.0, out=hit fraction
-        float hx = start[0] + t * (end[0] - start[0]);
-        float hy = start[1] + t * (end[1] - start[1]);
-        float hz = start[2] + t * (end[2] - start[2]);
-        DWORD* d = 0;
-        if      ((DWORD)flags == 0x01020124) { d = g_hitA; ++g_hitSeenA; }
-        else if ((DWORD)flags == 0x00100151) { d = g_hitB; ++g_hitSeenB; }
-        else if ((DWORD)flags == 0x00120171) { d = g_hitC; ++g_hitSeenC; }
-        if (d)
+        __asm { fnsave fpuState }
+        if ((DWORD)flags == 0x01020124)
+            g_hitAValid = 0;
+        if (r && pFrac && start && end)
         {
-            d[0] = *(DWORD*)&hx; d[1] = *(DWORD*)&hy; d[2] = *(DWORD*)&hz;
-            if (d == g_hitA) g_hitAValid = 1;
+            DWORD* d = 0;
+            if      ((DWORD)flags == 0x01020124) { d = g_hitA; ++g_hitSeenA; }
+            else if ((DWORD)flags == 0x00100151) { d = g_hitB; ++g_hitSeenB; }
+            else if ((DWORD)flags == 0x00120171) { d = g_hitC; ++g_hitSeenC; }
+            if (d)
+            {
+                float t = *pFrac;
+                float hit[3] = { start[0] + t * (end[0] - start[0]),
+                    start[1] + t * (end[1] - start[1]), start[2] + t * (end[2] - start[2]) };
+                memcpy(d, hit, sizeof(hit));
+                if (d == g_hitA)
+                    g_hitAValid = 1;
+            }
         }
-        __asm { frstor g_fpuSave }
+        updatingPreview = true;
+        SummonPreview_Tick();
+        updatingPreview = false;
+        __asm { frstor fpuState }
     }
     return r;
 }

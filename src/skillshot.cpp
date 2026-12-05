@@ -52,7 +52,6 @@
 #include <string.h>
 #include "skillshot.h"
 #include "skillshot_math.h"
-#include "goeditor.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteTexCreate  = 0x004FAE59;
@@ -278,9 +277,6 @@ static void __cdecl DecalHook(SkillShotBox* box, DWORD* color, float* extra,
 {
     BYTE* const cast = kPendingCast;
     int const idx = kShadowIdx;
-    if (cast && !extra && (idx == 0 || idx == 1) && Readable(cast + kCast_SpellId, 4) &&
-        *(int*)(cast + kCast_SpellId) == 81801 && GOEditor_HasWallPreview())
-        return;
     if (g_installed && cast && !extra && (idx == 0 || idx == 1) && g_arrowTex[idx] &&
         Readable(cast + kCast_SpellId, 4)) {
         float const length = SpellLength(*(int*)(cast + kCast_SpellId));

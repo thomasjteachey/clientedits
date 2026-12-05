@@ -39,15 +39,14 @@ def curtain_texture(accent=False, blank=False):
             v = (y + 0.5) / width
             for x in range(width):
                 u = (x + 0.5) / width
-                horizontal = min(1, 18 * min(u, 1 - u))
-                vertical = min(1, 16 * min(v, 1 - v))
-                rails = exp(-((v - 0.12) / 0.030) ** 2) + exp(-((v - 0.87) / 0.032) ** 2)
-                columns = sum(exp(-((u - line) / 0.035) ** 2) for line in (0.1, 0.3, 0.5, 0.7, 0.9))
-                folds = (1 + sin(tau * (9 * u + 0.16 * v))) * 0.5
-                intensity = horizontal * vertical * (0.12 + 0.2 * folds + 0.36 * rails + 0.12 * columns)
-                if accent:
-                    intensity *= 0.33
-                pixels.append((255, 184, 65, 0 if blank else min(255, int(255 * intensity))))
+                edge = min(1, 28 * min(u, 1 - u)) * min(1, 22 * min(v, 1 - v))
+                rails = exp(-((v - 0.10) / 0.038) ** 2) + exp(-((v - 0.90) / 0.038) ** 2)
+                pillars = sum(exp(-((u - line) / 0.032) ** 2) for line in (0.08, 0.29, 0.5, 0.71, 0.92))
+                folds = (1 + sin(tau * (7 * u + 0.10 * v))) * 0.5
+                light = min(1, 0.85 * rails + 0.7 * pillars)
+                opacity = 0.35 * light if accent else min(0.98, 0.59 + 0.12 * folds + 0.42 * light)
+                color = (255, int(160 + 80 * light), int(55 + 145 * light))
+                pixels.append((*color, 0 if blank else int(255 * edge * opacity)))
         mip = Image.new("RGBA", (width, width))
         mip.putdata(pixels)
         if width < 4:
@@ -70,6 +69,7 @@ def paint_wall(source):
         append_texture(model, textures + i * 16, CLIENT_DIR + "\\" + name)
     material_count, materials = array(model, 0x70)
     assert material_count == 3
+    struct.pack_into("<H", model, materials + 2, 2)  # alpha-blend the main gold field against bright terrain
     struct.pack_into("<H", model, materials + 2 * 4 + 2, 2)  # let the blank accent use its alpha
 
     # Keep the collision mesh and stock skin. Remove the quillboar spark emitters
