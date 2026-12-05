@@ -22,13 +22,10 @@
 //   normal JumpStart animation - and the pump sends MSG_MOVE_JUMP as usual.
 //   No new physics, no server round trip.
 //
-//   Remote players: the MSG_MOVE_JUMP handler (0x6F0DD8) applies the packet,
-//   which already marks the unit falling, so its own Jump(1) at 0x6F0DF5 is
-//   refused and the observer would keep the old horizontal direction. RemoteJump
-//   retries it for players carrying the marker aura. If the event timestamp is
-//   in the future, the handler only queues it and never reaches Jump. The
-//   queued-event hook also replays the launch, once the stored position and
-//   movement flags have been applied.
+//   Remote players: stock handles the launch vector and clock when it applies
+//   MSG_MOVE_JUMP immediately. Its future-dated event saves the position and
+//   fall time but drops the launch vector and speeds. Keep those fields in the
+//   jump event's unused payload and restore them when it is applied.
 //
 // THE TERRAIN GUARD
 //   During the airborne phase after a double jump, every movement step goes
@@ -46,6 +43,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -58,10 +56,17 @@
 static const DWORD kJump        = 0x009883F0;   // CMovement::Jump, thiscall(int) ret 4
 static const BYTE  kJumpSig[]   = { 0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x08, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF1 };
 static const DWORD kLocalCall   = 0x006EFCCF;   // local pump, event 0xA: call Jump
-static const DWORD kRemoteCall  = 0x006F0DF5;   // MSG_MOVE_JUMP from others: call Jump
+static const DWORD kRemoteApplyCall = 0x006F0DE8; // MSG_MOVE_JUMP: apply the packet or queue it
+static const DWORD kRemoteApply = 0x006ED990;
+static const BYTE kRemoteApplySig[] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x08 };
+static const DWORD kQueueCopyCall = 0x006EC8FC;  // event constructor: copy MovementInfo
+static const DWORD kQueueCopy = 0x006E9050;     // ecx = event, eax = MovementInfo
+static const BYTE kQueueCopySig[] = { 0x8B, 0x50, 0x08, 0x89, 0x51, 0x28 };
 static const DWORD kQueuedApplyCall = 0x006ED718;  // movement event pump: apply saved MovementInfo
 static const DWORD kQueuedApply = 0x006EA9B0;
 static const BYTE kQueuedApplySig[] = { 0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0x7D, 0x08 };
+static const DWORD kApplyFall = 0x00988990;     // apply packet fall clock and launch vector
+static const BYTE kApplyFallSig[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x55, 0x08, 0x8B, 0x42, 0x3C };
 static const DWORD kIntersect   = 0x0077F310;   // CWorld::Intersect thunk (cdecl)
 static const DWORD kMapId       = 0x00ADFBC4;   // current map id (cmp with 0x212 = Outland)
 static const DWORD kGetSpeed    = 0x00987570;   // CMovement GetCurrentSpeed, thiscall(int) -> st0
@@ -76,7 +81,9 @@ static const DWORD kGetAuraInfo = 0x004F8870;
 static const BYTE  kAuraInfoSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xB9, 0xD0, 0x0D, 0x00, 0x00, 0xFF };
 
 typedef int   (__thiscall* Jump_t)(void* movement, int arg);
+typedef int   (__thiscall* ApplyRemoteMove_t)(void* movement, DWORD time, const void* packet, DWORD type, float extra);
 typedef int   (__thiscall* ApplyQueuedMove_t)(void* movement, const void* event);
+typedef void  (__thiscall* ApplyFall_t)(void* movement, const void* packet);
 typedef char  (__cdecl* Intersect_t)(const float* start, const float* end, float* hit,
                                      float* frac, DWORD flags, DWORD zero);
 typedef float (__thiscall* GetSpeed_t)(void* movement, int arg);
@@ -117,7 +124,7 @@ static const DWORD kMoveBlockers    = kMoveOnTransport | kMoveNoGravity | kMoveR
 // ---------------------------------------------------------------- settings
 static int  g_on = 1;
 static int  g_aura = 81541;       // marker aura linked to the talent (visible to clients)
-static int  g_remote = 1;         // replay others' double jumps natively
+static int  g_remote = 1;         // use the sender's launch data for observed double jumps
 static int  g_guardOn = 1;
 static int  g_debug = 0;
 static char g_dir[MAX_PATH];
@@ -384,41 +391,104 @@ static int __fastcall LocalJump(void* mv, void* /*edx*/, int arg)
     return r;
 }
 
-static int __fastcall RemoteJump(void* mv, void* /*edx*/, int arg)
+static void* RemoteJumpUnit(void* mv)
 {
-    int r = pJump(mv, arg);
-    if (r || !g_remote)
-        return r;
     __try {
-        DWORD f = Flags(mv);
+        DWORD const f = Flags(mv);
         if (!(f & kMoveFalling) || (f & kMoveBlockers))
-            return r;
+            return nullptr;
         void* unit = (BYTE*)mv - kOff_Movement;
         DWORD lo = *(DWORD*)((BYTE*)unit + kOff_GuidLow);
         DWORD hi = *(DWORD*)((BYTE*)unit + kOff_GuidHigh);
         if ((hi & 0xF0000000u) != 0 || pObjectPtr(lo, hi, kTypeMaskUnitOrPlayer,
                                                   "doublejump.cpp", 0) != unit)
-            return r;                                // players only, and a live one
-        if (!HasAura(unit, g_aura))
-            return r;                                // stock behaviour for everyone else
-        Flags(mv) &= ~kMoveFalling;
-        r = pJump(mv, arg);
-        if (!r)
-            Flags(mv) |= kMoveFalling;
-        else
-            NoteFlip(unit);
-        if (r)
-            JumpFlip_PlayFlip(unit);
+            return nullptr;
+        if (HasAura(unit, g_aura))
+            return unit;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    return r;
+    return nullptr;
+}
+
+static int __fastcall ApplyRemoteJump(void* mv, void* /*edx*/, DWORD time, const void* packet, DWORD type, float extra)
+{
+    bool const airborne = (Flags(mv) & kMoveFalling) != 0;
+    int const applied = ((ApplyRemoteMove_t)kRemoteApply)(mv, time, packet, type, extra);
+    if (applied && g_remote && airborne)
+        if (void* unit = RemoteJumpUnit(mv))
+        {
+            NoteFlip(unit);
+            JumpFlip_PlayFlip(unit);
+            if (g_debug)
+                Log("observer air jump applied immediately");
+        }
+    return applied;
+}
+
+// Jump events have no special parameters at +0x3C..+0x48. The original copy
+// still saves position and fall time, after we add the four launch fields.
+__declspec(naked) static void CopyQueuedJump()
+{
+    __asm {
+        cmp  dword ptr [ecx + 0x0C], 0x0A
+        jne  stock
+        mov  dword ptr [ecx + 0x3C], 0
+        test dword ptr [eax + 0x10], 0x1000
+        jz   stock
+        mov  edx, [eax + 0x40]
+        mov  [ecx + 0x3C], edx
+        mov  edx, [eax + 0x44]
+        mov  [ecx + 0x40], edx
+        mov  edx, [eax + 0x48]
+        mov  [ecx + 0x44], edx
+        mov  edx, [eax + 0x4C]
+        mov  [ecx + 0x48], edx
+    stock:
+        mov  edx, 0x006E9050
+        jmp  edx
+    }
+}
+
+struct FallData
+{
+    BYTE unused[0x3C];
+    DWORD time;
+    float launch;
+    float direction[2];
+    float speed;
+};
+
+static_assert(offsetof(FallData, time) == 0x3C && offsetof(FallData, speed) == 0x4C,
+              "FallData must match the native movement packet");
+
+static bool ReadQueuedFall(const BYTE* event, FallData& fall)
+{
+    memcpy(&fall.time, event + 0x38, sizeof(fall) - offsetof(FallData, time));
+    return fabsf(fall.launch + DoubleJump::kJumpSpeed) < 0.1f &&
+        fabsf(fall.direction[0]) <= 1.01f && fabsf(fall.direction[1]) <= 1.01f &&
+        fall.speed >= 0.0f && fall.speed <= 100.0f;
 }
 
 static int __fastcall ApplyQueuedMove(void* mv, void* /*edx*/, const void* event)
 {
+    bool const airborne = (Flags(mv) & kMoveFalling) != 0;
     int const applied = ((ApplyQueuedMove_t)kQueuedApply)(mv, event);
-    if (applied && g_remote && *(const DWORD*)((const BYTE*)event + 0x0C) == 0x0A)
-        RemoteJump(mv, nullptr, 1);
+    const BYTE* queued = (const BYTE*)event;
+    if (!applied || !g_remote || *(const DWORD*)(queued + 0x0C) != 0x0A)
+        return applied;
+    void* unit = RemoteJumpUnit(mv);
+    FallData fall{};
+    if (!unit || !ReadQueuedFall(queued, fall))
+        return applied;
+
+    ((ApplyFall_t)kApplyFall)(mv, &fall);
+    if (airborne)
+    {
+        NoteFlip(unit);
+        JumpFlip_PlayFlip(unit);
+        if (g_debug)
+            Log("observer air jump from queue: fall %u ms, hspeed %.2f", fall.time, fall.speed);
+    }
     return applied;
 }
 
@@ -514,9 +584,12 @@ void DoubleJump_Install()
     pGetAuraInfo = (GetAuraInfo_t)kGetAuraInfo;
     if (!PatchCall(kLocalCall, kJump, (void*)LocalJump, "local jump call"))
         return;
-    if (g_remote && !PatchCall(kRemoteCall, kJump, (void*)RemoteJump, "remote jump call"))
-        g_remote = 0;                                // local still works
-    if (g_remote && Sig(kQueuedApply, kQueuedApplySig, sizeof(kQueuedApplySig), "queued movement application"))
+    if (g_remote && Sig(kRemoteApply, kRemoteApplySig, sizeof(kRemoteApplySig), "remote jump application"))
+        PatchCall(kRemoteApplyCall, kRemoteApply, (void*)ApplyRemoteJump, "remote jump application call");
+    if (g_remote && Sig(kApplyFall, kApplyFallSig, sizeof(kApplyFallSig), "movement fall data") &&
+        Sig(kQueuedApply, kQueuedApplySig, sizeof(kQueuedApplySig), "queued movement application") &&
+        Sig(kQueueCopy, kQueueCopySig, sizeof(kQueueCopySig), "queued movement copy") &&
+        PatchCall(kQueueCopyCall, kQueueCopy, (void*)CopyQueuedJump, "queued movement copy call"))
         PatchCall(kQueuedApplyCall, kQueuedApply, (void*)ApplyQueuedMove, "queued movement application call");
     g_installed = 1;
     Log("on: aura %d, remote %d, guard %d", g_aura, g_remote, g_guardOn);
