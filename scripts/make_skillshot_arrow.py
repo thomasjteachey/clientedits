@@ -44,6 +44,39 @@ COLORS = {
     "Unacceptable": ((255, 70, 50),   (255, 190, 170)),
 }
 
+# --style line: SkillShot-Line, Marksmanship Sniper Shot 81542-81545. A thin gold
+# bolt. The DLL scales it on its own across the arrow: the body's half-width
+# (kLineHalfV = 0.01 of the texture, skillshot_math.h) becomes the spell's
+# effect radius, which is also spell_hun_sniper_shot's hit half-width. Widths
+# here are given in texture units (fractions of SIZE), not yards.
+LINE_HALF_V = 0.01          # = kLineHalfV
+LINE_HEAD_V = 0.025         # = kLineHeadV
+STYLES = {
+    "arrow": dict(name="SkillShot-Arrow", length=30.0, tail=1.9, neck=2.6, head=4.0,
+                  head_len=4.5, inset=4.0, chevrons=True, colors=COLORS),
+    "line": dict(name="SkillShot-Line", length=39.0, v_tail=LINE_HALF_V, v_neck=LINE_HALF_V,
+                 v_head=LINE_HEAD_V, head_len=3.5, inset=1.5, chevrons=False, colors={
+                     "Acceptable":   ((255, 205, 80), (255, 246, 210)),
+                     "Unacceptable": ((255, 70, 50),  (255, 190, 170)),
+                 }),
+}
+
+
+def use_style(name):
+    global LENGTH, PX_PER_YD, HW_TAIL, HW_NECK, HW_HEAD, HEAD_LEN, INSET, CHEVRONS
+    st = STYLES[name]
+    LENGTH = st["length"]
+    PX_PER_YD = (U1 - U0) * SIZE / LENGTH
+    if "v_tail" in st:      # texture units -> "yards" at this LENGTH
+        HW_TAIL, HW_NECK, HW_HEAD = (st[k] * SIZE / PX_PER_YD for k in ("v_tail", "v_neck", "v_head"))
+    else:
+        HW_TAIL, HW_NECK, HW_HEAD = st["tail"], st["neck"], st["head"]
+    HEAD_LEN, INSET, CHEVRONS = st["head_len"], st["inset"], st["chevrons"]
+    return st
+
+
+INSET, CHEVRONS = 4.0, True
+
 
 def outline(scale):
     """Arrow polygon (and the tail circle) in pixel coords at `scale`."""
@@ -77,7 +110,7 @@ def mask(scale, inset=0.0):
 def draw(fill_rgb, edge_rgb):
     S = SIZE * SS
     full = mask(SS)
-    inner = mask(SS, inset=4.0)
+    inner = mask(SS, inset=INSET)
 
     # fill: alpha ramps up toward the tip, so the direction reads at a glance
     ramp = Image.new("L", (S, S), 0)
@@ -91,7 +124,7 @@ def draw(fill_rgb, edge_rgb):
     chev = Image.new("L", (S, S), 0)
     cd = ImageDraw.Draw(chev)
     y = S / 2
-    for k in range(3):
+    for k in range(3 if CHEVRONS else 0):
         xc = (U0 + (U1 - U0) * (0.30 + 0.17 * k)) * S
         w = 1.6 * PX_PER_YD * SS
         cd.line([(xc - w, y - 1.6 * w), (xc, y), (xc - w, y + 1.6 * w)],
@@ -153,13 +186,15 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--out", default=os.path.join(root, "art", "skillshot"))
     ap.add_argument("--preview", help="also write PNGs here")
+    ap.add_argument("--style", choices=sorted(STYLES), default="arrow")
     a = ap.parse_args()
+    st = use_style(a.style)
 
     dest = os.path.join(a.out, "Interface", "SpellShadow")
     os.makedirs(dest, exist_ok=True)
-    for name, (fill_rgb, edge_rgb) in COLORS.items():
+    for name, (fill_rgb, edge_rgb) in st["colors"].items():
         im = draw(fill_rgb, edge_rgb)
-        path = os.path.join(dest, "SkillShot-Arrow-%s.blp" % name)
+        path = os.path.join(dest, "%s-%s.blp" % (st["name"], name))
         data = write_dxt5_full(im)
         with open(path, "wb") as f:
             f.write(data)
@@ -167,7 +202,7 @@ def main():
         print("%s  %d bytes  %r" % (path, len(data), back))
         if a.preview:
             os.makedirs(a.preview, exist_ok=True)
-            im.save(os.path.join(a.preview, "SkillShot-Arrow-%s.png" % name))
+            im.save(os.path.join(a.preview, "%s-%s.png" % (st["name"], name)))
 
 
 if __name__ == "__main__":

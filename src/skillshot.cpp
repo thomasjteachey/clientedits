@@ -1,6 +1,7 @@
 // skillshot.cpp - a League-style skillshot arrow instead of the round ground
 // reticle, for the spells in [SkillShot] Spells (Frost mage Snowball 81600:
-// a ball that rolls 30 yd from the mage toward the clicked point).
+// a ball that rolls 30 yd from the mage toward the clicked point; Marksmanship
+// Sniper Shot 81542-81545: an arrow that flies the hunter's full range).
 //
 // HOW THE STOCK RETICLE IS DRAWN (Wow.exe 3.3.5a 12340, read statically 2026-12-04)
 // ---------------------------------------------------------------------------
@@ -37,6 +38,24 @@
 //                             stretches the image along caster -> cursor
 //                             (skillshot_math.h). Anything else: stock call.
 // Out of range (idx 1) uses the red arrow, like the stock red circle.
+//
+// SPELL LIST: spell[:yards|R[:texture[:L]]]
+//   R        the arrow is as long as the spell's max range as the client itself
+//            computes it, spellmods included (Hawk Eye = op 5 SPELLMOD_RANGE):
+//            0x00802C30 __cdecl(CGUnit* caster, spellId, float* min, float* max,
+//            target) copies the record and calls 0x801650 -> 0x7FF480, whose
+//            tail (0x7FF737) applies op 5 via 0x7FD970 - the value the cast
+//            path's range test (0x803850) uses.
+//   texture  its own pair, Interface\SpellShadow\<name>-{Acceptable,
+//            Unacceptable}.blp; the [SkillShot] Texture key is the default.
+//   L        a line: the art is stretched across the arrow independently of
+//            its length, to a half-width = the spell's effect radius
+//            (EffectRadiusIndex -> SpellRadius.dbc) from the client's own
+//            0x008019C0 (the stock circle's radius, radius spellmods included).
+//            The server's spell_hun_sniper_shot uses the same radius as the hit
+//            half-width, so one DBC field sets both. Art contract for a line:
+//            skillshot_math.h kLineHalfV.
+// Sniper Shot = 81542..81545:R:SkillShot-Line:L.
 //
 // The textures ship in patch-enUS-A as Interface\SpellShadow\SkillShot-Arrow-
 // {Acceptable,Unacceptable}.blp, next to the stock reticle art. A loose copy
@@ -81,6 +100,10 @@ static const DWORD kSFileOpen      = 0x00424B50;  // stdcall(archive=0, name, fl
 static const BYTE  kSFileOpenSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF };
 static const DWORD kSFileClose     = 0x00422910;  // stdcall(HANDLE)
 static const BYTE  kSFileCloseSig[] = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x85, 0xF6 };
+static const DWORD kRangeById      = 0x00802C30;  // cdecl(caster, spellId, float* min, float* max, target)
+static const BYTE  kRangeByIdSig[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xA8, 0x02, 0x00, 0x00 };
+static const DWORD kPendingRadius  = 0x008019C0;  // cdecl() -> st0: the pending spell's effect radius
+static const BYTE  kPendingRadiusSig[] = { 0x55, 0x8B, 0xEC, 0xA1, 0xE4, 0xF4, 0xD3, 0x00 };
 static const DWORD kObjectPtr      = 0x004D4DB0;
 static const BYTE  kObjectPtrSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C };
 
@@ -107,6 +130,8 @@ typedef void* (__cdecl*    GetGxTex_t)(DWORD h, DWORD a, DWORD b);
 typedef void  (__thiscall* RsSet_t)(void* dev, int state, void* value);
 typedef int   (__stdcall*  SFileOpen_t)(void* archive, const char* name, DWORD flags, void** out);
 typedef int   (__stdcall*  SFileClose_t)(void* h);
+typedef void  (__cdecl*    RangeById_t)(void* caster, int spellId, float* minRange, float* maxRange, void* target);
+typedef float (__cdecl*    PendingRadius_t)();
 typedef void* (__cdecl*    ObjectPtr_t)(DWORD lo, DWORD hi, DWORD typeMask, const char* file, int line);
 
 static const TexCreate_t pTexCreate = (TexCreate_t)kTexCreate;
@@ -116,21 +141,27 @@ static const MatBuild_t  pMatBuild  = (MatBuild_t) kMatBuild;
 static const GetGxTex_t  pGetGxTex  = (GetGxTex_t) kGetGxTex;
 static const RsSet_t     pRsSet     = (RsSet_t)    kRsSet;
 static const ObjectPtr_t pObjectPtr = (ObjectPtr_t)kObjectPtr;
+static const RangeById_t pRangeById = (RangeById_t)kRangeById;
+static const PendingRadius_t pPendingRadius = (PendingRadius_t)kPendingRadius;
 static const SFileOpen_t  pSFileOpen  = (SFileOpen_t) kSFileOpen;
 static const SFileClose_t pSFileClose = (SFileClose_t)kSFileClose;
 
 // --------------------------------------------------------------- settings
 static const int kMaxSpells = 16;
+static const int kMaxTex = 4;
 static int   g_enabled = 1;
 static int   g_debug   = 0;
 static int   g_spellId[kMaxSpells];
-static float g_spellLen[kMaxSpells];
+static float g_spellLen[kMaxSpells];   // yards; 0 = the spell's own max range
+static int   g_spellTex[kMaxSpells];   // index into g_texBase
+static bool  g_spellLine[kMaxSpells];  // width from the spell's effect radius
 static int   g_spellCount = 0;
 static float g_zPad = 5.0f;
-static char  g_texBase[MAX_PATH];     // client-relative, without "-Acceptable.blp"
+static char  g_texBase[kMaxTex][MAX_PATH]; // client-relative, without "-Acceptable.blp"
+static int   g_texCount = 1;
 static char  g_dir[MAX_PATH];
 
-static DWORD g_arrowTex[2];           // 0 ok, 1 out of range; 0 = none
+static DWORD g_arrowTex[kMaxTex][2];   // [texture][0 ok, 1 out of range]; 0 = none
 static bool  g_installed = false;
 
 // ------------------------------------------------------------------- logging
@@ -192,19 +223,19 @@ static void PatchCall(DWORD site, void* to)
     FlushInstructionCache(GetCurrentProcess(), (void*)site, 5);
 }
 
-static void TexPath(int i, char* out, size_t n)
+static void TexPath(int t, int i, char* out, size_t n)
 {
-    _snprintf_s(out, n, _TRUNCATE, "%s-%s.blp", g_texBase, i ? "Unacceptable" : "Acceptable");
+    _snprintf_s(out, n, _TRUNCATE, "%s-%s.blp", g_texBase[t], i ? "Unacceptable" : "Acceptable");
 }
 
 // Asks the client's own file layer (the MPQs, as the texture loader will), so a
 // missing file never becomes the loader's 8x8 green placeholder (0x4B6920,
 // colour 0xFF00FF00 at 0xAC3354) projected over the whole terrain - which is
 // what the first test build drew when the BLP sat loose under Interface\AddOns.
-static bool TexInGame(int i)
+static bool TexInGame(int t, int i)
 {
     char rel[MAX_PATH];
-    TexPath(i, rel, sizeof(rel));
+    TexPath(t, i, rel, sizeof(rel));
     void* h = NULL;
     if (!pSFileOpen(NULL, rel, 0, &h) || !h)
         return false;
@@ -217,18 +248,20 @@ static DWORD __cdecl TexCreateHook(const char* name, DWORD flags, void* status, 
 {
     DWORD const h = pTexCreate(name, flags, status, a4);
     if (name == kTexNameTable[0]) {          // the first pass of the stock loop
-        for (int i = 0; i < 2; ++i) {
-            if (g_arrowTex[i])
-                continue;
-            char rel[MAX_PATH];
-            TexPath(i, rel, sizeof(rel));
-            if (!TexInGame(i)) {
-                Log("%s is not in the client's archives - stock reticle", rel);
-                continue;
+        for (int t = 0; t < g_texCount; ++t) {
+            for (int i = 0; i < 2; ++i) {
+                if (g_arrowTex[t][i])
+                    continue;
+                char rel[MAX_PATH];
+                TexPath(t, i, rel, sizeof(rel));
+                if (!TexInGame(t, i)) {
+                    Log("%s is not in the client's archives - stock reticle", rel);
+                    continue;
+                }
+                g_arrowTex[t][i] = pTexCreate(rel, flags, status, a4);
+                if (g_debug)
+                    Log("created %s -> 0x%08X", rel, g_arrowTex[t][i]);
             }
-            g_arrowTex[i] = pTexCreate(rel, flags, status, a4);
-            if (g_debug)
-                Log("created %s -> 0x%08X", rel, g_arrowTex[i]);
         }
     }
     return h;
@@ -239,26 +272,54 @@ static void __cdecl TexCloseHook(DWORD h)
     bool const first = (h == kStockTex[0]);  // the loop zeroes it after this call
     pTexClose(h);
     if (first) {
-        for (int i = 0; i < 2; ++i) {
-            if (g_arrowTex[i]) {
-                pTexClose(g_arrowTex[i]);
-                g_arrowTex[i] = 0;
+        for (int t = 0; t < kMaxTex; ++t) {
+            for (int i = 0; i < 2; ++i) {
+                if (g_arrowTex[t][i]) {
+                    pTexClose(g_arrowTex[t][i]);
+                    g_arrowTex[t][i] = 0;
+                }
             }
         }
     }
 }
 
 // ---------------------------------------------------------------- the arrow
-static float SpellLength(int spellId)
+// The list entry for the spell, or -1.
+static int SpellEntry(int spellId)
 {
     for (int i = 0; i < g_spellCount; ++i)
         if (g_spellId[i] == spellId)
-            return g_spellLen[i];
-    return 0.0f;
+            return i;
+    return -1;
 }
 
-// The caster's x, y, z and facing, or false.
-static bool CasterPos(BYTE* cast, float* out)
+// The entry's length in yards: fixed, or the spell's max range with the
+// caster's spellmods (Hawk Eye) as the client computes it.
+static float SpellLength(int entry, void* unit)
+{
+    if (g_spellLen[entry] > 0.0f)
+        return g_spellLen[entry];
+    float minRange = 0.0f, maxRange = 0.0f;
+    pRangeById(unit, g_spellId[entry], &minRange, &maxRange, NULL);
+    return (maxRange > 1.0f && maxRange <= 100.0f) ? maxRange : 0.0f;
+}
+
+// Half-width in yards for a line entry: the pending spell's effect radius
+// (EffectRadiusIndex -> SpellRadius.dbc, radius spellmods included) from the
+// client's own 0x8019C0, the value the stock circle would use. 0 = no radius
+// in the DBC; the stock code then uses 1.3889, and so does this.
+static float LineHalfWidth()
+{
+    float w = pPendingRadius();
+    if (!(w > 0.0f))
+        w = 1.3889f;
+    if (w < kMinLineHalfWidth) w = kMinLineHalfWidth;
+    if (w > 10.0f) w = 10.0f;
+    return w;
+}
+
+// The caster's x, y, z and facing (and its CGUnit), or false.
+static bool CasterPos(BYTE* cast, float* out, void** unitOut)
 {
     if (!Readable(cast, kCast_SpellId + 4))
         return false;
@@ -270,6 +331,7 @@ static bool CasterPos(BYTE* cast, float* out)
     if (!unit || !Readable(unit + kUnit_PosX, 16))
         return false;
     memcpy(out, unit + kUnit_PosX, 16);
+    *unitOut = unit;
     return true;
 }
 
@@ -282,46 +344,54 @@ static void __cdecl DecalHook(SkillShotBox* box, DWORD* color, float* extra,
         ? *(int*)(cast + kCast_SpellId) : 0;
     if (GOEditor_ReplacesGroundReticle(spellId))
         return;
-    if (g_installed && spellId && g_arrowTex[idx]) {
-        float const length = SpellLength(spellId);
-        float caster[4];
-        if (length > 0.0f && CasterPos(cast, caster)) {
-            void* const gx = pGetGxTex(g_arrowTex[idx], 0, 0);
-            if (gx) {                       // not loaded yet: stock circle this frame
-                float dx = kCursorPos[0] - caster[0];
-                float dy = kCursorPos[1] - caster[1];
-                float d = sqrtf(dx * dx + dy * dy);
-                if (d < 0.25f) {            // cursor on the caster: use the facing
-                    dx = cosf(caster[3]);
-                    dy = sinf(caster[3]);
-                    d = 1.0f;
-                }
-                dx /= d; dy /= d;
-                float zLo = caster[2] < kCursorPos[2] ? caster[2] : kCursorPos[2];
-                float zHi = caster[2] < kCursorPos[2] ? kCursorPos[2] : caster[2];
-                SkillShotBox ours;
-                float T = 0.0f;
+    int const entry = g_installed && spellId ? SpellEntry(spellId) : -1;
+    DWORD const tex = entry >= 0 ? g_arrowTex[g_spellTex[entry]][idx] : 0;
+    float caster[4];
+    void* unit = NULL;
+    if (tex && CasterPos(cast, caster, &unit)) {
+        float const length = SpellLength(entry, unit);
+        void* const gx = length > 0.0f ? pGetGxTex(tex, 0, 0) : NULL;
+        if (gx) {                           // not loaded yet: stock circle this frame
+            float dx = kCursorPos[0] - caster[0];
+            float dy = kCursorPos[1] - caster[1];
+            float d = sqrtf(dx * dx + dy * dy);
+            if (d < 0.25f) {                // cursor on the caster: use the facing
+                dx = cosf(caster[3]);
+                dy = sinf(caster[3]);
+                d = 1.0f;
+            }
+            dx /= d; dy /= d;
+            float zLo = caster[2] < kCursorPos[2] ? caster[2] : kCursorPos[2];
+            float zHi = caster[2] < kCursorPos[2] ? kCursorPos[2] : caster[2];
+            SkillShotBox ours;
+            float Tu = 0.0f, Tv = 0.0f, width = 0.0f;
+            if (g_spellLine[entry]) {
+                width = LineHalfWidth();
+                SkillShot_LineBox(caster[0], caster[1], dx, dy, length, width,
+                                  zLo - g_zPad, zHi + g_zPad, &ours, &Tu, &Tv);
+            } else {
                 SkillShot_Box(caster[0], caster[1], dx, dy, length,
-                              zLo - g_zPad, zHi + g_zPad, &ours, &T);
-                float A[16], B[16], E[16];
-                pMatBuild(A, B, &ours, NULL, f4, 0);
-                if (SkillShot_Extra(A, dx, dy, T, E)) {
-                    pRsSet(kGxDevice, kRsTexture0, gx);
-                    if (g_debug) {
-                        static DWORD last;
-                        DWORD const now = GetTickCount();
-                        if (now - last > 1000) {
-                            last = now;
-                            Log("arrow idx %d from (%.1f %.1f %.1f) dir (%.3f %.3f) len %.1f "
-                                "box x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f A [%.4f %.4f / %.4f %.4f]",
-                                idx, caster[0], caster[1], caster[2], dx, dy, length,
-                                ours.minX, ours.maxX, ours.minY, ours.maxY, ours.minZ, ours.maxZ,
-                                A[0], A[1], A[4], A[5]);
-                        }
+                              zLo - g_zPad, zHi + g_zPad, &ours, &Tu);
+                Tv = Tu;
+            }
+            float A[16], B[16], E[16];
+            pMatBuild(A, B, &ours, NULL, f4, 0);
+            if (SkillShot_Extra(A, dx, dy, Tu, Tv, E)) {
+                pRsSet(kGxDevice, kRsTexture0, gx);
+                if (g_debug) {
+                    static DWORD last;
+                    DWORD const now = GetTickCount();
+                    if (now - last > 1000) {
+                        last = now;
+                        Log("arrow idx %d from (%.1f %.1f %.1f) dir (%.3f %.3f) len %.1f width %.2f "
+                            "box x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f A [%.4f %.4f / %.4f %.4f]",
+                            idx, caster[0], caster[1], caster[2], dx, dy, length, width,
+                            ours.minX, ours.maxX, ours.minY, ours.maxY, ours.minZ, ours.maxZ,
+                            A[0], A[1], A[4], A[5]);
                     }
-                    pDecal(&ours, color, E, f4, pass, n6, f7);
-                    return;
                 }
+                pDecal(&ours, color, E, f4, pass, n6, f7);
+                return;
             }
         }
     }
@@ -329,6 +399,32 @@ static void __cdecl DecalHook(SkillShotBox* box, DWORD* color, float* extra,
 }
 
 // ------------------------------------------------------------------ settings
+// Snowball 81600 and Tidal Wave 81803: 30 yd. Sniper Shot 81542-81545: the
+// hunter's range (Hawk Eye), a thin gold line as wide as the spell's radius.
+static const char kDefaultSpells[] =
+    "81600:30,81803:30,"
+    "81542:R:SkillShot-Line:L,81543:R:SkillShot-Line:L,"
+    "81544:R:SkillShot-Line:L,81545:R:SkillShot-Line:L";
+
+// Texture slot for a name from the spell list (slot 0 = [SkillShot] Texture).
+// A bare name lives under Interface\SpellShadow\.
+static int TexSlot(const char* name, size_t n)
+{
+    char full[MAX_PATH];
+    if (memchr(name, '\\', n))
+        _snprintf_s(full, sizeof(full), _TRUNCATE, "%.*s", (int)n, name);
+    else
+        _snprintf_s(full, sizeof(full), _TRUNCATE, "Interface\\SpellShadow\\%.*s", (int)n, name);
+    for (int t = 0; t < g_texCount; ++t)
+        if (_stricmp(g_texBase[t], full) == 0)
+            return t;
+    if (g_texCount >= kMaxTex)
+        return 0;
+    strcpy_s(g_texBase[g_texCount], MAX_PATH, full);
+    return g_texCount++;
+}
+
+// spell[:yards|R[:texture[:L]]], comma separated (see the top of this file).
 static void ParseSpells(const char* s)
 {
     g_spellCount = 0;
@@ -337,14 +433,34 @@ static void ParseSpells(const char* s)
         long id = strtol(s, &end, 10);
         if (end == s) { ++s; continue; }
         float len = 30.0f;
+        int tex = 0;
+        bool line = false;
         s = end;
         if (*s == ':') {
-            len = (float)strtod(s + 1, &end);
-            s = end;
+            ++s;
+            if (*s == 'R' || *s == 'r') {
+                len = 0.0f;
+                ++s;
+            } else {
+                len = (float)strtod(s, &end);
+                s = end;
+            }
+            if (*s == ':') {
+                const char* name = ++s;
+                while (*s && *s != ',' && *s != ':' && *s != ' ') ++s;
+                if (s > name)
+                    tex = TexSlot(name, (size_t)(s - name));
+                if (*s == ':' && (s[1] == 'L' || s[1] == 'l')) {
+                    line = true;
+                    s += 2;
+                }
+            }
         }
-        if (id > 0 && len > 1.0f && len <= 100.0f) {
+        if (id > 0 && (len == 0.0f || (len > 1.0f && len <= 100.0f))) {
             g_spellId[g_spellCount] = (int)id;
             g_spellLen[g_spellCount] = len;
+            g_spellTex[g_spellCount] = tex;
+            g_spellLine[g_spellCount] = line;
             ++g_spellCount;
         }
         while (*s && *s != ',') ++s;
@@ -361,16 +477,17 @@ void SkillShot_LoadSettings(const char* dir)
     g_enabled = GetPrivateProfileIntA("SkillShot", "Enabled", 1, ini);
     g_debug   = GetPrivateProfileIntA("SkillShot", "Debug",   0, ini);
 
-    char buf[256];
-    // spell[:length in yards], comma separated
-    GetPrivateProfileStringA("SkillShot", "Spells", "81600:30,81803:30", buf, sizeof(buf), ini);
+    char buf[1024];
+    // Slot 0 first: the spell list may add more after it.
+    GetPrivateProfileStringA("SkillShot", "Texture",
+                             "Interface\\SpellShadow\\SkillShot-Arrow",
+                             g_texBase[0], sizeof(g_texBase[0]), ini);
+    g_texCount = 1;
+    GetPrivateProfileStringA("SkillShot", "Spells", kDefaultSpells, buf, sizeof(buf), ini);
     ParseSpells(buf);
     GetPrivateProfileStringA("SkillShot", "ZPad", "5", buf, sizeof(buf), ini);
     g_zPad = (float)atof(buf);
     if (!(g_zPad >= 0.5f && g_zPad <= 50.0f)) g_zPad = 5.0f;
-    GetPrivateProfileStringA("SkillShot", "Texture",
-                             "Interface\\SpellShadow\\SkillShot-Arrow",
-                             g_texBase, sizeof(g_texBase), ini);
 }
 
 // ------------------------------------------------------------------- install
@@ -389,6 +506,8 @@ void SkillShot_Install()
         !Sig(kGetGxTex,  kGetGxTexSig,  sizeof(kGetGxTexSig),  "TextureGetGxTex") ||
         !Sig(kRsSet,     kRsSetSig,     sizeof(kRsSetSig),     "CGxDevice::RsSet") ||
         !Sig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr") ||
+        !Sig(kRangeById, kRangeByIdSig, sizeof(kRangeByIdSig), "spell range by id") ||
+        !Sig(kPendingRadius, kPendingRadiusSig, sizeof(kPendingRadiusSig), "pending spell radius") ||
         !Sig(kSFileOpen, kSFileOpenSig, sizeof(kSFileOpenSig), "SFile::OpenFileEx") ||
         !Sig(kSFileClose, kSFileCloseSig, sizeof(kSFileCloseSig), "SFile::Close"))
         return;
@@ -400,6 +519,6 @@ void SkillShot_Install()
     PatchCall(kSiteTexCreate, (void*)&TexCreateHook);
     PatchCall(kSiteTexClose,  (void*)&TexCloseHook);
     g_installed = true;
-    Log("installed: %d spell(s), first %d at %.0f yd, zpad %.1f, texture %s, debug=%d",
-        g_spellCount, g_spellId[0], g_spellLen[0], g_zPad, g_texBase, g_debug);
+    Log("installed: %d spell(s), first %d at %.0f yd, zpad %.1f, %d texture(s), first %s, debug=%d",
+        g_spellCount, g_spellId[0], g_spellLen[0], g_zPad, g_texCount, g_texBase[0], g_debug);
 }
