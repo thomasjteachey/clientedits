@@ -57,6 +57,17 @@
 //            skillshot_math.h kLineHalfV.
 // Sniper Shot = 81542..81545:R:SkillShot-Line:L.
 //
+// BEYOND MAX RANGE (2026-12-09): every listed spell is a set-distance shot, so
+// the clicked point only gives the direction. A click past the spell's max
+// range (0x802C30, spellmods included) is pulled in along caster -> point to
+// 0.5 yd inside it before the client stores it, and the cast goes toward the
+// reticle instead of failing "Out of range". Hooked: the left-click pick's
+// call 0x52737A -> 0x80C340(pick*), which copies pick+8/+C/+10 (x, y, z; the
+// transport guid at +0) into the pending cast when [0xD3F4E0] wants a dest
+// (bit 0x40). The arrow also stays the "acceptable" art out there. The server
+// does the same for spells with SPELL_ATTR0_CU_SKILLSHOT (Spell::
+// ClampSkillshotDest), so a client without this DLL still casts.
+//
 // The textures ship in patch-enUS-A as Interface\SpellShadow\SkillShot-Arrow-
 // {Acceptable,Unacceptable}.blp, next to the stock reticle art. A loose copy
 // under Interface\AddOns was NOT found by the loader (test 2026-12-04: the
@@ -105,6 +116,9 @@ static const BYTE  kRangeByIdSig[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xA8, 0x02,
 static const DWORD kPendingRadius  = 0x008019C0;  // cdecl() -> st0: the pending spell's effect radius
 static const BYTE  kPendingRadiusSig[] = { 0x55, 0x8B, 0xEC, 0xA1, 0xE4, 0xF4, 0xD3, 0x00 };
 static const DWORD kObjectPtr      = 0x004D4DB0;
+static const DWORD kSiteStorePoint = 0x0052737A;  // call StorePickPoint in the left-click pick
+static const DWORD kStorePoint     = 0x0080C340;  // cdecl(pick*) -> bool
+static const BYTE  kStorePointSig[] = { 0x55, 0x8B, 0xEC, 0xA1, 0xE4, 0xF4, 0xD3, 0x00 };
 static const BYTE  kObjectPtrSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C };
 
 #define kTexNameTable  ((const char**)0x00AC799C)  // [0] = Spell-Shadow-Acceptable
@@ -112,6 +126,7 @@ static const BYTE  kObjectPtrSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C 
 #define kPendingCast   (*(BYTE**)0x00D3F4E4)
 #define kShadowIdx     (*(int*)0x00AC79A4)         // 0 ok, 1 out of range, 3 hidden
 #define kCursorPos     ((const float*)0x00B74380)
+#define kNeedPoint     (*(DWORD*)0x00D3F4E0)       // 0x20 src, 0x40 dest still wanted
 #define kGxDevice      (*(void**)0x00C5DF88)
 static const int   kCast_SpellId  = 0x20;
 static const int   kCast_CasterLo = 0x10;
@@ -132,6 +147,7 @@ typedef int   (__stdcall*  SFileOpen_t)(void* archive, const char* name, DWORD f
 typedef int   (__stdcall*  SFileClose_t)(void* h);
 typedef void  (__cdecl*    RangeById_t)(void* caster, int spellId, float* minRange, float* maxRange, void* target);
 typedef float (__cdecl*    PendingRadius_t)();
+typedef bool  (__cdecl*    StorePoint_t)(BYTE* pick);
 typedef void* (__cdecl*    ObjectPtr_t)(DWORD lo, DWORD hi, DWORD typeMask, const char* file, int line);
 
 static const TexCreate_t pTexCreate = (TexCreate_t)kTexCreate;
@@ -143,6 +159,7 @@ static const RsSet_t     pRsSet     = (RsSet_t)    kRsSet;
 static const ObjectPtr_t pObjectPtr = (ObjectPtr_t)kObjectPtr;
 static const RangeById_t pRangeById = (RangeById_t)kRangeById;
 static const PendingRadius_t pPendingRadius = (PendingRadius_t)kPendingRadius;
+static const StorePoint_t pStorePoint = (StorePoint_t)kStorePoint;
 static const SFileOpen_t  pSFileOpen  = (SFileOpen_t) kSFileOpen;
 static const SFileClose_t pSFileClose = (SFileClose_t)kSFileClose;
 
@@ -345,7 +362,8 @@ static void __cdecl DecalHook(SkillShotBox* box, DWORD* color, float* extra,
     if (GOEditor_ReplacesGroundReticle(spellId))
         return;
     int const entry = g_installed && spellId ? SpellEntry(spellId) : -1;
-    DWORD const tex = entry >= 0 ? g_arrowTex[g_spellTex[entry]][idx] : 0;
+    // Set distance: past max range the cast still goes, so keep the "acceptable" art.
+    DWORD const tex = entry >= 0 ? g_arrowTex[g_spellTex[entry]][0] : 0;
     float caster[4];
     void* unit = NULL;
     if (tex && CasterPos(cast, caster, &unit)) {
@@ -396,6 +414,41 @@ static void __cdecl DecalHook(SkillShotBox* box, DWORD* color, float* extra,
         }
     }
     pDecal(box, color, extra, f4, pass, n6, f7);
+}
+
+// A click past a listed spell's max range: the same direction, 0.5 yd inside it,
+// at the caster's height (the shot only takes the heading; see the top of the file).
+static bool __cdecl StorePointHook(BYTE* pick)
+{
+    BYTE* const cast = kPendingCast;
+    if (cast && (kNeedPoint & 0x60) == 0x40 && Readable(pick, 0x18) &&
+        !*(DWORD*)pick && !*(DWORD*)(pick + 4) && Readable(cast + kCast_SpellId, 4)) {
+        int const entry = SpellEntry(*(int*)(cast + kCast_SpellId));
+        float caster[4];
+        void* unit = NULL;
+        if (entry >= 0 && CasterPos(cast, caster, &unit)) {
+            float minRange = 0.0f, maxRange = 0.0f;
+            pRangeById(unit, g_spellId[entry], &minRange, &maxRange, NULL);
+            float const keep = maxRange - 0.5f;
+            float const* p = (const float*)(pick + 8);
+            float dx = p[0] - caster[0], dy = p[1] - caster[1], dz = p[2] - caster[2];
+            if (keep > 1.0f && keep < 200.0f && dx * dx + dy * dy + dz * dz > keep * keep) {
+                float const flat = sqrtf(dx * dx + dy * dy);
+                float const k = flat > keep ? keep / flat : 1.0f;
+                BYTE copy[0x18];
+                memcpy(copy, pick, sizeof(copy));
+                float* q = (float*)(copy + 8);
+                q[0] = caster[0] + dx * k;
+                q[1] = caster[1] + dy * k;
+                q[2] = caster[2];
+                if (g_debug)
+                    Log("clamped click (%.1f %.1f %.1f) -> (%.1f %.1f %.1f), max %.1f",
+                        p[0], p[1], p[2], q[0], q[1], q[2], maxRange);
+                return pStorePoint(copy);
+            }
+        }
+    }
+    return pStorePoint(pick);
 }
 
 // ------------------------------------------------------------------ settings
@@ -519,6 +572,11 @@ void SkillShot_Install()
     PatchCall(kSiteTexCreate, (void*)&TexCreateHook);
     PatchCall(kSiteTexClose,  (void*)&TexCloseHook);
     g_installed = true;
+    if (Sig(kStorePoint, kStorePointSig, sizeof(kStorePointSig), "store pick point") &&
+        CallTargets(kSiteStorePoint, kStorePoint))
+        PatchCall(kSiteStorePoint, (void*)&StorePointHook);
+    else
+        Log("beyond-range clamp off: the pick's store call is not stock");
     Log("installed: %d spell(s), first %d at %.0f yd, zpad %.1f, %d texture(s), first %s, debug=%d",
         g_spellCount, g_spellId[0], g_spellLen[0], g_zPad, g_texCount, g_texBase[0], g_debug);
 }
