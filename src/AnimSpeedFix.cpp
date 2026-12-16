@@ -54,6 +54,7 @@
 #include "doublejump.h"
 #include "reactive.h"
 #include "skillshot.h"
+#include "portrait.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
 #define DEFAULT_ATTACK_ANIMS "16,17,18,19,46,49,85,86,87,88,107,117,482"
@@ -566,6 +567,12 @@ static void Install(HMODULE self)
     // arrow BLPs in patch-enUS-A; without them it stays off. [SkillShot], ON.
     SkillShot_LoadSettings(g_dir);
     SkillShot_Install();
+
+    // Balin's Tomb: a unit whose model has a <model>_portrait.m2 beside it (the
+    // converted WC3 portrait models) gets that model, through its own camera, in
+    // its unit-frame portrait, as in WC3. Other models are untouched. [Portrait], ON.
+    Portrait_LoadSettings(g_dir);
+    Portrait_Install();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
