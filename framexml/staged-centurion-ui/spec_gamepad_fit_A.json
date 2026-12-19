@@ -1,0 +1,10 @@
+{
+  "name": "patch-enUS-A",
+  "change": "gamepad-fit-hidebars",
+  "stage": "/tmp/centmode/gamepadui/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGamePad.lua": "ef8abbda40edc3dbca8460ae1a66d2bc",
+    "Interface\\FrameXML\\CenturionGamePadHUD.lua": "be05fad8f5520649488a53a8242f8e6d"
+  }
+}
