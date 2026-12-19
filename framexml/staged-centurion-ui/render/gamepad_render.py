@@ -113,7 +113,7 @@ def slider(c, x, y, label, value, lo, hi, enabled=True, w=180):
     c.text(hi, x + w - 2, y + 22, 10, WHITE if enabled else GREYT, anchor='ra')
 
 
-def render(out, page='gamepad'):
+def render(out, page='gamepad', tab=0):
     c = Canvas()
     # dialog background + border
     bg = art('UI-DialogBox-Background.png')
@@ -151,7 +151,7 @@ def render(out, page='gamepad'):
     c.border(px, py, pw, ph, 'UI-Tooltip-Border.png', 16, bg=(10, 10, 10, 200))
     x0, y0 = px, py
     if page == 'buttons':
-        buttons_page(c, x0, y0, pw)
+        buttons_page(c, x0, y0, pw, tab)
     else:
         gamepad_page(c, x0, y0, pw)
     chrome_buttons(c)
@@ -229,36 +229,37 @@ def name_of(cmd):
     return cmd
 
 
-def buttons_page(c, x0, y0, pw):
+def buttons_page(c, x0, y0, pw, tab=0):
     import re
     src = open(os.path.join(HERE, '..', '..', '..', 'src', 'gamepad.cpp'), encoding='utf-8').read()
     defaults = dict(re.findall(r'\{ "([A-Z+]+)",\s+"([A-Z0-9_]+)" \}', src))
     c.text('Gamepad Buttons', x0 + 16, y0 + 16, 16, GOLD)
-    sub = ('Click a slot to choose what that button does. Hold LT or RT on the controller '
-           'to use the second and third columns.')
+    sub = ('Pick a tab, then click a slot to choose what that button does: on its own, '
+           'or while you hold LT, RT or both on the controller.')
     sh = c.wrap(sub, x0 + 16, y0 + 40, 10, WHITE, pw - 48)
-    top = y0 + 40 + sh
-    for col, head in enumerate(('Press', 'Hold LT +', 'Hold RT +')):
-        c.text(head, x0 + 16 + 110 + col * 154, top + 18, 12, GOLD)
+    top = y0 + 40 + sh + 14
+    # OptionsFrameTabButtonTemplate: 24 tall, text + padding wide, overlapping by 16
+    tx = x0 + 16
+    active, inactive = art('UI-OptionsFrame-ActiveTab.png'), art('UI-OptionsFrame-InActiveTab.png')
+    for k, label in enumerate(('Press', 'Hold LT', 'Hold RT', 'Hold LT + RT')):
+        tw = c.d.textlength(label, font=font(10)) / S + 40
+        c.blit(active if k == tab else inactive, tx, top - (3 if k == tab else 0), tw, 27 if k == tab else 24)
+        c.text(label, tx + tw / 2, top + 14, 10, WHITE if k == tab else GOLD, anchor='mm')
+        tx += tw - 16
+    c.rect(x0 + 16, top + 23, pw - 32, 1, (255, 255, 255, 60))
     rows = [('A', 'A'), ('B', 'B'), ('X', 'X'), ('Y', 'Y'), ('LB', 'LB'), ('RB', 'RB'),
             ('DPADUP', 'D-pad up'), ('DPADDOWN', 'D-pad down'), ('DPADLEFT', 'D-pad left'),
             ('DPADRIGHT', 'D-pad right'), ('LS', 'L3 (press left stick)'),
             ('RS', 'R3 (press right stick)'), ('START', 'Start'), ('BACK', 'Back')]
+    pre = ('', 'LT+', 'RT+', 'LT+RT+')[tab]
     btn = art('UI-Panel-Button-Up.png')
     for r, (key, label) in enumerate(rows):
-        cy = top + 42 + r * 24 + 5
-        c.text(label, x0 + 16, cy, 10, WHITE, anchor='lm')
-        for col, pre in enumerate(('', 'LT+', 'RT+')):
-            bx = x0 + 16 + 110 + col * 154
-            c.blit(btn, bx, cy - 10.5, 150, 21, crop=(0.0, 0.0, 0.625, 0.6875))
-            n = name_of(defaults.get(pre + key))
-            f = font(10)
-            if n:
-                while c.d.textlength(n, font=f) / S > 140 and len(n) > 4:
-                    n = n[:-2] + '…' if not n.endswith('…') else n[:-2] + '…'
-                c.text(n, bx + 75, cy, 10, WHITE, anchor='mm')
-            else:
-                c.text('None', bx + 75, cy, 10, GREYT, anchor='mm')
+        cy = top + 24 + 14 + r * 26 + 6
+        c.text(label, x0 + 16 + 8, cy, 12, WHITE, anchor='lm')
+        bx = x0 + 16 + 8 + 190
+        c.blit(btn, bx, cy - 11, 280, 22, crop=(0.0, 0.0, 0.625, 0.6875))
+        n = name_of(defaults.get(pre + key))
+        c.text(n or 'None', bx + 140, cy, 10, WHITE if n else GREYT, anchor='mm')
     c.blit(btn, x0 + 16, y0 + 570 - 16 - 22, 150, 22, crop=(0.0, 0.0, 0.625, 0.6875))
     c.text('Reset to defaults', x0 + 16 + 75, y0 + 570 - 16 - 11, 12, GOLD, anchor='mm')
     c.text('Changes apply at once.', x0 + 16 + 150 + 12, y0 + 570 - 16 - 11, 10, GREYT, anchor='lm')
@@ -267,3 +268,4 @@ def buttons_page(c, x0, y0, pw):
 if __name__ == '__main__':
     render(os.path.join(HERE, 'gamepad_preview.png'))
     render(os.path.join(HERE, 'gamepad_buttons_preview.png'), page='buttons')
+    render(os.path.join(HERE, 'gamepad_buttons_lt_preview.png'), page='buttons', tab=1)

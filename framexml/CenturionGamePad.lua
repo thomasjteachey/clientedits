@@ -198,7 +198,7 @@ local BUTTONS = {
 	{ "LS", "L3 (press left stick)" }, { "RS", "R3 (press right stick)" },
 	{ "START", "Start" }, { "BACK", "Back" },
 };
-local LAYERS = { { "", "Press" }, { "LT+", "Hold LT +" }, { "RT+", "Hold RT +" } };
+local LAYERS = { { "", "Press" }, { "LT+", "Hold LT" }, { "RT+", "Hold RT" }, { "LT+RT+", "Hold LT + RT" } };
 local ALL_PREFIXES = { "", "LT+", "RT+", "LT+RT+" };
 local PAD_COMMANDS = {
 	{ "CURSOR", "Cursor mode (on / off)" },
@@ -219,7 +219,7 @@ local bsubtitle = bpanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmal
 bsubtitle:SetPoint("TOPLEFT", btitle, "BOTTOMLEFT", 0, -8);
 bsubtitle:SetPoint("RIGHT", bpanel, "RIGHT", -32, 0);
 bsubtitle:SetJustifyH("LEFT");
-bsubtitle:SetText("Click a slot to choose what that button does. Hold LT or RT on the controller to use the second and third columns.");
+bsubtitle:SetText("Pick a tab, then click a slot to choose what that button does: on its own, or while you hold LT, RT or both on the controller.");
 
 local map = {};
 local mapString = nil;
@@ -364,30 +364,51 @@ local function OpenMenu(slot)
 	PlaySound("igMainMenuOptionCheckBoxOn");
 end
 
--- the grid
-for column, layer in ipairs(LAYERS) do
-	local header = bpanel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-	header:SetPoint("TOPLEFT", bsubtitle, "BOTTOMLEFT", 110 + (column - 1) * 154, -18);
-	header:SetText(layer[2]);
-end
-
-for row, button in ipairs(BUTTONS) do
-	local label = bpanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
-	label:SetPoint("TOPLEFT", bsubtitle, "BOTTOMLEFT", 0, -42 - (row - 1) * 24);
-	label:SetText(button[2]);
-	for column, layer in ipairs(LAYERS) do
-		local slot = CreateFrame("Button", "CenturionGamePadSlot"..row.."_"..column, bpanel, "UIPanelButtonTemplate");
-		slot:SetWidth(150);
-		slot:SetHeight(21);
-		slot:SetPoint("LEFT", label, "LEFT", 110 + (column - 1) * 154, 0);
-		slot.key = layer[1]..button[1];
-		local text = slot:GetFontString();
-		text:SetFontObject("GameFontHighlightSmall");
-		text:SetWidth(140);
-		text:SetHeight(12);
-		slot:SetScript("OnClick", OpenMenu);
-		tinsert(slots, slot);
+-- the tabs: one layer at a time
+local layer = 1;
+bpanel.numTabs = #LAYERS;
+for index, entry in ipairs(LAYERS) do
+	local tab = CreateFrame("Button", "CenturionGamePadButtonsPanelTab"..index, bpanel, "OptionsFrameTabButtonTemplate");
+	tab:SetID(index);
+	tab:SetText(entry[2]);
+	if ( index == 1 ) then
+		tab:SetPoint("TOPLEFT", bsubtitle, "BOTTOMLEFT", 0, -14);
+	else
+		tab:SetPoint("LEFT", "CenturionGamePadButtonsPanelTab"..(index - 1), "RIGHT", -16, 0);
 	end
+	PanelTemplates_TabResize(tab, 0);
+	tab:SetScript("OnClick", function(self)
+		layer = self:GetID();
+		PanelTemplates_SetTab(bpanel, layer);
+		CloseDropDownMenus();
+		PlaySound("igCharacterInfoTab");
+		bpanel.Refresh();
+	end);
+end
+PanelTemplates_SetTab(bpanel, 1);
+
+local tabLine = bpanel:CreateTexture(nil, "ARTWORK");
+tabLine:SetTexture(1, 1, 1, 0.2);
+tabLine:SetHeight(1);
+tabLine:SetPoint("TOPLEFT", "CenturionGamePadButtonsPanelTab1", "BOTTOMLEFT", 0, 1);
+tabLine:SetPoint("RIGHT", bpanel, "RIGHT", -16, 0);
+
+-- the grid: one slot per button, for the layer on the open tab
+for row, button in ipairs(BUTTONS) do
+	local label = bpanel:CreateFontString(nil, "ARTWORK", "GameFontHighlight");
+	label:SetPoint("TOPLEFT", "CenturionGamePadButtonsPanelTab1", "BOTTOMLEFT", 8, -14 - (row - 1) * 26);
+	label:SetText(button[2]);
+	local slot = CreateFrame("Button", "CenturionGamePadSlot"..row, bpanel, "UIPanelButtonTemplate");
+	slot:SetWidth(280);
+	slot:SetHeight(22);
+	slot:SetPoint("LEFT", label, "LEFT", 190, 0);
+	slot.button = button[1];
+	local text = slot:GetFontString();
+	text:SetFontObject("GameFontHighlightSmall");
+	text:SetWidth(266);
+	text:SetHeight(12);
+	slot:SetScript("OnClick", OpenMenu);
+	tinsert(slots, slot);
 end
 
 local reset = CreateFrame("Button", "CenturionGamePadResetButtons", bpanel, "UIPanelButtonTemplate");
@@ -409,6 +430,7 @@ bnote:SetJustifyH("LEFT");
 function bpanel.Refresh()
 	local present = ParseMap();
 	for _, slot in ipairs(slots) do
+		slot.key = LAYERS[layer][1]..slot.button;
 		slot:SetText(CommandName(map[slot.key]));
 		if ( present ) then
 			slot:Enable();
