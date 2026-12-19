@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "gamepad-noturnrate",
+  "stage": "/tmp/centmode/gamepadui/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGamePad.lua": "8faef285a7fb77458af135db8b656664"
+  }
+}
