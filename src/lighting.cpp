@@ -13,7 +13,12 @@
 //   the multiplier is ambient / (ambient + direct * N.L), from the client's own
 //   day/night colours, so dusk and night shadows fade by themselves. Indoors the
 //   sun term is off (the player's outdoors flag); the occlusion stays.
-//   Ctrl+F9 switches it off and on in game. The ini is re-read when it changes.
+//   The switch is the centurionGraphics CVar, a checkbox on Video > Effects
+//   (framexml/CenturionGraphics.lua): read every 250 ms, saved to the ini as
+//   [Lighting] Enabled, effective at once. The hooks and the readable depth
+//   buffer are set up for every client at start whether it is on or off, so the
+//   box never needs a restart; [Lighting] Hooks = 0 leaves the renderer stock.
+//   The other [Lighting] keys are re-read when the ini changes.
 //
 // HOW IT GETS A READABLE DEPTH BUFFER
 //   Direct3D 9 cannot sample an ordinary depth surface, but it can sample an
@@ -82,6 +87,12 @@ static const DWORD kGetActiveGuid      = 0x004D3790;
 static const BYTE  kGetActiveGuidSig[] = { 0x64, 0x8B, 0x0D, 0x2C, 0x00, 0x00, 0x00, 0xA1 };
 static const DWORD kObjectPtr          = 0x004D4DB0;
 static const BYTE  kObjectPtrSig[]     = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C };
+static const DWORD kCVarRegister       = 0x00767FC0;   // cdecl, 9 args (gamepad.cpp, nametag.cpp)
+static const BYTE  kCVarRegisterSig[]  = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53 };
+static const DWORD kCVarLookup         = 0x00767460;   // cdecl(name) -> CVar* or 0
+static const BYTE  kCVarLookupSig[]    = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x85, 0xC0 };
+static const int   kCVarValue          = 0x28;         // char* current value
+static const char  kCVarName[]         = "centurionGraphics";
 static const DWORD kUnitOutdoors       = 0x0071B7F0;
 static const BYTE  kUnitOutdoorsSig[]  = { 0x8B, 0x89, 0xB8, 0x00, 0x00, 0x00, 0x51, 0xE8 };
 
@@ -108,6 +119,9 @@ static const DWORD kTypeMaskPlayer = 0x10;
 typedef UINT64 (__cdecl*    GetActiveGuid_t)();
 typedef void*  (__cdecl*    ObjectPtr_t)(DWORD lo, DWORD hi, DWORD mask, const char* file, int line);
 typedef bool   (__fastcall* UnitOutdoors_t)(void* unit, void* unused);
+typedef void*  (__cdecl*    CVarRegister_t)(const char* name, int unknown, int flags, const char* def,
+                                            void* callback, int category, int unk0, int userArg, int unk1);
+typedef void*  (__cdecl*    CVarLookup_t)(const char* name);
 typedef HRESULT (__stdcall* Reset_t)(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp);
 
 static const D3DFORMAT kIntz = (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');
@@ -117,7 +131,8 @@ static const int kVtCreateDevice = 16;   // IDirect3D9
 static const int kVtReset        = 16;   // IDirect3DDevice9
 
 // --------------------------------------------------------------- settings
-static int   g_enabled       = 0;
+static int   g_enabled       = 0;     // the effect (centurionGraphics); hooks go in regardless
+static int   g_hooks         = 1;     // 0 = leave the renderer stock
 static int   g_debug         = 0;     // 0 off, 1 AO only, 2 shadow only, 3 both (grey)
 static int   g_logFrames     = 2;     // log this many frames' inputs after each (re)start
 static float g_resolution    = 0.5f;
@@ -141,8 +156,9 @@ static FILETIME g_iniTime;
 // ------------------------------------------------------------------ state
 static bool  g_installed = false;
 static bool  g_failed    = false;     // a fault in the pass: off for the session
-static bool  g_active    = true;      // Ctrl+F9
-static bool  g_toggleDown = false;
+static bool  g_active    = false;     // centurionGraphics, polled
+static bool  g_cvarOk    = false;
+static DWORD g_nextCVarMs = 0;
 static bool  g_ownDepth  = false;     // we replaced the automatic depth buffer
 static bool  g_saidNoDepth = false;
 static int   g_logLeft   = 0;
@@ -285,6 +301,8 @@ void Lighting_LoadSettings(const char* dir)
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_hooks   = GetPrivateProfileIntA("Lighting", "Hooks", 1, g_ini);
+    g_active  = g_enabled != 0;
     ReadSettings();
     IniTime(g_iniTime);
 }
@@ -538,36 +556,48 @@ static bool PlayerOutdoors(bool& outdoors)
     }
 }
 
-static bool OurWindowFocused()
+// Register centurionGraphics once the world Lua exists (nametag.cpp's hook).
+void Lighting_WorldLuaReady()
 {
-    DWORD pid = 0;
-    HWND fg = GetForegroundWindow();
-    return fg && GetWindowThreadProcessId(fg, &pid) && pid == GetCurrentProcessId();
+    if (!g_cvarOk) return;
+    __try {
+        ((CVarRegister_t)kCVarRegister)(kCVarName, 0, 0x10, g_enabled ? "1" : "0", NULL, 4, 0, 1, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_cvarOk = false;
+        Log("registering %s faulted - the Video options box will not show", kCVarName);
+    }
 }
 
 static void PollControls()
 {
-    bool down = OurWindowFocused() && (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
-                (GetAsyncKeyState(VK_F9) & 0x8000);
-    if (down && !g_toggleDown) {
-        g_active = !g_active;
-        Log("Ctrl+F9: lighting %s", g_active ? "on" : "off");
-    }
-    g_toggleDown = down;
-
     DWORD now = GetTickCount();
+    if (g_cvarOk && (int)(now - g_nextCVarMs) >= 0) {
+        g_nextCVarMs = now + 250;
+        BYTE* cv = (BYTE*)((CVarLookup_t)kCVarLookup)(kCVarName);
+        const char* v = cv ? *(const char**)(cv + kCVarValue) : NULL;
+        if (v && *v) {
+            bool on = atoi(v) != 0;
+            if (on != g_active) {
+                g_active = on;
+                g_enabled = on ? 1 : 0;
+                g_logLeft = on ? g_logFrames : 0;
+                WritePrivateProfileStringA("Lighting", "Enabled", on ? "1" : "0", g_ini);
+                IniTime(g_iniTime);
+                Log("%s = %s: graphics %s", kCVarName, v, on ? "on" : "off");
+            }
+        }
+    }
+
     if (now - g_lastTick < 1000)
         return;
     g_lastTick = now;
     FILETIME t;
     if (IniTime(t) && CompareFileTime(&t, &g_iniTime) != 0) {
         g_iniTime = t;
-        int enabled = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
         ReadSettings();
-        g_active = enabled != 0;
-        Log("ini changed: re-read [Lighting] (%s, debug %d, resolution %.2f, AO %.2f/%.2f yd, "
-            "shadow %.2f/%.1f yd)", g_active ? "on" : "off", g_debug, g_resolution, g_aoStrength,
-            g_aoRadius, g_shStrength, g_shLength);
+        Log("ini changed: re-read [Lighting] (debug %d, resolution %.2f, AO %.2f/%.2f yd, "
+            "shadow %.2f/%.1f yd)", g_debug, g_resolution, g_aoStrength, g_aoRadius, g_shStrength,
+            g_shLength);
     }
 }
 
@@ -819,8 +849,8 @@ static __declspec(naked) void FrameThunk()
 // ------------------------------------------------------------------- install
 void Lighting_Install()
 {
-    if (!g_enabled) {
-        Log("off ([Lighting] Enabled = 0)");
+    if (!g_hooks) {
+        Log("off ([Lighting] Hooks = 0): the renderer is left stock");
         return;
     }
     if (!Sig(kCreateDeviceCtxAt, kCreateDeviceCtx, sizeof(kCreateDeviceCtx), "CreateDevice call") ||
@@ -840,8 +870,10 @@ void Lighting_Install()
         return;
     }
     g_installed = true;
-    Log("installed: resolution %.2f, AO %.2f x %.2f yd (%d samples), shadow %.2f x %.1f yd "
-        "(%d steps, %.1f yd thick), debug %d; Ctrl+F9 toggles",
-        g_resolution, g_aoStrength, g_aoRadius, g_aoSamples, g_shStrength, g_shLength,
-        g_shSteps, g_shThickness, g_debug);
+    g_cvarOk = Sig(kCVarRegister, kCVarRegisterSig, sizeof(kCVarRegisterSig), "CVar::Register") &&
+               Sig(kCVarLookup, kCVarLookupSig, sizeof(kCVarLookupSig), "CVar lookup");
+    Log("installed (graphics %s): resolution %.2f, AO %.2f x %.2f yd (%d samples), shadow %.2f x %.1f yd "
+        "(%d steps, %.1f yd thick), debug %d; switch = %s",
+        g_active ? "on" : "off", g_resolution, g_aoStrength, g_aoRadius, g_aoSamples, g_shStrength, g_shLength,
+        g_shSteps, g_shThickness, g_debug, g_cvarOk ? kCVarName : "ini only");
 }

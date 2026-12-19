@@ -47,6 +47,7 @@
 #include "nametag.h"
 #include "spectate.h"
 #include "gamepad.h"
+#include "lighting.h"
 #include "unitbars.h"
 
 static char g_dir[MAX_PATH] = { 0 };
@@ -469,6 +470,7 @@ extern "C" void __cdecl NameTagWorldLuaReady()
     UnitBars_WorldLuaReady();      // its Lua functions ride on this hook (unitbars.h)
     Spectate_WorldLuaReady();      // CenturionSpectate too (spectate.h)
     GamePad_WorldLuaReady();       // the gamepad* CVars of the Gamepad options page (gamepad.h)
+    Lighting_WorldLuaReady();      // centurionGraphics, the Video > Effects checkbox (lighting.h)
     if (g_lookupOk)
         Log("world Lua ready: centurionNameTags %s", ((CVarLookup_t)kCVarLookup)("centurionNameTags") ? "present" : "MISSING");
 }

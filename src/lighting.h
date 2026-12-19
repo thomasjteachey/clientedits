@@ -12,3 +12,7 @@ void Lighting_LoadSettings(const char* dir);
 // Must run before the client creates its Direct3D device (DllMain does).
 // Fails safe on any mismatch: logs and leaves the stock renderer alone.
 void Lighting_Install();
+
+// Register the centurionGraphics CVar (the Video > Effects checkbox). Called from
+// nametag.cpp's world-Lua hook, like the gamepad CVars.
+void Lighting_WorldLuaReady();

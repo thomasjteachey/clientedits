@@ -585,8 +585,9 @@ static void Install(HMODULE self)
 
     // Screen-space ambient occlusion + sun contact shadows, drawn between the
     // solid world and the water; swaps the automatic depth buffer for a
-    // readable INTZ one at device creation (or reads Lumenveil's). Ctrl+F9
-    // toggles in game. [Lighting], OFF.
+    // readable INTZ one at device creation (or reads Lumenveil's). Hooks for
+    // everyone; the effect follows the centurionGraphics CVar (Video > Effects
+    // checkbox), OFF by default.
     Lighting_LoadSettings(g_dir);
     Lighting_Install();
 }
