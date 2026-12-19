@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "quickkeybind-to-keybindings",
+  "stage": "/tmp/centmode/qkb/stageC",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionQuickKeybind.lua": "192dcfba35c73f3c84830750641c9d14"
+  }
+}

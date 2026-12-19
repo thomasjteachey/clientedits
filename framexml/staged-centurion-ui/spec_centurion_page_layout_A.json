@@ -1,0 +1,11 @@
+{
+  "name": "patch-enUS-A",
+  "change": "centurion-page-layout",
+  "stage": "/tmp/centmode/qkb/stageB",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionQuickKeybind.lua": "b7a863db8f6dc4a20e786d1d026b55ed",
+    "Interface\\FrameXML\\CenturionNameTags.lua": "bc6e07655b7b3fcaebfa1fd67a97149b",
+    "Interface\\FrameXML\\CenturionComboPoints.lua": "57bfb3cf7d375e74f2116a84a22e045a"
+  }
+}
