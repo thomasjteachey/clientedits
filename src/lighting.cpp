@@ -679,14 +679,24 @@ static void RunPass(IDirect3DDevice9* dev)
             farLimit = fc * 0.98f;
     }
 
-    // Sun: against the client's own shadow-casting direction.
+    // Sun: against the client's own shadow-casting direction, steepened the way
+    // the client's model shadows steepen it (0x7BB570: z' = max(5 z, -1.2), then
+    // normalised), so our shadows lie exactly under the stock ones instead of
+    // stretching three times as far. sunElev keeps the raw height for the
+    // dusk fade.
     float sunW[3] = { 0, 0, 0 };
+    float sunElev = 0.0f;
     BYTE* li = kLightInfo;
     if (li) {
         const float* l = (const float*)(li + kLight_Dir);
         float len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
-        if (_finite(len) && len > 1e-4f)
-            for (int i = 0; i < 3; ++i) sunW[i] = -l[i] / len;
+        if (_finite(len) && len > 1e-4f) {
+            sunElev = -l[2] / len;
+            float d[3] = { l[0] / len, l[1] / len, l[2] / len * 5.0f };
+            if (d[2] < -1.2f) d[2] = -1.2f;
+            float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            for (int i = 0; i < 3; ++i) sunW[i] = -d[i] / dl;
+        }
     }
     float sunV[3];
     for (int j = 0; j < 3; ++j)
@@ -698,7 +708,7 @@ static void RunPass(IDirect3DDevice9* dev)
     PlayerOutdoors(outdoors);
     float target = (outdoors || g_indoorShadows) ? 1.0f : 0.0f;
     g_outdoor += (target - g_outdoor) * 0.1f;
-    float sunUp = sunW[2] * 5.0f;
+    float sunUp = sunElev * 5.0f;
     sunUp = sunUp < 0 ? 0 : sunUp > 1 ? 1 : sunUp;
     float ambL = Luminance(kAmbientColor), dirL = Luminance(kDirectColor);
     float shadowW = (sl > 1e-4f && dirL > 0.01f) ? g_shStrength * sunUp * g_outdoor : 0.0f;
