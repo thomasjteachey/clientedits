@@ -104,6 +104,12 @@ static const BYTE  kObjectPtrSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C 
 static const DWORD kExecute       = 0x00819210;
 static const BYTE  kExecuteSig[]  = { 0x55, 0x8B, 0xEC, 0x51, 0x83, 0x05, 0xA0, 0x13, 0xD4, 0x00, 0x01 };
 
+static const DWORD kCVarRegister  = 0x00767FC0;   // cdecl, 9 args (nametag.cpp)
+static const BYTE  kCVarRegSig[]  = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53 };
+static const DWORD kCVarLookup    = 0x00767460;   // cdecl(name) -> CVar* or 0 (Lua GetCVar)
+static const BYTE  kCVarLookupSig[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x85, 0xC0 };
+static const int   kCVarValue     = 0x28;         // char* current value (GetCVar 0x51008B)
+
 static const DWORD kInputControl  = 0x00C24954;   // CGInputControl*
 static const DWORD kTimeMs        = 0x00B499A4;
 static const DWORD kTaint         = 0x00D4139C;
@@ -125,6 +131,9 @@ typedef float (__thiscall *GetFacing_t)(void* unit);
 typedef unsigned __int64 (__cdecl *GetActiveGuid_t)();
 typedef void* (__cdecl    *ObjectPtr_t)(DWORD lo, DWORD hi, DWORD typeMask, const char* file, int line);
 typedef void  (__cdecl    *Execute_t)(const char* code, const char* source, int taint);
+typedef void* (__cdecl    *CVarRegister_t)(const char* name, int unknown, int flags, const char* def,
+                                         void* callback, int category, int unk0, int userArg, int unk1);
+typedef void* (__cdecl    *CVarLookup_t)(const char* name);
 
 // ------------------------------------------------------------------ XInput
 // The struct layout of <xinput.h>, declared here so the DLL links nothing new:
@@ -441,6 +450,79 @@ static bool OurWindowActive()
     return pid == GetCurrentProcessId();
 }
 
+// ------------------------------------------------------------------ options
+// The Gamepad page under Interface > Game > Centurion (FrameXML
+// CenturionGamePad.lua in patch-enUS-A) reads and writes these CVars. They are
+// registered without a callback (the client's own CVars do that too: 0x401BA7)
+// when the world UI's Lua is built, with the ini's value as the default; Tick
+// polls them and copies a change into the setting and into the ini, which is
+// what carries it to the next session (Config.wtf is read before they exist).
+struct Option { const char* cvar; const char* iniKey; int* i; float* f; float lo, hi; };
+static int g_cvarOk = 0;
+static DWORD g_nextPollMs = 0;
+static Option g_options[] = {
+    { "gamepadEnabled",       "Enabled",       &g_enabled,      NULL,           0, 1 },
+    { "gamepadFaceMovement",  "FaceMovement",  &g_faceMovement, NULL,           0, 1 },
+    { "gamepadFollowCamera",  "FollowCamera",  &g_followCamera, NULL,           0, 1 },
+    { "gamepadInvertY",       "InvertY",       &g_invertY,      NULL,           0, 1 },
+    { "gamepadCameraSpeed",   "CameraSpeed",   NULL, &g_cameraSpeed,  0.2f, 4.0f },
+    { "gamepadTurnSpeed",     "TurnRate",      NULL, &g_turnRate,     2.0f, 40.0f },
+    { "gamepadLeftDeadzone",  "LeftDeadzone",  NULL, &g_leftDead,     0.05f, 0.6f },
+    { "gamepadRightDeadzone", "RightDeadzone", NULL, &g_rightDead,    0.05f, 0.6f },
+    { "gamepadCursorSpeed",   "CursorSpeed",   NULL, &g_cursorSpeed,  0.2f, 4.0f },
+};
+static const int kNumOptions = sizeof(g_options) / sizeof(g_options[0]);
+
+static void FormatOption(const Option& o, char* buf, size_t n)
+{
+    if (o.i) _snprintf_s(buf, n, _TRUNCATE, "%d", *o.i);
+    else     _snprintf_s(buf, n, _TRUNCATE, "%.2f", *o.f);
+}
+
+void GamePad_WorldLuaReady()
+{
+    if (!g_cvarOk) return;
+    CVarRegister_t reg = (CVarRegister_t)kCVarRegister;
+    for (int k = 0; k < kNumOptions; ++k) {
+        char def[32];
+        FormatOption(g_options[k], def, sizeof(def));
+        __try {
+            reg(g_options[k].cvar, 0, 0x10, def, NULL, 4, 0, 1, 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("registering %s faulted - options page disabled", g_options[k].cvar);
+            g_cvarOk = 0;
+            return;
+        }
+    }
+}
+
+static void PollOptions(DWORD now)
+{
+    if (!g_cvarOk || (int)(now - g_nextPollMs) < 0) return;
+    g_nextPollMs = now + 250;
+    char ini[MAX_PATH];
+    ini[0] = 0;
+    for (int k = 0; k < kNumOptions; ++k) {
+        Option& o = g_options[k];
+        BYTE* cv = (BYTE*)((CVarLookup_t)kCVarLookup)(o.cvar);
+        if (!cv) continue;
+        const char* v = *(const char**)(cv + kCVarValue);
+        if (!v || !*v) continue;
+        float x = (float)atof(v);
+        if (x < o.lo) x = o.lo;
+        if (x > o.hi) x = o.hi;
+        bool changed;
+        if (o.i) { int n = x >= 0.5f ? 1 : 0; changed = n != *o.i; *o.i = n; }
+        else     { changed = fabsf(x - *o.f) > 0.001f; *o.f = x; }
+        if (!changed) continue;
+        if (!ini[0]) _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
+        char buf[32];
+        FormatOption(o, buf, sizeof(buf));
+        WritePrivateProfileStringA("GamePad", o.iniKey, buf, ini);
+        if (g_debug) Log("%s -> %s", o.cvar, buf);
+    }
+}
+
 // ------------------------------------------------------------------ per frame
 static void SetMoveBit(void* ic, DWORD bit, bool want, DWORD now)
 {
@@ -478,10 +560,15 @@ static void ReleaseAll(void* ic, DWORD now)
 
 static void Tick(void* ic, float dt)
 {
+    DWORD now = *(DWORD*)kTimeMs;
+    PollOptions(now);
+    if (!g_enabled) {                              // turned off on the options page
+        if (g_moveBits || g_camHeld || g_prevButtons) ReleaseAll(ic, now);
+        return;
+    }
     if (!g_xinputTried) LoadXInput();
     if (!pXInputGetState || !ic) return;
 
-    DWORD now = *(DWORD*)kTimeMs;
     if (dt < 0 || dt > 0.25f) dt = 0.25f;
 
     // find a pad: a disconnected slot is slow to query, so scan every 2 s
@@ -713,8 +800,6 @@ void GamePad_LoadSettings(const char* dir)
 
 void GamePad_Install()
 {
-    if (!g_enabled)
-        return;
     if (!VerifySig(kSiteFrameSigAt, kSiteFrameSig, sizeof(kSiteFrameSig), "input update call") ||
         !VerifySig(kSetControl, kSetControlSig, sizeof(kSetControlSig), "SetControl") ||
         !VerifySig(kGetCamera, kGetCameraSig, sizeof(kGetCameraSig), "GetCamera") ||
@@ -728,6 +813,8 @@ void GamePad_Install()
         g_enabled = 0;
         return;
     }
+    g_cvarOk = VerifySig(kCVarRegister, kCVarRegSig, sizeof(kCVarRegSig), "CVar::Register") &&
+               VerifySig(kCVarLookup, kCVarLookupSig, sizeof(kCVarLookupSig), "CVar lookup");
     pInputUpdate   = (InputUpdate_t)kInputUpdate;
     pSetControl    = (SetControl_t)kSetControl;
     pGetCamera     = (GetCamera_t)kGetCamera;

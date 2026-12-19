@@ -9,3 +9,7 @@
 
 void GamePad_LoadSettings(const char* dir);
 void GamePad_Install();
+
+// The world UI's Lua is being built (nametag.cpp's hook): register the gamepad*
+// CVars the Gamepad options page uses.
+void GamePad_WorldLuaReady();
