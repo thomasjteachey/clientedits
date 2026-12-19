@@ -177,11 +177,10 @@ def gamepad_page(c, x0, y0, pw):
     sx, sy = x + 2 + 8, y + 12 + 24
     w = 165
     slider(c, sx, sy, 'Camera speed', '1.00', '0.20', '4.00', w=w)
-    slider(c, sx, sy + 55, 'Turn speed', '14', '2', '40', w=w)
-    slider(c, sx, sy + 110, 'Cursor speed', '1.20', '0.20', '4.00', w=w)
+    slider(c, sx, sy + 55, 'Cursor speed', '1.20', '0.20', '4.00', w=w)
+    slider(c, sx, sy + 110, 'Action bar size', '1.00', '0.50', '1.50', w=w)
     slider(c, x + 2 + 196, sy, 'Left stick dead zone', '0.24', '0.05', '0.60', w=w)
     slider(c, x + 2 + 196, sy + 55, 'Right stick dead zone', '0.20', '0.05', '0.60', w=w)
-    slider(c, x + 2 + 196, sy + 110, 'Action bar size', '1.00', '0.50', '1.50', w=w)
 
 
 def chrome_buttons(c):

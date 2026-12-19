@@ -124,16 +124,14 @@ controlsHeader:SetText("Sticks");
 
 local camera = MakeSlider("CenturionGamePadCamera", "gamepadCameraSpeed",
 	"Camera speed", 0.2, 4, 0.05, "%.2f", controlsHeader, 8, -24);
-local turn = MakeSlider("CenturionGamePadTurn", "gamepadTurnSpeed",
-	"Turn speed", 2, 40, 1, "%d", camera, 0, -38);
 local cursor = MakeSlider("CenturionGamePadCursor", "gamepadCursorSpeed",
-	"Cursor speed", 0.2, 4, 0.05, "%.2f", turn, 0, -38);
+	"Cursor speed", 0.2, 4, 0.05, "%.2f", camera, 0, -38);
 local leftDead = MakeSlider("CenturionGamePadLeftDead", "gamepadLeftDeadzone",
 	"Left stick dead zone", 0.05, 0.6, 0.01, "%.2f", controlsHeader, 196, -24);
 local rightDead = MakeSlider("CenturionGamePadRightDead", "gamepadRightDeadzone",
 	"Right stick dead zone", 0.05, 0.6, 0.01, "%.2f", leftDead, 0, -38);
 local hudScale = MakeSlider("CenturionGamePadHUDScale", "gamepadHUDScale",
-	"Action bar size", 0.5, 1.5, 0.05, "%.2f", rightDead, 0, -38);
+	"Action bar size", 0.5, 1.5, 0.05, "%.2f", cursor, 0, -38);
 
 local note = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
 note:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 16, 16);
@@ -153,7 +151,6 @@ function panel.Refresh()
 	end
 	-- turning with the camera only applies when the stick does not steer
 	follow:SetUsable(present and on and not faceOn);
-	turn:SetUsable(present and on and faceOn);
 	hudScale:SetUsable(present and on and GamePad_Get("gamepadHUD") ~= "0");
 	if ( not present ) then
 		enable:SetChecked(false);

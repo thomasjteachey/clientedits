@@ -246,7 +246,6 @@ static float g_cameraCurve  = 1.6f;    // response exponent: >1 = finer near the
 static int   g_invertY      = 0;
 static int   g_followCamera = 1;       // FaceMovement=0: while moving, the character turns with the camera
 static int   g_faceMovement = 1;       // the character turns to the stick direction and runs forward
-static float g_turnRate     = 14.0f;   // rad/s the character turns toward the stick
 static float g_triggerOn    = 0.30f;   // LT / RT count as held above this
 static float g_cursorSpeed  = 1.2f;    // window heights per second at full tilt
 static int   g_hud          = 1;       // CenturionGamePadHUD.lua shows the controller action bars
@@ -509,7 +508,6 @@ static Option g_options[] = {
     { "gamepadFollowCamera",  "FollowCamera",  &g_followCamera, NULL,           0, 1 },
     { "gamepadInvertY",       "InvertY",       &g_invertY,      NULL,           0, 1 },
     { "gamepadCameraSpeed",   "CameraSpeed",   NULL, &g_cameraSpeed,  0.2f, 4.0f },
-    { "gamepadTurnSpeed",     "TurnRate",      NULL, &g_turnRate,     2.0f, 40.0f },
     { "gamepadLeftDeadzone",  "LeftDeadzone",  NULL, &g_leftDead,     0.05f, 0.6f },
     { "gamepadRightDeadzone", "RightDeadzone", NULL, &g_rightDead,    0.05f, 0.6f },
     { "gamepadCursorSpeed",   "CursorSpeed",   NULL, &g_cursorSpeed,  0.2f, 4.0f },
@@ -892,8 +890,7 @@ static void Tick(void* ic, float dt)
         float diff = want - cur;
         while (diff > kPi) diff -= 2 * kPi;
         while (diff < -kPi) diff += 2 * kPi;
-        float step = g_turnRate * dt;
-        if (diff > step) diff = step; else if (diff < -step) diff = -step;
+        // straight to the stick's direction, no turn rate (the owner, 12-19)
         if (fabsf(diff) > 0.002f) {
             float f = cur + diff;
             if (f < 0) f += 2 * kPi; else if (f >= 2 * kPi) f -= 2 * kPi;
@@ -1031,8 +1028,6 @@ void GamePad_LoadSettings(const char* dir)
     g_invertY      = GetPrivateProfileIntA("GamePad", "InvertY", 0, ini);
     g_followCamera = GetPrivateProfileIntA("GamePad", "FollowCamera", 1, ini);
     g_faceMovement = GetPrivateProfileIntA("GamePad", "FaceMovement", 1, ini);
-    g_turnRate     = ReadFloat(ini, "TurnRate", 14.0f);
-    if (g_turnRate < 1.0f) g_turnRate = 14.0f;
     g_leftDead     = ReadFloat(ini, "LeftDeadzone", 0.24f);
     g_rightDead    = ReadFloat(ini, "RightDeadzone", 0.20f);
     g_cameraSpeed  = ReadFloat(ini, "CameraSpeed", 1.0f);
