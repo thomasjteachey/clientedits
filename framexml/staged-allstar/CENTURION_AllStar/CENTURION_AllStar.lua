@@ -147,13 +147,12 @@ end
 GuardBindingWindow()
 
 -- Quick Keybind Mode (FrameXML CenturionQuickKeybind.lua) saves bindings too.
-if ( CenturionQuickKeybind_Guards ) then
-	table.insert(CenturionQuickKeybind_Guards, function()
-		if ( realSet ) then
-			return "Key bindings can be changed once the All-Star match is over."
-		end
-	end)
-end
+CenturionQuickKeybind_Guards = CenturionQuickKeybind_Guards or {}
+table.insert(CenturionQuickKeybind_Guards, function()
+	if ( realSet ) then
+		return "Key bindings can be changed once the All-Star match is over."
+	end
+end)
 
 -- Lives ---------------------------------------------------------------------
 -- ALLSTAR:LIVES:<left>:<total>:<class>:<name>: the player's own lives and the

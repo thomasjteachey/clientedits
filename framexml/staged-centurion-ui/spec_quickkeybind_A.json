@@ -1,0 +1,11 @@
+{
+  "name": "patch-enUS-A",
+  "change": "quickkeybind",
+  "stage": "/tmp/centmode/qkb/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\FrameXML.toc": "cbacb2d1f33e791ef7cbea73b755fb7f",
+    "Interface\\FrameXML\\CENTURION_AllStar.lua": "e6cac01f69d7b658e1e1e7d7e8e0f8be",
+    "Interface\\FrameXML\\CenturionQuickKeybind.lua": null
+  }
+}
