@@ -479,6 +479,93 @@ static void FormatOption(const Option& o, char* buf, size_t n)
     else     _snprintf_s(buf, n, _TRUNCATE, "%.2f", *o.f);
 }
 
+// The button mapping, for the Gamepad Buttons page: one CVar holding every
+// slot as "A=JUMP;B=ACTIONBUTTON2;...;LT+A=...;" (all 56, empty = unbound).
+// The page rewrites the whole string; "RESET" puts the defaults back. Only
+// [A-Z0-9_+=;] ever goes in, so it is safe inside a Lua string.
+static const char kBindCVar[] = "gamepadBindings";
+static char g_bindSeen[4096];
+
+static const char* DefaultFor(const char* key)
+{
+    for (size_t d = 0; d < sizeof(kDefaults) / sizeof(kDefaults[0]); ++d)
+        if (_stricmp(kDefaults[d].key, key) == 0) return kDefaults[d].command;
+    return "";
+}
+
+static void SlotKey(int b, int l, char* key, size_t n)
+{
+    _snprintf_s(key, n, _TRUNCATE, "%s%s", kLayerPrefix[l], kButtons[b].name);
+}
+
+static void SerializeBindings(char* out, size_t n)
+{
+    size_t len = 0;
+    out[0] = 0;
+    for (int l = 0; l < kNumLayers; ++l)
+        for (int b = 0; b < kNumButtons; ++b) {
+            char key[32];
+            SlotKey(b, l, key, sizeof(key));
+            int w = _snprintf_s(out + len, n - len, _TRUNCATE, "%s=%s;", key, g_bind[b][l]);
+            if (w < 0) return;
+            len += (size_t)w;
+        }
+}
+
+static void ApplyBindings(const char* v)
+{
+    char ini[MAX_PATH];
+    _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
+    if (strcmp(v, "RESET") == 0) {
+        for (int b = 0; b < kNumButtons; ++b)
+            for (int l = 0; l < kNumLayers; ++l) {
+                char key[32];
+                SlotKey(b, l, key, sizeof(key));
+                strcpy_s(g_bind[b][l], sizeof(g_bind[b][l]), DefaultFor(key));
+            }
+        WritePrivateProfileStringA("GamePadBindings", NULL, NULL, ini);   // drop every override
+        Log("button mapping reset to the defaults");
+        return;
+    }
+    char buf[4096];
+    strcpy_s(buf, sizeof(buf), v);
+    char* ctx = NULL;
+    for (char* tok = strtok_s(buf, ";", &ctx); tok; tok = strtok_s(NULL, ";", &ctx)) {
+        char* eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char cmd[64];
+        strcpy_s(cmd, sizeof(cmd), eq + 1);
+        CleanCommand(cmd);
+        for (int b = 0; b < kNumButtons; ++b)
+            for (int l = 0; l < kNumLayers; ++l) {
+                char key[32];
+                SlotKey(b, l, key, sizeof(key));
+                if (_stricmp(key, tok) != 0 || strcmp(g_bind[b][l], cmd) == 0) continue;
+                strcpy_s(g_bind[b][l], sizeof(g_bind[b][l]), cmd);
+                // the default is stored as no key at all; anything else explicitly
+                WritePrivateProfileStringA("GamePadBindings", key,
+                    strcmp(cmd, DefaultFor(key)) == 0 ? NULL : (cmd[0] ? cmd : "NONE"), ini);
+                if (g_debug) Log("%s -> %s", key, cmd[0] ? cmd : "(none)");
+            }
+    }
+}
+
+static void PollBindings()
+{
+    BYTE* cv = (BYTE*)((CVarLookup_t)kCVarLookup)(kBindCVar);
+    if (!cv) return;
+    const char* v = *(const char**)(cv + kCVarValue);
+    if (!v || strcmp(v, g_bindSeen) == 0) return;
+    ApplyBindings(v);
+    SerializeBindings(g_bindSeen, sizeof(g_bindSeen));
+    if (strcmp(v, g_bindSeen) != 0) {               // RESET, or something was cleaned: show the truth
+        static char code[4200];
+        _snprintf_s(code, sizeof(code), _TRUNCATE, "SetCVar(\"%s\",\"%s\")", kBindCVar, g_bindSeen);
+        RunLua(code);
+    }
+}
+
 void GamePad_WorldLuaReady()
 {
     if (!g_cvarOk) return;
@@ -493,6 +580,12 @@ void GamePad_WorldLuaReady()
             g_cvarOk = 0;
             return;
         }
+    }
+    SerializeBindings(g_bindSeen, sizeof(g_bindSeen));
+    __try {
+        reg(kBindCVar, 0, 0x10, g_bindSeen, NULL, 4, 0, 1, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("registering %s faulted", kBindCVar);
     }
 }
 
@@ -521,6 +614,7 @@ static void PollOptions(DWORD now)
         WritePrivateProfileStringA("GamePad", o.iniKey, buf, ini);
         if (g_debug) Log("%s -> %s", o.cvar, buf);
     }
+    PollBindings();
 }
 
 // ------------------------------------------------------------------ per frame
@@ -789,11 +883,8 @@ void GamePad_LoadSettings(const char* dir)
     for (int b = 0; b < kNumButtons; ++b)
         for (int l = 0; l < kNumLayers; ++l) {
             char key[32];
-            _snprintf_s(key, sizeof(key), _TRUNCATE, "%s%s", kLayerPrefix[l], kButtons[b].name);
-            const char* def = "";
-            for (size_t d = 0; d < sizeof(kDefaults) / sizeof(kDefaults[0]); ++d)
-                if (_stricmp(kDefaults[d].key, key) == 0) { def = kDefaults[d].command; break; }
-            GetPrivateProfileStringA("GamePadBindings", key, def, g_bind[b][l], 64, ini);
+            SlotKey(b, l, key, sizeof(key));
+            GetPrivateProfileStringA("GamePadBindings", key, DefaultFor(key), g_bind[b][l], 64, ini);
             CleanCommand(g_bind[b][l]);
         }
 }

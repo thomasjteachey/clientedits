@@ -113,7 +113,7 @@ def slider(c, x, y, label, value, lo, hi, enabled=True, w=180):
     c.text(hi, x + w - 2, y + 22, 10, WHITE if enabled else GREYT, anchor='ra')
 
 
-def render(out):
+def render(out, page='gamepad'):
     c = Canvas()
     # dialog background + border
     bg = art('UI-DialogBox-Background.png')
@@ -139,13 +139,27 @@ def render(out):
             c.blit(art('UI-MinusButton-Up.png'), 30, y - 1, 14, 14)
         c.text(name, 48, y, 12, GOLD)
         y += 18
-    c.rect(30, y - 2, 160, 16, (60, 60, 140, 160))
-    c.text('Gamepad', 60, y, 12, WHITE)
+    for sub in ('Gamepad', 'Gamepad Buttons'):
+        selected = (sub == 'Gamepad') == (page == 'gamepad')
+        if selected:
+            c.rect(30, y - 2, 160, 16, (60, 60, 140, 160))
+        c.text(sub, 60, y, 12, WHITE if selected else GOLD)
+        y += 18
 
     # panel container
     px, py, pw, ph = 213, 40, 623, 570
     c.border(px, py, pw, ph, 'UI-Tooltip-Border.png', 16, bg=(10, 10, 10, 200))
     x0, y0 = px, py
+    if page == 'buttons':
+        buttons_page(c, x0, y0, pw)
+    else:
+        gamepad_page(c, x0, y0, pw)
+    chrome_buttons(c)
+    c.im.convert('RGB').save(out)
+    print('wrote', out)
+
+
+def gamepad_page(c, x0, y0, pw):
     c.text('Gamepad', x0 + 16, y0 + 16, 16, GOLD)
     sub = ('Play with an Xbox controller (PlayStation controllers through Steam Input '
            'or DS4Windows). Changes apply at once.')
@@ -170,12 +184,8 @@ def render(out):
     by = sy + 110 + 17 + 28
     c.text('Buttons', sx - 8, by, 12, GOLD)
     lines = [
-        [('A', 1), (' Jump    ', 0), ('X  B  Y', 1), (' Action 1, 2, 3    ', 0), ('RB', 1),
-         (' Action 4    ', 0), ('D-pad', 1), (' Action 5 to 8', 0)],
-        [('LB', 1), (' Target enemy    ', 0), ('L3', 1), (' Autorun    ', 0), ('R3', 1),
-         (' Interact    ', 0), ('Start', 1), (' Menu    ', 0), ('Back', 1), (' Cursor mode', 0)],
-        [('Hold LT', 1), (' Action 9 to 12 and the bottom-left bar    ', 0), ('Hold RT', 1),
-         (' the bottom-right bar', 0)],
+        [('Change what each controller button does on the ', 0), ('Gamepad Buttons', 1),
+         (' page, next to this one.', 0)],
         [('In cursor mode the right stick moves the pointer, ', 0), ('A', 1), (' clicks and ', 0),
          ('B', 1), (' right-clicks.', 0)],
     ]
@@ -186,15 +196,74 @@ def render(out):
             lx += c.text(t, lx, ly, 10, GOLD if hi else WHITE)
         ly += 13
 
+
+def chrome_buttons(c):
     # Okay / Cancel / Defaults (stock buttons)
     btn = art('UI-Panel-Button-Up.png')
     for bx, bw, label in ((W - 22 - 96 - 96 - 4, 96, 'Okay'), (W - 22 - 96, 96, 'Cancel'), (22, 96, 'Defaults')):
         c.blit(btn, bx, H - 38, bw, 22, crop=(0.0, 0.0, 0.625, 0.6875))
         c.text(label, bx + bw / 2, H - 27, 12, GOLD, anchor='mm')
 
-    c.im.convert('RGB').save(out)
-    print('wrote', out)
+
+NAMES = {
+    'JUMP': 'Jump', 'TOGGLEAUTORUN': 'Toggle Autorun', 'INTERACTTARGET': 'Interact With Target',
+    'TARGETNEARESTENEMY': 'Target Nearest Enemy', 'TARGETPREVIOUSENEMY': 'Target Previous Enemy',
+    'TARGETNEARESTFRIEND': 'Target Nearest Friend', 'TARGETSELF': 'Target Self',
+    'ASSISTTARGET': 'Assist Target', 'TOGGLEGAMEMENU': 'Toggle Game Menu',
+    'TOGGLEWORLDMAP': 'Toggle World Map', 'OPENALLBAGS': 'Open All Bags',
+    'TOGGLESPELLBOOK': 'Toggle Spellbook', 'TOGGLECHARACTER0': 'Toggle Character Pane',
+    'CURSOR': 'Cursor mode (on / off)',
+}
+
+
+def name_of(cmd):
+    if not cmd:
+        return None
+    if cmd in NAMES:
+        return NAMES[cmd]
+    for pre, label in (('MULTIACTIONBAR1BUTTON', 'BottomLeft Action Button '),
+                       ('MULTIACTIONBAR2BUTTON', 'BottomRight Action Button '),
+                       ('ACTIONBUTTON', 'Action Button ')):
+        if cmd.startswith(pre):
+            return label + cmd[len(pre):]
+    return cmd
+
+
+def buttons_page(c, x0, y0, pw):
+    import re
+    src = open(os.path.join(HERE, '..', '..', '..', 'src', 'gamepad.cpp'), encoding='utf-8').read()
+    defaults = dict(re.findall(r'\{ "([A-Z+]+)",\s+"([A-Z0-9_]+)" \}', src))
+    c.text('Gamepad Buttons', x0 + 16, y0 + 16, 16, GOLD)
+    sub = ('Click a slot to choose what that button does. Hold LT or RT on the controller '
+           'to use the second and third columns.')
+    sh = c.wrap(sub, x0 + 16, y0 + 40, 10, WHITE, pw - 48)
+    top = y0 + 40 + sh
+    for col, head in enumerate(('Press', 'Hold LT +', 'Hold RT +')):
+        c.text(head, x0 + 16 + 110 + col * 154, top + 18, 12, GOLD)
+    rows = [('A', 'A'), ('B', 'B'), ('X', 'X'), ('Y', 'Y'), ('LB', 'LB'), ('RB', 'RB'),
+            ('DPADUP', 'D-pad up'), ('DPADDOWN', 'D-pad down'), ('DPADLEFT', 'D-pad left'),
+            ('DPADRIGHT', 'D-pad right'), ('LS', 'L3 (press left stick)'),
+            ('RS', 'R3 (press right stick)'), ('START', 'Start'), ('BACK', 'Back')]
+    btn = art('UI-Panel-Button-Up.png')
+    for r, (key, label) in enumerate(rows):
+        cy = top + 42 + r * 24 + 5
+        c.text(label, x0 + 16, cy, 10, WHITE, anchor='lm')
+        for col, pre in enumerate(('', 'LT+', 'RT+')):
+            bx = x0 + 16 + 110 + col * 154
+            c.blit(btn, bx, cy - 10.5, 150, 21, crop=(0.0, 0.0, 0.625, 0.6875))
+            n = name_of(defaults.get(pre + key))
+            f = font(10)
+            if n:
+                while c.d.textlength(n, font=f) / S > 140 and len(n) > 4:
+                    n = n[:-2] + '…' if not n.endswith('…') else n[:-2] + '…'
+                c.text(n, bx + 75, cy, 10, WHITE, anchor='mm')
+            else:
+                c.text('None', bx + 75, cy, 10, GREYT, anchor='mm')
+    c.blit(btn, x0 + 16, y0 + 570 - 16 - 22, 150, 22, crop=(0.0, 0.0, 0.625, 0.6875))
+    c.text('Reset to defaults', x0 + 16 + 75, y0 + 570 - 16 - 11, 12, GOLD, anchor='mm')
+    c.text('Changes apply at once.', x0 + 16 + 150 + 12, y0 + 570 - 16 - 11, 10, GREYT, anchor='lm')
 
 
 if __name__ == '__main__':
-    render(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, 'gamepad_preview.png'))
+    render(os.path.join(HERE, 'gamepad_preview.png'))
+    render(os.path.join(HERE, 'gamepad_buttons_preview.png'), page='buttons')
