@@ -36,7 +36,9 @@
 //               it); sets the facing + sends it (0x72EA50), and on the first
 //               call locks the camera yaw (0x6019B0, ic+0x44 = 1) so the view
 //               stays put while the character turns - released when a keyboard
-//               turn bit (0x300) is next set (0x5FA34F).
+//               turn bit (0x300) is next set (0x5FA34F). It does nothing
+//               unless 0x5FA6B0 agrees: the camera is on the player and
+//               bits & 0x2000001 (left button or joystick bit) are held.
 //   CGCamera+0x14 the view matrix, row 0 = forward: world yaw = atan2(m1, m0)
 //               (docs/SPECTATE_CAMERA_RE.md). Unit facing = vtable +0x14C.
 //   0x00B499A4  the client's current time in ms (what those functions pass).
@@ -746,7 +748,14 @@ static void Tick(void* ic, float dt)
         if (fabsf(diff) > 0.002f) {
             float f = cur + diff;
             if (f < 0) f += 2 * kPi; else if (f >= 2 * kPi) f -= 2 * kPi;
+            // SetFacing only acts during mouse look: its gate (0x5FA6B0) wants
+            // bits & 0x2000001. Raise the joystick bit in memory for the call
+            // alone (not through SetControl, which would snap the player to
+            // the camera), then take it back down.
+            DWORD* pBits = (DWORD*)((BYTE*)ic + 4);
+            *pBits |= kBitJoyCamera;
             pSetFacing(ic, now, f);                  // as mouse look does: packet + camera yaw lock
+            *pBits &= ~kBitJoyCamera;
         }
         SetMoveBit(ic, kBitForward, true, now);
         SetMoveBit(ic, kBitBack, false, now);
