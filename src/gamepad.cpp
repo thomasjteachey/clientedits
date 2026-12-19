@@ -98,6 +98,17 @@ static const DWORD kSetFacing     = 0x005FB260;   // thiscall(ic, timeMs, float 
 static const BYTE  kSetFacingSig[] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0xD9, 0xE8, 0x45, 0xF4, 0xFF, 0xFF };
 static const int   kCamMatrix     = 0x14;         // CGCamera 3x3, row 0 = forward
 static const int   kVtGetFacing   = 0x14C;        // CGUnit vtable: thiscall() -> st0 facing
+// What SetFacing does underneath, called directly: its gate (0x5FA6B0) only
+// lets it act during mouse look, and raising the joystick bit for the call
+// did not get the stick through (12-19, owner: still only runs forward).
+static const DWORD kUnitSetFacing = 0x0072EA50;   // CGUnit: thiscall(unit, timeMs, float facing) ret 8 - set + send
+static const BYTE  kUnitSetFacingSig[] = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x08, 0x8B, 0x08 };
+static const DWORD kCamLockYaw    = 0x006019B0;   // CGCamera: thiscall(cam) - yaw stops following the target's facing
+static const BYTE  kCamLockYawSig[] = { 0x55, 0x8B, 0xEC, 0x51, 0x56 };
+static const DWORD kAsyncTime     = 0x0086AE20;   // cdecl() -> ms, the time FaceCamera passes to SetFacing
+static const BYTE  kAsyncTimeSig[] = { 0x8B, 0x0D, 0x9C, 0x15, 0xD4, 0x00, 0xE9 };
+static const DWORD kFacingGate    = 0x005FA6B0;   // SetFacing's "may turn now?", thiscall(ic) -> int (diagnostics only)
+static const BYTE  kFacingGateSig[] = { 0xA1, 0x3C, 0x12, 0xCA, 0x00, 0x53, 0x56, 0x68, 0xD6, 0x08 };
 static const float kPi            = 3.14159265f;
 static const DWORD kGetActiveGuid = 0x004D3790;
 static const BYTE  kGetActiveSig[] = { 0x64, 0x8B, 0x0D, 0x2C, 0x00, 0x00, 0x00, 0xA1 };
@@ -130,6 +141,10 @@ typedef int   (__thiscall *Steer_t)(void* ic, void* player);
 typedef void  (__thiscall *FaceCamera_t)(void* cam);
 typedef void  (__thiscall *SetFacing_t)(void* ic, DWORD timeMs, float facing);
 typedef float (__thiscall *GetFacing_t)(void* unit);
+typedef void  (__thiscall *UnitSetFacing_t)(void* unit, DWORD timeMs, float facing);
+typedef void  (__thiscall *CamLockYaw_t)(void* cam);
+typedef DWORD (__cdecl    *AsyncTime_t)();
+typedef int   (__thiscall *FacingGate_t)(void* ic);
 typedef unsigned __int64 (__cdecl *GetActiveGuid_t)();
 typedef void* (__cdecl    *ObjectPtr_t)(DWORD lo, DWORD hi, DWORD typeMask, const char* file, int line);
 typedef void  (__cdecl    *Execute_t)(const char* code, const char* source, int taint);
@@ -247,6 +262,12 @@ static MouseMove_t     pMouseMove;
 static Steer_t         pSteer;
 static FaceCamera_t    pFaceCamera;
 static SetFacing_t     pSetFacing;
+static UnitSetFacing_t pUnitSetFacing;
+static CamLockYaw_t    pCamLockYaw;
+static AsyncTime_t     pAsyncTime;
+static FacingGate_t    pFacingGate;
+static int   g_faceLogs = 0;                // diagnostic lines written this session
+static DWORD g_faceLogNext = 0;
 static GetActiveGuid_t pGetActiveGuid;
 static ObjectPtr_t     pObjectPtr;
 static Execute_t       pExecute;
@@ -693,6 +714,27 @@ static void ReleaseAll(void* ic, DWORD now)
     g_lt = g_rt = 0;
 }
 
+// Turn the active player to `facing` the way SetFacing's normal path does:
+// the camera yaw locked once (so the view stays put while the body turns;
+// the client lets go when a keyboard turn starts, 0x5FA34F), then the
+// unit's own setter, which moves it and sends the facing. Not while
+// stunned, and only while the camera is on the player.
+static bool TurnPlayer(void* ic, void* cam, void* player, float facing)
+{
+    BYTE* desc = *(BYTE**)((BYTE*)player + 0xD0);
+    if (!desc || (*(DWORD*)(desc + 0xD4) & 0x40000)) return false;        // UNIT_FLAG_STUNNED
+    unsigned __int64 g = pGetActiveGuid();
+    if (*(DWORD*)((BYTE*)cam + 0x88) != DWORD(g) || *(DWORD*)((BYTE*)cam + 0x8C) != DWORD(g >> 32))
+        return false;
+    if (*(DWORD*)((BYTE*)ic + 0x44) == 0) {
+        pCamLockYaw(cam);
+        *(DWORD*)((BYTE*)ic + 4) &= ~0x40000u;
+        *(DWORD*)((BYTE*)ic + 0x44) = 1;
+    }
+    pUnitSetFacing(player, pAsyncTime(), facing);
+    return true;
+}
+
 static void Tick(void* ic, float dt)
 {
     DWORD now = *(DWORD*)kTimeMs;
@@ -792,14 +834,20 @@ static void Tick(void* ic, float dt)
         if (fabsf(diff) > 0.002f) {
             float f = cur + diff;
             if (f < 0) f += 2 * kPi; else if (f >= 2 * kPi) f -= 2 * kPi;
-            // SetFacing only acts during mouse look: its gate (0x5FA6B0) wants
-            // bits & 0x2000001. Raise the joystick bit in memory for the call
-            // alone (not through SetControl, which would snap the player to
-            // the camera), then take it back down.
-            DWORD* pBits = (DWORD*)((BYTE*)ic + 4);
-            *pBits |= kBitJoyCamera;
-            pSetFacing(ic, now, f);                  // as mouse look does: packet + camera yaw lock
-            *pBits &= ~kBitJoyCamera;
+            bool turned = TurnPlayer(ic, cam, player, f);
+            if (g_faceLogs < 30 && (int)(now - g_faceLogNext) >= 0) {
+                g_faceLogNext = now + 400;
+                ++g_faceLogs;
+                DWORD* pBits = (DWORD*)((BYTE*)ic + 4);
+                DWORD saved = *pBits;
+                *pBits |= kBitJoyCamera;
+                int gate = 0;
+                __try { gate = pFacingGate(ic); } __except (EXCEPTION_EXECUTE_HANDLER) { gate = -1; }
+                *pBits = (*pBits & ~kBitJoyCamera) | (saved & kBitJoyCamera);
+                Log("face: stick %.2f,%.2f camYaw %.3f want %.3f cur %.3f -> %.3f (mem %.3f) turned %d gate %d lock %d cam98 %08lX",
+                    lx, ly, camYaw, want, cur, pGetFacing(player), *(float*)((BYTE*)player + 0x7A8),
+                    turned ? 1 : 0, gate, *(int*)((BYTE*)ic + 0x44), *(DWORD*)((BYTE*)cam + 0x98));
+            }
         }
         SetMoveBit(ic, kBitForward, true, now);
         SetMoveBit(ic, kBitBack, false, now);
@@ -953,6 +1001,10 @@ void GamePad_Install()
         !VerifySig(kSteer, kSteerSig, sizeof(kSteerSig), "Steer") ||
         !VerifySig(kFaceCamera, kFaceCameraSig, sizeof(kFaceCameraSig), "FaceCamera") ||
         !VerifySig(kSetFacing, kSetFacingSig, sizeof(kSetFacingSig), "SetFacing") ||
+        !VerifySig(kUnitSetFacing, kUnitSetFacingSig, sizeof(kUnitSetFacingSig), "CGUnit set facing") ||
+        !VerifySig(kCamLockYaw, kCamLockYawSig, sizeof(kCamLockYawSig), "camera yaw lock") ||
+        !VerifySig(kAsyncTime, kAsyncTimeSig, sizeof(kAsyncTimeSig), "async time") ||
+        !VerifySig(kFacingGate, kFacingGateSig, sizeof(kFacingGateSig), "facing gate") ||
         !VerifySig(kGetActiveGuid, kGetActiveSig, sizeof(kGetActiveSig), "GetActiveGuid") ||
         !VerifySig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr") ||
         !VerifySig(kExecute, kExecuteSig, sizeof(kExecuteSig), "FrameScript_Execute")) {
@@ -968,6 +1020,10 @@ void GamePad_Install()
     pSteer         = (Steer_t)kSteer;
     pFaceCamera    = (FaceCamera_t)kFaceCamera;
     pSetFacing     = (SetFacing_t)kSetFacing;
+    pUnitSetFacing = (UnitSetFacing_t)kUnitSetFacing;
+    pCamLockYaw    = (CamLockYaw_t)kCamLockYaw;
+    pAsyncTime     = (AsyncTime_t)kAsyncTime;
+    pFacingGate    = (FacingGate_t)kFacingGate;
     pGetActiveGuid = (GetActiveGuid_t)kGetActiveGuid;
     pObjectPtr     = (ObjectPtr_t)kObjectPtr;
     pExecute       = (Execute_t)kExecute;

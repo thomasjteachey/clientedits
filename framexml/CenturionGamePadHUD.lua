@@ -382,6 +382,46 @@ function CenturionGamePadHUD_Press(key, down)
 	BorderColor(slot);
 end
 
+-- The stock action bars step aside while the HUD is up: parented to a
+-- hidden frame (their key bindings still press them, which is how the
+-- controller acts), and put back when it goes. They are protected, so this
+-- waits for the end of combat. A frame something else has re-parented in
+-- between (the vehicle bar takes BonusActionBarFrame) is left where it is.
+local hider = CreateFrame("Frame");
+hider:Hide();
+local STOCK_BARS = { "MultiBarBottomLeft", "MultiBarBottomRight", "MultiBarRight", "MultiBarLeft", "BonusActionBarFrame" };
+for i = 1, 12 do
+	tinsert(STOCK_BARS, "ActionButton"..i);
+end
+local homes = {};          -- frame -> its own parent, while hidden
+
+local function StockBars(hide)
+	if ( InCombatLockdown() ) then
+		return;
+	end
+	if ( hide ) then
+		for _, name in ipairs(STOCK_BARS) do
+			local frame = _G[name];
+			if ( frame ) then
+				local parent = frame:GetParent();
+				if ( not homes[frame] ) then
+					homes[frame] = parent;
+					frame:SetParent(hider);
+				elseif ( parent == homes[frame] ) then   -- put back by its own code
+					frame:SetParent(hider);
+				end
+			end
+		end
+	else
+		for frame, parent in pairs(homes) do
+			if ( frame:GetParent() == hider ) then
+				frame:SetParent(parent);
+			end
+			homes[frame] = nil;
+		end
+	end
+end
+
 -- shown while the DLL reports a controller and the option is on
 local driver = CreateFrame("Frame");
 local driverElapsed = 0;
@@ -407,4 +447,5 @@ driver:SetScript("OnUpdate", function(self, elapsed)
 	elseif ( not want and HUD:IsShown() ) then
 		HUD:Hide();
 	end
+	StockBars(want and true or false);
 end);

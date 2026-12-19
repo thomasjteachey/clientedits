@@ -28,8 +28,10 @@ title:SetText("Gamepad");
 local subtitle = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
 subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8);
 subtitle:SetPoint("RIGHT", panel, "RIGHT", -32, 0);
+subtitle:SetHeight(24);
 subtitle:SetJustifyH("LEFT");
-subtitle:SetText("Play with an Xbox controller (PlayStation controllers through Steam Input or DS4Windows). Changes apply at once.");
+subtitle:SetJustifyV("TOP");
+subtitle:SetText("Xbox controllers; PlayStation ones through Steam Input or DS4Windows. Changes apply at once.");
 
 local widgets = {};
 
@@ -65,25 +67,22 @@ local function MakeCheck(name, cvar, label, anchor, x, y)
 	return check;
 end
 
+-- the stock Interface Options panel is 413 x 429: every row here counts
 local enable = MakeCheck("CenturionGamePadEnable", "gamepadEnabled",
-	"Enable gamepad", subtitle, -2, -14);
+	"Enable gamepad", subtitle, -2, -8);
 local face = MakeCheck("CenturionGamePadFace", "gamepadFaceMovement",
-	"Turn and run toward the stick direction", enable, 0, -4);
+	"Turn and run toward the stick", enable, 0, -2);
 local follow = MakeCheck("CenturionGamePadFollow", "gamepadFollowCamera",
-	"Character turns with the camera while moving", face, 16, -4);
+	"Otherwise: turn with the camera while moving", face, 16, -2);
 local invert = MakeCheck("CenturionGamePadInvert", "gamepadInvertY",
-	"Invert camera up and down", follow, -16, -4);
+	"Invert camera up and down", follow, -16, -2);
 local showHUD = MakeCheck("CenturionGamePadShowHUD", "gamepadHUD",
-	"Show the controller action bars", invert, 0, -4);
-
-local faceNote = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
-faceNote:SetPoint("LEFT", CenturionGamePadFaceText, "RIGHT", 8, 0);
-faceNote:SetText("(off: back-pedal and strafe)");
+	"Show the controller action bars", invert, 0, -2);
 
 -- ------------------------------------------------------------ sliders
 local function MakeSlider(name, cvar, label, lo, hi, step, fmt, anchor, x, y)
 	local slider = CreateFrame("Slider", name, panel, "OptionsSliderTemplate");
-	slider:SetWidth(180);
+	slider:SetWidth(165);
 	slider:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", x, y);
 	slider:SetMinMaxValues(lo, hi);
 	slider:SetValueStep(step);
@@ -120,7 +119,7 @@ local function MakeSlider(name, cvar, label, lo, hi, step, fmt, anchor, x, y)
 end
 
 local controlsHeader = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-controlsHeader:SetPoint("TOPLEFT", showHUD, "BOTTOMLEFT", 2, -14);
+controlsHeader:SetPoint("TOPLEFT", showHUD, "BOTTOMLEFT", 2, -10);
 controlsHeader:SetText("Sticks");
 
 local camera = MakeSlider("CenturionGamePadCamera", "gamepadCameraSpeed",
@@ -130,25 +129,11 @@ local turn = MakeSlider("CenturionGamePadTurn", "gamepadTurnSpeed",
 local cursor = MakeSlider("CenturionGamePadCursor", "gamepadCursorSpeed",
 	"Cursor speed", 0.2, 4, 0.05, "%.2f", turn, 0, -38);
 local leftDead = MakeSlider("CenturionGamePadLeftDead", "gamepadLeftDeadzone",
-	"Left stick dead zone", 0.05, 0.6, 0.01, "%.2f", controlsHeader, 228, -24);
+	"Left stick dead zone", 0.05, 0.6, 0.01, "%.2f", controlsHeader, 196, -24);
 local rightDead = MakeSlider("CenturionGamePadRightDead", "gamepadRightDeadzone",
 	"Right stick dead zone", 0.05, 0.6, 0.01, "%.2f", leftDead, 0, -38);
 local hudScale = MakeSlider("CenturionGamePadHUDScale", "gamepadHUDScale",
 	"Action bar size", 0.5, 1.5, 0.05, "%.2f", rightDead, 0, -38);
-
--- ------------------------------------------------------------ the layout
-local buttonsHeader = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-buttonsHeader:SetPoint("TOPLEFT", cursor, "BOTTOMLEFT", -8, -28);
-buttonsHeader:SetText("Buttons");
-
-local buttons = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
-buttons:SetPoint("TOPLEFT", buttonsHeader, "BOTTOMLEFT", 0, -8);
-buttons:SetPoint("RIGHT", panel, "RIGHT", -32, 0);
-buttons:SetJustifyH("LEFT");
-buttons:SetSpacing(3);
-buttons:SetText(
-	"Change what each controller button does on the |cffffd200Gamepad Buttons|r page, next to this one.\n"..
-	"In cursor mode the right stick moves the pointer, |cffffd200A|r clicks and |cffffd200B|r right-clicks.");
 
 local note = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
 note:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 16, 16);
@@ -195,13 +180,13 @@ InterfaceOptions_AddCategory(panel);
 -- CLICK and RIGHTCLICK.
 -- ====================================================================
 
+-- two columns of seven (the panel is 413 wide)
 local BUTTONS = {
 	{ "A", "A" }, { "B", "B" }, { "X", "X" }, { "Y", "Y" },
-	{ "LB", "LB" }, { "RB", "RB" },
-	{ "DPADUP", "D-pad up" }, { "DPADDOWN", "D-pad down" },
-	{ "DPADLEFT", "D-pad left" }, { "DPADRIGHT", "D-pad right" },
-	{ "LS", "L3 (press left stick)" }, { "RS", "R3 (press right stick)" },
-	{ "START", "Start" }, { "BACK", "Back" },
+	{ "LB", "LB" }, { "RB", "RB" }, { "START", "Start" },
+	{ "DPADUP", "D-up" }, { "DPADDOWN", "D-down" },
+	{ "DPADLEFT", "D-left" }, { "DPADRIGHT", "D-right" },
+	{ "LS", "L3" }, { "RS", "R3" }, { "BACK", "Back" },
 };
 local LAYERS = { { "", "Press" }, { "LT+", "Hold LT" }, { "RT+", "Hold RT" }, { "LT+RT+", "Hold LT + RT" } };
 local ALL_PREFIXES = { "", "LT+", "RT+", "LT+RT+" };
@@ -223,8 +208,10 @@ btitle:SetText("Gamepad Buttons");
 local bsubtitle = bpanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
 bsubtitle:SetPoint("TOPLEFT", btitle, "BOTTOMLEFT", 0, -8);
 bsubtitle:SetPoint("RIGHT", bpanel, "RIGHT", -32, 0);
+bsubtitle:SetHeight(24);
 bsubtitle:SetJustifyH("LEFT");
-bsubtitle:SetText("Pick a tab, then click a slot to choose what that button does: on its own, or while you hold LT, RT or both on the controller.");
+bsubtitle:SetJustifyV("TOP");
+bsubtitle:SetText("Click a slot to choose what that button does. Each tab is a layer: the button alone, or with LT, RT or both held.");
 
 local map = {};
 local mapString = nil;
@@ -261,6 +248,16 @@ local function CommandName(command)
 		if ( pad[1] == command ) then
 			return pad[2];
 		end
+	end
+	-- the action-bar buttons in short, so they fit the slot
+	local bar, index = string.match(command, "^(.-BUTTON)(%d+)$");
+	local SHORT = {
+		ACTIONBUTTON = "Action bar ", MULTIACTIONBAR1BUTTON = "Bottom left bar ",
+		MULTIACTIONBAR2BUTTON = "Bottom right bar ", MULTIACTIONBAR3BUTTON = "Right bar ",
+		MULTIACTIONBAR4BUTTON = "Right bar 2, ",
+	};
+	if ( bar and SHORT[bar] ) then
+		return SHORT[bar]..index;
 	end
 	return GetBindingText(command, "BINDING_NAME_");
 end
@@ -377,7 +374,7 @@ for index, entry in ipairs(LAYERS) do
 	tab:SetID(index);
 	tab:SetText(entry[2]);
 	if ( index == 1 ) then
-		tab:SetPoint("TOPLEFT", bsubtitle, "BOTTOMLEFT", 0, -14);
+		tab:SetPoint("TOPLEFT", bsubtitle, "BOTTOMLEFT", 0, -6);
 	else
 		tab:SetPoint("LEFT", "CenturionGamePadButtonsPanelTab"..(index - 1), "RIGHT", -16, 0);
 	end
@@ -399,22 +396,33 @@ tabLine:SetPoint("TOPLEFT", "CenturionGamePadButtonsPanelTab1", "BOTTOMLEFT", 0,
 tabLine:SetPoint("RIGHT", bpanel, "RIGHT", -16, 0);
 
 -- the grid: one slot per button, for the layer on the open tab
-for row, button in ipairs(BUTTONS) do
-	local label = bpanel:CreateFontString(nil, "ARTWORK", "GameFontHighlight");
-	label:SetPoint("TOPLEFT", "CenturionGamePadButtonsPanelTab1", "BOTTOMLEFT", 8, -14 - (row - 1) * 26);
+for index, button in ipairs(BUTTONS) do
+	local column, row = floor((index - 1) / 7), (index - 1) % 7;
+	local label = bpanel:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall");
+	label:SetPoint("TOPLEFT", "CenturionGamePadButtonsPanelTab1", "BOTTOMLEFT", 2 + column * 192, -18 - row * 27);
+	label:SetWidth(52);
+	label:SetJustifyH("LEFT");
 	label:SetText(button[2]);
-	local slot = CreateFrame("Button", "CenturionGamePadSlot"..row, bpanel, "UIPanelButtonTemplate");
-	slot:SetWidth(280);
+	local slot = CreateFrame("Button", "CenturionGamePadSlot"..index, bpanel, "UIPanelButtonTemplate");
+	slot:SetWidth(126);
 	slot:SetHeight(22);
-	slot:SetPoint("LEFT", label, "LEFT", 190, 0);
+	slot:SetPoint("LEFT", label, "LEFT", 54, 0);
 	slot.button = button[1];
 	local text = slot:GetFontString();
 	text:SetFontObject("GameFontHighlightSmall");
-	text:SetWidth(266);
+	text:SetWidth(116);
 	text:SetHeight(12);
 	slot:SetScript("OnClick", OpenMenu);
 	tinsert(slots, slot);
 end
+
+local cursorHint = bpanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
+cursorHint:SetPoint("TOPLEFT", "CenturionGamePadButtonsPanelTab1", "BOTTOMLEFT", 2, -18 - 7 * 27 - 4);
+cursorHint:SetPoint("RIGHT", bpanel, "RIGHT", -24, 0);
+cursorHint:SetHeight(24);
+cursorHint:SetJustifyH("LEFT");
+cursorHint:SetJustifyV("TOP");
+cursorHint:SetText("In cursor mode (|cffffd200Back|r) the right stick moves the pointer, |cffffd200A|r clicks and |cffffd200B|r right-clicks.");
 
 local reset = CreateFrame("Button", "CenturionGamePadResetButtons", bpanel, "UIPanelButtonTemplate");
 reset:SetWidth(150);
