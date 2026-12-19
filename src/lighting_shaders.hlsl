@@ -7,14 +7,19 @@
 // (positive in front of the camera), rebuilt from the depth buffer with the
 // client's own GL-style projection (see lighting.cpp: cProj, cDepth).
 //
+// Pass 0 (PS_ShadowSolid / PS_ShadowAlpha) is the sun shadow map: the frame's own
+// opaque draws replayed by lighting.cpp with the game's vertex shaders and a
+// light projection, depth only (alpha-tested ones clip on texture 0's alpha).
 // Pass 1 (PS_Occlusion) runs at Resolution x the depth buffer into a small
-// A8R8G8B8 target: R = ambient-occlusion multiplier, G = sun-shadow multiplier.
-// Pass 2 (PS_Composite) runs over the world viewport at full size, smooths the
-// small target with a depth-aware 4x4 filter, and the blend state multiplies the
-// scene by R * G (or, with Debug, writes the term as grey).
+// A8R8G8B8 target: R = ambient-occlusion multiplier, G = contact-shadow
+// visibility (1 = lit). Pass 2 (PS_Composite) runs over the world viewport at
+// full size, smooths the small target with a depth-aware 4x4 filter, looks the
+// pixel up in the shadow map, and the blend state multiplies the scene by
+// AO x sun (or, with Debug, writes a term as grey).
 
-sampler2D sDepth : register(s0);   // INTZ: the client's depth, 0..1, point
-sampler2D sTerms : register(s1);   // pass-1 output, point
+sampler2D sDepth  : register(s0);  // INTZ: the client's depth, 0..1, point
+sampler2D sTerms  : register(s1);  // pass-1 output, point
+sampler2D sShadow : register(s2);  // INTZ shadow atlas (cascades side by side), point
 
 float4 cDepthSize  : register(c0);  // w, h, 1/w, 1/h of the depth buffer
 float4 cViewport   : register(c1);  // the world viewport: x, y, w, h (pixels)
@@ -26,6 +31,15 @@ float4 cFades      : register(c6);  // AO fade start, end; shadow fade start, en
 float4 cLight      : register(c7);  // ambient luminance, direct luminance, debug mode, frame number
 float4 cLowSize    : register(c8);  // w, h, 1/w, 1/h of the pass-1 target
 float4 cCounts     : register(c9);  // AO samples, shadow steps, normal bias (yards), 0
+// composite only: the shadow map
+float4 cCasc[6]    : register(c10); // per cascade: atlas texel u, texel v, depth = dot(row, float4(view pos, 1))
+float4 cShadow     : register(c16); // cascade split (view z), shadow distance, fade start, map on (0/1)
+float4 cAtlas      : register(c17); // atlas w, h, 1/w, 1/h (a cascade is h x h, side by side)
+float4 cShadowB    : register(c18); // texel size in yards for cascade 0, 1; depth bias for cascade 0, 1
+float4 cShadowN    : register(c19); // normal offset (texels), cascade count, 0, 0
+
+float4 cAlphaRef   : register(c0);  // PS_ShadowAlpha only: alpha reference (0..1) in x
+sampler2D sCaster  : register(s0);  // PS_ShadowAlpha only: the draw's texture 0
 
 // ------------------------------------------------------------------ helpers
 
@@ -167,6 +181,8 @@ float4 PS_Occlusion(float2 vpos : VPOS) : COLOR
     }
 
     // --- sun contact shadow: march toward the sun through the depth buffer
+    // (cRadii.z yards: the full shadow length without the shadow map, a short
+    // reach for small detail with it)
     float sun = 1;
     float hit = 0;
     float ndl = dot(n, cSun.xyz);
@@ -197,14 +213,58 @@ float4 PS_Occlusion(float2 vpos : VPOS) : COLOR
                 }
             }
         }
-        // In shadow the direct light goes and the ambient stays.
-        float lit = cLight.x + cLight.y * ndl;
-        float ratio = lit > 1e-4 ? cLight.x / lit : 1;
-        sun = lerp(1, ratio, cSun.w * hit * shadowFade);
+        sun = 1 - hit * shadowFade;
     }
 
-    // B, A: diagnostics only (N.L and the march hit), read by the offline test
+    // G: contact-shadow visibility (1 = lit). B, A: diagnostics only (N.L and
+    // the march hit), read by the offline test
     return float4(ao, sun, saturate(ndl), hit);
+}
+
+// One cascade of the shadow map: a 3 x 3-texel tent filter (16 texels, each
+// compared, weighted 1-f, 1, 1, f per axis). Texel i holds the depth the
+// rasteriser sampled at atlas coordinate i (D3D9 samples pixels at integer
+// positions), so t needs no half-texel shift. inside = 0 off the cascade's edge.
+float SampleCascade(float3 p, float4 rowU, float4 rowV, float4 rowD, float lo, float bias, out float inside)
+{
+    float4 p1 = float4(p, 1);
+    float2 t = float2(dot(rowU, p1), dot(rowV, p1));
+    float depth = dot(rowD, p1) - bias;
+    float size = cAtlas.y;
+    inside = (t.x >= lo + 1 && t.x <= lo + size - 2 && t.y >= 1 && t.y <= size - 2 && depth < 1) ? 1 : 0;
+    float2 b = floor(t);
+    float2 f = t - b;
+    float vis = 0;
+    [loop] for (int y = 0; y < 4; ++y) {
+        float wy = y == 0 ? 1 - f.y : (y == 3 ? f.y : 1);
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float wx = x == 0 ? 1 - f.x : (x == 3 ? f.x : 1);
+            float2 tx = clamp(b + float2(x - 1, y - 1), float2(lo, 0), float2(lo + size - 1, size - 1));
+            float s = tex2Dlod(sShadow, float4((tx + 0.5) * cAtlas.zw, 0, 0)).r;
+            vis += (depth <= s ? 1.0 : 0.0) * wx * wy;
+        }
+    }
+    return vis / 9;
+}
+
+// Sun visibility from the shadow map (1 = lit): the near cascade up to the
+// split, the far one beyond (or where the near one runs out), faded to lit
+// towards the shadow distance. The point is pushed off its surface by about a
+// texel along the normal, so a surface does not shadow itself.
+float MapVisibility(float3 p, float3 n)
+{
+    if (cShadow.w <= 0 || p.z >= cShadow.y)
+        return 1;
+    float vis = 1;
+    float inside = 0;
+    if (p.z < cShadow.x || cShadowN.y < 1.5)
+        vis = SampleCascade(p + n * (cShadowB.x * cShadowN.x), cCasc[0], cCasc[1], cCasc[2], 0, cShadowB.z, inside);
+    if (inside <= 0 && cShadowN.y > 1.5)
+        vis = SampleCascade(p + n * (cShadowB.y * cShadowN.x), cCasc[3], cCasc[4], cCasc[5], cAtlas.y, cShadowB.w,
+                            inside);
+    if (inside <= 0)
+        vis = 1;
+    return lerp(vis, 1, smoothstep(cShadow.z, cShadow.y, p.z));
 }
 
 float4 PS_Composite(float2 vpos : VPOS) : COLOR
@@ -221,7 +281,7 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     float2 sum = 0;
     float weight = 0;
     float tolerance = z * 0.03 + 0.05;
-    [unroll] for (int y = 0; y < 4; ++y) {
+    [loop] for (int y = 0; y < 4; ++y) {
         [unroll] for (int x = 0; x < 4; ++x) {
             float2 texel = base + float2(x, y);
             float2 tapPixel = LowToFull(texel);
@@ -235,7 +295,37 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     }
     float2 terms = weight > 1e-4 ? sum / weight : float2(1, 1);
 
+    // the sun: the shadow map and the contact march, whichever is darker. In
+    // shadow the direct light goes and the ambient stays; a surface turned away
+    // from the sun is already lit by ambient alone, so it is left as it is.
+    float3 p = ViewAt(pixel, d);
+    float slope;
+    float3 n = NormalAt(pixel, p, slope);
+    float ndl = dot(n, cSun.xyz);
+    float mapVis = 1;
+    float sun = 1;
+    if (cSun.w > 0 && ndl > 0.02) {
+        mapVis = MapVisibility(p, n);
+        float vis = min(mapVis, terms.g);
+        float lit = cLight.x + cLight.y * ndl;
+        float ratio = lit > 1e-4 ? cLight.x / lit : 1;
+        sun = lerp(1, ratio, cSun.w * (1 - vis));
+    }
+
     float debug = cLight.z;
-    float value = debug == 1 ? terms.r : debug == 2 ? terms.g : terms.r * terms.g;
+    float value = debug == 1 ? terms.r : debug == 2 ? sun : debug == 4 ? mapVis : terms.r * sun;
     return float4(value, value, value, 1);
+}
+
+// ------------------------------------------------------------ shadow casters
+
+float4 PS_ShadowSolid() : COLOR
+{
+    return 0;
+}
+
+float4 PS_ShadowAlpha(float2 uv : TEXCOORD0) : COLOR
+{
+    clip(tex2D(sCaster, uv).a - cAlphaRef.x);
+    return 0;
 }

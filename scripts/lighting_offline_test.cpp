@@ -1,16 +1,24 @@
-// lighting_offline_test.cpp - runs lighting.cpp's real shaders and pass setup on
-// a synthetic scene, no game needed: a ground plane and a 2 x 2 x 4 yd box,
-// drawn into an INTZ depth texture with the client's conventions (row vectors,
-// GL-style projection with w = +view z, then z mapped to 0..1 as CGxDevice does),
-// lit by a sun behind the box so its shadow falls toward the camera.
+// lighting_offline_test.cpp - runs lighting.cpp's real shaders, device hooks,
+// recording, shadow-map replay and passes on a synthetic scene, no game needed:
+// a ground plane, a 2 x 2 x 4 yd box, lit by a sun behind it so its shadow falls toward
+// the camera. Run twice: the default split (the near cascade) and a 4 yd split
+// (the far cascade).
+//
+// The scene goes through the hooked device the way the client draws: vertex
+// shaders laid out like the client's (models: view space from c31..c33, the
+// projection transposed in c2..c5; terrain: modelview rows c0..c3, projection
+// rows c4..c7), vertex buffers, DrawPrimitive, our INTZ depth. So the shader
+// classification, the recording, the projection check, the replay into both
+// cascades and the lookup are all the real code.
 //
 // Checks, at pixels found by projecting known world points:
-//   sky                       -> AO 1, shadow 1
-//   open ground               -> AO ~1, shadow 1
-//   ground at the box's foot  -> AO < 1
-//   ground in the box shadow  -> shadow < 1
-//   the box face toward the camera (faces away from the sun) -> shadow 1
-//   and the composite (R * G after the filter) on a white target agrees.
+//   sky                                     -> AO 1, no shadow
+//   open ground (near and far)              -> lit (no shadow acne either)
+//   ground at the box's foot                -> AO < 1
+//   ground right behind the box             -> contact shadow
+//   ground in the box shadow, beyond the contact reach -> shadow map (each cascade)
+//   ground beside that shadow               -> lit
+//   the box face toward the camera (faces away from the sun) -> no shadow
 //
 // Build + run: scripts\lighting_offline_test.bat
 #include "../src/lighting.cpp"
@@ -23,7 +31,7 @@ static int g_failures = 0;
 
 static void Check(const char* what, bool ok, float v)
 {
-    printf("  [%s] %-52s v=%.3f\n", ok ? "PASS" : "FAIL", what, v);
+    printf("  [%s] %-58s v=%.3f\n", ok ? "PASS" : "FAIL", what, v);
     if (!ok) ++g_failures;
 }
 
@@ -71,11 +79,17 @@ static void ToPixel(Vec p, int& px, int& py)
     py = (int)((0.5f - ny * 0.5f) * H);
 }
 
-// vs_3_0: world position -> clip with the client's matrices, GL z -> D3D z.
-static const char kGeoVsSrc[] =
-    "row_major float4x4 cV : register(c0); row_major float4x4 cP : register(c4);"
+// Like the client's model shaders (Diffuse_T1): view space from c31..c33, then
+// dp4 with the projection's columns in c2..c5.
+static const char kModelVsSrc[] =
+    "float4 cP[4] : register(c2); float4 cMV[3] : register(c31);"
     "float4 main(float4 p : POSITION) : POSITION {"
-    "  float4 c = mul(mul(float4(p.xyz, 1), cV), cP); c.z = (c.z + c.w) * 0.5; return c; }";
+    "  float4 r = float4(dot(cMV[0], p), dot(cMV[1], p), dot(cMV[2], p), p.w);"
+    "  return float4(dot(cP[0], r), dot(cP[1], r), dot(cP[2], r), dot(cP[3], r)); }";
+// Like the client's terrain shader: modelview rows c0..c3, projection rows c4..c7.
+static const char kTerrainVsSrc[] =
+    "row_major float4x4 cMV : register(c0); row_major float4x4 cPr : register(c4);"
+    "float4 main(float4 p : POSITION) : POSITION { return mul(mul(p, cMV), cPr); }";
 static const char kGeoPsSrc[] = "float4 main() : COLOR { return float4(0.5, 0.5, 0.5, 1); }";
 
 typedef HRESULT (WINAPI* Compile_t)(LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
@@ -98,10 +112,33 @@ static float Channel(IDirect3DSurface9* s, int x, int y, int shift)
     return ((px >> shift) & 0xFF) / 255.0f;
 }
 
+static void SaveBmp(IDirect3DSurface9* src, UINT w, UINT h, const char* name)
+{
+    D3DLOCKED_RECT lr;
+    src->LockRect(&lr, NULL, D3DLOCK_READONLY);
+    FILE* f = NULL;
+    fopen_s(&f, name, "wb");
+    if (f) {
+        BITMAPFILEHEADER fh = {};
+        BITMAPINFOHEADER ih = {};
+        ih.biSize = sizeof(ih); ih.biWidth = w; ih.biHeight = -(LONG)h; ih.biPlanes = 1;
+        ih.biBitCount = 32; ih.biCompression = BI_RGB;
+        fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih);
+        fh.bfSize = fh.bfOffBits + w * h * 4;
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&ih, sizeof(ih), 1, f);
+        for (UINT y = 0; y < h; ++y)
+            fwrite((BYTE*)lr.pBits + y * lr.Pitch, 4, w, f);
+        fclose(f);
+    }
+    src->UnlockRect();
+}
+
 int main()
 {
     GetCurrentDirectoryA(MAX_PATH, g_dir);
     strcat_s(g_dir, "\\");
+    _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sno-such.ini", g_dir);   // defaults
     ReadSettings();
     g_logLeft = 0;
     BuildCamera();
@@ -125,6 +162,9 @@ int main()
         printf("CreateDevice failed\n");
         return 2;
     }
+    // as CreateDeviceHook does for the client's device
+    HookShadowDevice(dev);
+    if (!g_smHooked) { printf("could not hook the device\n"); return 2; }
 
     // scene: colour target + INTZ depth, like the client's after our swap
     IDirect3DTexture9* sceneTex = NULL; IDirect3DSurface9* scene = NULL;
@@ -136,117 +176,155 @@ int main()
         return 2;
     }
     depthTex->GetSurfaceLevel(0, &depth);
+    g_depthTex = depthTex; g_depthSurf = depth; g_ownDepth = true; g_active = true;
 
-    ID3DBlob *vsb = NULL, *psb = NULL, *err = NULL;
-    if (FAILED(compile(kGeoVsSrc, sizeof(kGeoVsSrc) - 1, "geo", NULL, NULL, "main", "vs_3_0", 0, 0, &vsb, &err)) ||
-        FAILED(compile(kGeoPsSrc, sizeof(kGeoPsSrc) - 1, "geo", NULL, NULL, "main", "ps_3_0", 0, 0, &psb, &err))) {
-        printf("geometry shader compile failed: %s\n", err ? (const char*)err->GetBufferPointer() : "?");
-        return 2;
+    IDirect3DVertexShader9* modelVs = NULL; IDirect3DVertexShader9* terrainVs = NULL;
+    IDirect3DPixelShader9* geoPs = NULL;
+    const char* srcs[3] = { kModelVsSrc, kTerrainVsSrc, kGeoPsSrc };
+    for (int i = 0; i < 3; ++i) {
+        ID3DBlob *b = NULL, *err = NULL;
+        if (FAILED(compile(srcs[i], strlen(srcs[i]), "geo", NULL, NULL, "main", i < 2 ? "vs_3_0" : "ps_3_0", 0, 0,
+                           &b, &err))) {
+            printf("geometry shader compile failed: %s\n", err ? (const char*)err->GetBufferPointer() : "?");
+            return 2;
+        }
+        if (i == 0) dev->CreateVertexShader((const DWORD*)b->GetBufferPointer(), &modelVs);
+        if (i == 1) dev->CreateVertexShader((const DWORD*)b->GetBufferPointer(), &terrainVs);
+        if (i == 2) dev->CreatePixelShader((const DWORD*)b->GetBufferPointer(), &geoPs);
     }
-    IDirect3DVertexShader9* geoVs = NULL; IDirect3DPixelShader9* geoPs = NULL;
-    dev->CreateVertexShader((const DWORD*)vsb->GetBufferPointer(), &geoVs);
-    dev->CreatePixelShader((const DWORD*)psb->GetBufferPointer(), &geoPs);
+    VsSlot* ms = VsFind(modelVs, false);
+    VsSlot* ts = VsFind(terrainVs, false);
+    Check("model-style shader classified (projection in c2..c5)", ms && ms->layout == kLayoutT, ms ? (float)ms->layout : -1.0f);
+    Check("terrain-style shader classified (projection in c4..c7)", ts && ts->layout == kLayoutR, ts ? (float)ts->layout : -1.0f);
 
-    // ground + box (x 9..11, y -1..1, z 0..4) as triangles
-    float tris[14 * 3][4];
+    // ground (terrain shader), the near box and the far box (model shader)
+    float tris[30 * 3][4];
     int n = 0;
     auto quad = [&](Vec a, Vec b, Vec c, Vec d) {
         Vec q[6] = { a, b, c, a, c, d };
         for (int i = 0; i < 6; ++i) { tris[n][0] = q[i].x; tris[n][1] = q[i].y; tris[n][2] = q[i].z; tris[n][3] = 1; ++n; }
     };
-    quad(Vec{ -50, -60, 0 }, Vec{ 200, -60, 0 }, Vec{ 200, 60, 0 }, Vec{ -50, 60, 0 });
-    float x0 = 9, x1 = 11, y0 = -1, y1 = 1, z1 = 4;
-    quad(Vec{ x0, y0, 0 }, Vec{ x0, y1, 0 }, Vec{ x0, y1, z1 }, Vec{ x0, y0, z1 });   // front (toward camera)
-    quad(Vec{ x1, y0, 0 }, Vec{ x1, y1, 0 }, Vec{ x1, y1, z1 }, Vec{ x1, y0, z1 });
-    quad(Vec{ x0, y0, 0 }, Vec{ x1, y0, 0 }, Vec{ x1, y0, z1 }, Vec{ x0, y0, z1 });
-    quad(Vec{ x0, y1, 0 }, Vec{ x1, y1, 0 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
-    quad(Vec{ x0, y0, z1 }, Vec{ x1, y0, z1 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
+    auto box = [&](float x0, float x1, float y0, float y1, float z1) {
+        quad(Vec{ x0, y0, 0 }, Vec{ x0, y1, 0 }, Vec{ x0, y1, z1 }, Vec{ x0, y0, z1 });   // front (toward camera)
+        quad(Vec{ x1, y0, 0 }, Vec{ x1, y1, 0 }, Vec{ x1, y1, z1 }, Vec{ x1, y0, z1 });
+        quad(Vec{ x0, y0, 0 }, Vec{ x1, y0, 0 }, Vec{ x1, y0, z1 }, Vec{ x0, y0, z1 });
+        quad(Vec{ x0, y1, 0 }, Vec{ x1, y1, 0 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
+        quad(Vec{ x0, y0, z1 }, Vec{ x1, y0, z1 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
+    };
+    quad(Vec{ -50, -80, 0 }, Vec{ 250, -80, 0 }, Vec{ 250, 80, 0 }, Vec{ -50, 80, 0 });
+    int groundVerts = n;
+    box(9, 11, -1, 1, 4);
+    IDirect3DVertexBuffer9* vb = NULL;
+    dev->CreateVertexBuffer(n * 16, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb, NULL);
+    void* mem = NULL;
+    vb->Lock(0, 0, &mem, 0);
+    memcpy(mem, tris, n * 16);
+    vb->Unlock();
 
     if (!EnsureObjects(dev, W, H)) { printf("EnsureObjects failed\n"); return 2; }
 
-    dev->BeginScene();
-    dev->SetRenderTarget(0, scene);
-    dev->SetDepthStencilSurface(depth);
-    dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFF, 1.0f, 0);
-    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
-    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
-    dev->SetVertexDeclaration(g_decl);
-    dev->SetVertexShader(geoVs);
-    dev->SetPixelShader(geoPs);
-    dev->SetVertexShaderConstantF(0, g_view, 4);
-    dev->SetVertexShaderConstantF(4, g_proj, 4);
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, tris, sizeof(tris[0]));
-    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    // the client's D3D projection: GL z mapped to 0..1 (z' = (z + w) / 2)
+    float pd[16];
+    memcpy(pd, g_proj, sizeof(pd));
+    for (int r = 0; r < 4; ++r) pd[r * 4 + 2] = 0.5f * (g_proj[r * 4 + 2] + g_proj[r * 4 + 3]);
+    float modelRegs[2 + 4][4] = {}, mvCols[3][4];
+    for (int i = 0; i < 4; ++i)
+        for (int r = 0; r < 4; ++r) modelRegs[i][r] = pd[r * 4 + i];          // c2..c5: columns
+    for (int i = 0; i < 3; ++i)
+        for (int r = 0; r < 4; ++r) mvCols[i][r] = g_view[r * 4 + i];        // c31..c33
 
-    // The pass, with RunPass's constants. Sun behind the box (toward +x), high.
+    // the frame's inputs, as RunPass gathers them
     Vec sunW = Norm(Vec{ 0.5f, 0.0f, 0.8f });
     Vec sunV = Norm(Vec{ sunW.x * g_view[0] + sunW.y * g_view[4] + sunW.z * g_view[8],
                          sunW.x * g_view[1] + sunW.y * g_view[5] + sunW.z * g_view[9],
                          sunW.x * g_view[2] + sunW.y * g_view[6] + sunW.z * g_view[10] });
-    float depthA = (1.0f + g_proj[10]) * 0.5f, depthB = g_proj[14] * 0.5f;
-    const float c[10][4] = {
-        { (float)W, (float)H, 1.0f / W, 1.0f / H },
-        { 0, 0, (float)W, (float)H },
-        { g_proj[0], g_proj[5], g_proj[8], g_proj[9] },
-        { depthA, depthB, 490.0f, (float)g_lowW / W },
-        { sunV.x, sunV.y, sunV.z, 0.7f },
-        { g_aoRadius, g_aoStrength, g_shLength, g_shThickness },
-        { g_aoFadeStart, g_aoFadeEnd, g_shFadeStart, g_shFadeEnd },
-        { 0.4f, 0.6f, 0.0f, 0.0f },
-        { (float)g_lowW, (float)g_lowH, 1.0f / g_lowW, 1.0f / g_lowH },
-        { (float)g_aoSamples, (float)g_shSteps, g_normalBias, 0.0f },
-    };
-    dev->SetDepthStencilSurface(NULL);
-    dev->SetRenderTarget(0, g_lowSurf);
-    D3DVIEWPORT9 lowVp = { 0, 0, g_lowW, g_lowH, 0, 1 };
-    dev->SetViewport(&lowVp);
-    SetPassStates(dev);
-    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    dev->SetTexture(0, depthTex);
-    dev->SetPixelShader(g_psOcc);
-    dev->SetPixelShaderConstantF(0, &c[0][0], 10);
-    DrawFullScreen(dev);
-
-    dev->SetRenderTarget(0, scene);
-    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0);
+    FrameInputs in = {};
     D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
-    dev->SetViewport(&vp);
-    dev->SetTexture(1, g_lowTex);
-    dev->SetPixelShader(g_psCmp);
-    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 7);
-    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
-    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
-    DrawFullScreen(dev);
-    dev->EndScene();
+    in.vp = vp;
+    memcpy(in.proj, g_proj, sizeof(in.proj));
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i) in.viewToWorld[j * 4 + i] = g_view[i * 4 + j];
+    for (int i = 0; i < 3; ++i)
+        in.viewToWorld[12 + i] = -(g_view[12] * g_view[i * 4 + 0] + g_view[13] * g_view[i * 4 + 1] +
+                                   g_view[14] * g_view[i * 4 + 2]);
+    in.viewToWorld[15] = 1;
+    in.depthA = (1.0f + g_proj[10]) * 0.5f;
+    in.depthB = g_proj[14] * 0.5f;
+    in.farLimit = 490.0f;
+    in.sunW[0] = sunW.x; in.sunW[1] = sunW.y; in.sunW[2] = sunW.z;
+    in.sunV[0] = sunV.x; in.sunV[1] = sunV.y; in.sunV[2] = sunV.z;
+    in.shadowW = 0.7f; in.ambL = 0.4f; in.dirL = 0.6f;
+    D3DSURFACE_DESC dd = {};
+    depth->GetDesc(&dd);
 
-    IDirect3DSurface9* low = Readback(dev, g_lowSurf, g_lowW, g_lowH);
-    IDirect3DSurface9* out = Readback(dev, scene, W, H);
-    float scale = (float)g_lowW / W;
-    auto at = [&](const char* what, Vec p, float& ao, float& sh, float& comp) {
+    // One frame: record the scene through the hooked device (as the client
+    // draws it, after Present arms the recording), then our passes.
+    IDirect3DSurface9* low = NULL;
+    IDirect3DSurface9* out = NULL;
+    auto frame = [&](float split, int debug) -> bool {
+        if (low) { low->Release(); low = NULL; }
+        if (out) { out->Release(); out = NULL; }
+        g_smSplit = split;
+        g_debug = debug;
+        dev->BeginScene();
+        dev->SetRenderTarget(0, scene);
+        dev->SetDepthStencilSurface(depth);
+        ArmCapture(dev);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFF, 1.0f, 0);
+        dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+        dev->SetVertexDeclaration(g_decl);
+        dev->SetStreamSource(0, vb, 0, 16);
+        dev->SetPixelShader(geoPs);
+        // terrain: c0..c3 modelview rows, c4..c7 projection rows
+        dev->SetVertexShader(terrainVs);
+        dev->SetVertexShaderConstantF(0, g_view, 4);
+        dev->SetVertexShaderConstantF(4, pd, 4);
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, groundVerts / 3);
+        // models: c2..c5 projection columns, c31..c33 modelview columns
+        dev->SetVertexShader(modelVs);
+        dev->SetVertexShaderConstantF(2, &modelRegs[0][0], 4);
+        dev->SetVertexShaderConstantF(31, &mvCols[0][0], 3);
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, 10);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        unsigned recorded = g_capDraws;
+        g_logLeft = 1;
+        bool ok = RenderLighting(dev, depth, depthTex, dd, scene, in);
+        dev->EndScene();
+        low = Readback(dev, g_lowSurf, g_lowW, g_lowH);
+        out = Readback(dev, scene, W, H);
+        return ok && recorded == 2;
+    };
+
+    float scale = 0;
+    auto at = [&](const char* what, Vec p, float& ao, float& contact, float& comp) {
         int px, py;
         ToPixel(p, px, py);
         int lx = (int)(px * scale), ly = (int)(py * scale);
         ao = Channel(low, lx, ly, 16);
-        sh = Channel(low, lx, ly, 8);
+        contact = Channel(low, lx, ly, 8);
         comp = Channel(out, px, py, 16);
-        printf("  %-28s pixel %3d,%3d  ao %.3f  shadow %.3f  composite %.3f  (n.l %.2f hit %.2f)\n", what, px, py,
-               ao, sh, comp, Channel(low, lx, ly, 0), Channel(low, lx, ly, 24));
+        printf("  %-34s pixel %3d,%3d  ao %.3f  contact %.3f  composite %.3f\n", what, px, py, ao, contact, comp);
     };
 
-    printf("Lighting offline test (%ux%u, pass 1 at %ux%u)\n", W, H, g_lowW, g_lowH);
-    printf("  settings: AO %.2f x %.2f yd, %d samples; shadow %.2f, %.1f yd, %.2f thick, %d steps, bias %.2f\n",
-           g_aoStrength, g_aoRadius, g_aoSamples, g_shStrength, g_shLength, g_shThickness, g_shSteps, g_normalBias);
-    float ao, sh, comp;
-    at("sky", Vec{ 400, 0, 120 }, ao, sh, comp);
-    Check("sky: no occlusion, no shadow", ao > 0.99f && sh > 0.99f && comp > 0.99f, ao * sh);
-    at("open ground", Vec{ 6, 4, 0 }, ao, sh, comp);
-    Check("open ground: no shadow", sh > 0.99f, sh);
-    Check("open ground: little occlusion", ao > 0.9f, ao);
-    at("ground at the box's foot", Vec{ 8.75f, 0.5f, 0 }, ao, sh, comp);
+    Check("frame 1: two draws recorded, passes ran", frame(25.0f, 0), (float)g_lastReplayDraws);
+    scale = (float)g_lowW / W;
+    Check("both draws replayed into the shadow map", g_lastReplayDraws == 2, (float)g_lastReplayDraws);
+    Check("both projections accepted", !g_layoutBad[kLayoutT] && !g_layoutBad[kLayoutR],
+          (float)((g_layoutBad[kLayoutT] ? 1 : 0) + (g_layoutBad[kLayoutR] ? 2 : 0)));
+    printf("Lighting offline test (%ux%u, pass 1 at %ux%u; shadow map %ux%u, %d cascades, split %.0f)\n", W, H,
+           g_lowW, g_lowH, g_smW, g_smH, g_smCascades, g_smSplit);
+    float ao, ct, comp;
+    at("sky", Vec{ 400, 0, 120 }, ao, ct, comp);
+    Check("sky: no occlusion, no shadow", ao > 0.99f && ct > 0.99f && comp > 0.99f, comp);
+    at("open ground, near", Vec{ 6, 4, 0 }, ao, ct, comp);
+    Check("open ground, near: lit (no acne)", comp > 0.95f, comp);
+    at("open ground, far", Vec{ 45, -12, 0 }, ao, ct, comp);
+    Check("open ground, far: lit (no acne)", comp > 0.95f, comp);
     {
         int px, py;
         ToPixel(Vec{ 8.75f, 0.5f, 0 }, px, py);
@@ -256,36 +334,41 @@ int main()
                 darkest = min(darkest, Channel(low, (int)(px * scale) + dx, (int)(py * scale) + dy, 16));
         Check("box foot: occluded (darkest of 3x3 texels)", darkest < 0.9f, darkest);
     }
-    at("ground in the box shadow", Vec{ 7.8f, 0.2f, 0 }, ao, sh, comp);
-    Check("box shadow: shadowed", sh < 0.8f, sh);
-    Check("box shadow: composite darker than open ground", comp < 0.8f, comp);
-    at("box face toward the camera", Vec{ 9, 0.3f, 3 }, ao, sh, comp);
-    Check("box front faces away from the sun: no shadow", sh > 0.99f, sh);
+    at("ground right behind the box", Vec{ 8.9f, 0.2f, 0 }, ao, ct, comp);
+    Check("right behind the box: contact shadow", ct < 0.8f, ct);
+    at("box shadow, past contact reach", Vec{ 7.4f, 0.2f, 0 }, ao, ct, comp);
+    Check("box shadow: shadow map, near cascade", comp < 0.8f, comp);
+    Check("box shadow: not from the contact march", ct > 0.95f, ct);
+    at("beside the box shadow", Vec{ 7.4f, 2.5f, 0 }, ao, ct, comp);
+    Check("beside the box shadow: lit", comp > 0.95f, comp);
+    at("box face toward the camera", Vec{ 9, 0.3f, 3 }, ao, ct, comp);
+    Check("box front faces away from the sun: no shadow", ct > 0.99f && comp > 0.9f, comp);
+    SaveBmp(out, W, H, "composite.bmp");
+    SaveBmp(low, g_lowW, g_lowH, "terms.bmp");
 
-    // composite.bmp: the multiplier over the whole frame; terms.bmp: pass 1
-    // (R = AO, G = shadow, B = N.L, A = hit) - for a look by eye
-    for (int img = 0; img < 2; ++img) {
-        IDirect3DSurface9* src = img ? low : out;
-        UINT W = img ? g_lowW : ::W, H = img ? g_lowH : ::H;
-        D3DLOCKED_RECT lr;
-        src->LockRect(&lr, NULL, D3DLOCK_READONLY);
-        FILE* f = NULL;
-        fopen_s(&f, img ? "terms.bmp" : "composite.bmp", "wb");
-        if (f) {
-            BITMAPFILEHEADER fh = {};
-            BITMAPINFOHEADER ih = {};
-            ih.biSize = sizeof(ih); ih.biWidth = W; ih.biHeight = -(LONG)H; ih.biPlanes = 1;
-            ih.biBitCount = 32; ih.biCompression = BI_RGB;
-            fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih);
-            fh.bfSize = fh.bfOffBits + W * H * 4;
-            fwrite(&fh, sizeof(fh), 1, f);
-            fwrite(&ih, sizeof(ih), 1, f);
-            for (UINT y = 0; y < H; ++y)
-                fwrite((BYTE*)lr.pBits + y * lr.Pitch, 4, W, f);
-            fclose(f);
+    // the far cascade: split at 4 yd puts the box and its shadow in it
+    Check("frame 2 (split 4 yd): passes ran", frame(4.0f, 0), (float)g_lastReplayDraws);
+    at("box shadow, far cascade", Vec{ 7.4f, 0.2f, 0 }, ao, ct, comp);
+    Check("box shadow: shadow map, far cascade", comp < 0.8f, comp);
+    at("beside the box shadow, far cascade", Vec{ 7.4f, 2.5f, 0 }, ao, ct, comp);
+    Check("beside the box shadow, far cascade: lit", comp > 0.95f, comp);
+    at("open ground, far cascade", Vec{ 6, 4, 0 }, ao, ct, comp);
+    Check("open ground, far cascade: lit (no acne)", comp > 0.95f, comp);
+    SaveBmp(out, W, H, "composite_far.bmp");
+
+    // for a look by eye: the AO term and the shadow-map visibility alone
+    frame(25.0f, 1);
+    SaveBmp(out, W, H, "debug_ao.bmp");
+    frame(25.0f, 4);
+    SaveBmp(out, W, H, "debug_map.bmp");
+    if (getenv("LIGHTING_TEST_ROWS"))
+        for (int y = 70; y < 90; ++y) {
+            float dir = (100.0f - y - 0.5f) / 100.0f / g_proj[5];   // ndc y / p5 = view y / z
+            printf("    row %d: map %.3f (view slope %.4f)\n", y, Channel(out, 60, y, 16), dir);
         }
-        src->UnlockRect();
-    }
+
+    // composite*.bmp: the multiplier over the whole frame; terms.bmp: pass 1
+    // (R = AO, G = contact visibility, B = N.L, A = hit)
     low->Release(); out->Release();
     printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASS", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
