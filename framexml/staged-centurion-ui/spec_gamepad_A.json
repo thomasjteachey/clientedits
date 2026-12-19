@@ -1,0 +1,10 @@
+{
+  "name": "patch-enUS-A",
+  "change": "gamepad-options",
+  "stage": "/tmp/centmode/gamepadui/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\FrameXML.toc": "751fe7cc9e162196b66641fd79b9d800",
+    "Interface\\FrameXML\\CenturionGamePad.lua": null
+  }
+}
