@@ -40,6 +40,8 @@ local note = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
 note:SetPoint("TOPLEFT", check, "BOTTOMLEFT", 26, -2);
 note:SetPoint("RIGHT", panel, "RIGHT", -32, 0);
 note:SetJustifyH("LEFT");
+note:SetJustifyV("TOP");
+note:SetHeight(24); -- a FontString only wraps when it has a height
 
 check:SetScript("OnClick", function(self)
 	local on = self:GetChecked() and "1" or "0";

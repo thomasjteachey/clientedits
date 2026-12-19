@@ -199,6 +199,8 @@ if panel then
 	hint:SetPoint("TOPLEFT", dropDown, "BOTTOMLEFT", 18, -2)
 	hint:SetPoint("RIGHT", panel, "RIGHT", -32, 0)
 	hint:SetJustifyH("LEFT")
+	hint:SetJustifyV("TOP")
+	hint:SetHeight(24) -- a FontString only wraps when it has a height
 
 	local function ModeText(value)
 		for _, m in ipairs(MODES) do

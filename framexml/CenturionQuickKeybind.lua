@@ -455,23 +455,45 @@ SlashCmdList["CENTURIONQUICKKEYBIND"] = function()
 	CenturionQuickKeybind_Start();
 end;
 
-if ( CenturionOptionsPanel ) then
-	local heading = CenturionOptionsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-	heading:SetPoint("TOPLEFT", CenturionNameTagsCheck, "BOTTOMLEFT", 2, -36);
-	heading:SetText(KEY_BINDINGS);
+-- The "Key bindings" section of Interface > Game > Centurion, under the
+-- name marker checkbox (CenturionNameTags.lua) and the "Combo points" dropdown
+-- (CenturionComboPoints.lua, which loads after this file): so it is made the
+-- first time the page opens. The page is 413 wide (InterfaceOptionsFrame.xml);
+-- preview: staged-centurion-ui/render/centurion_main_render.py.
+local function BuildOptions()
+	local panel = CenturionOptionsPanel;
+	if ( not panel or CenturionQuickKeybindButton ) then
+		return;
+	end
+	local heading = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+	if ( CenturionComboPointsDropDown ) then
+		-- below the dropdown's two-line hint (24 high, 2 under the dropdown)
+		heading:SetPoint("TOPLEFT", CenturionComboPointsDropDown, "BOTTOMLEFT", 16, -38);
+	elseif ( CenturionNameTagsCheck ) then
+		heading:SetPoint("TOPLEFT", CenturionNameTagsCheck, "BOTTOMLEFT", 2, -36);
+	else
+		heading:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -90);
+	end
+	heading:SetText("Key bindings");
 
-	local start = CreateFrame("Button", "CenturionQuickKeybindButton", CenturionOptionsPanel, "UIPanelButtonTemplate");
-	start:SetSize(170, 22);
-	start:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -10);
+	local start = CreateFrame("Button", "CenturionQuickKeybindButton", panel, "UIPanelButtonTemplate");
+	start:SetSize(160, 22);
+	start:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8);
 	start:SetText("Quick Keybind Mode");
 	start:SetScript("OnClick", function()
 		PlaySound("igMainMenuOptionCheckBoxOn");
 		CenturionQuickKeybind_Start();
 	end);
 
-	local about = CenturionOptionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
-	about:SetPoint("LEFT", start, "RIGHT", 12, 0);
-	about:SetPoint("RIGHT", CenturionOptionsPanel, "RIGHT", -32, 0);
+	local about = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
+	about:SetPoint("TOPLEFT", start, "BOTTOMLEFT", 2, -4);
+	about:SetPoint("RIGHT", panel, "RIGHT", -32, 0);
 	about:SetJustifyH("LEFT");
-	about:SetText("Bind keys by pointing at your action buttons, spells and macros.");
+	about:SetJustifyV("TOP");
+	about:SetHeight(24); -- a FontString only wraps when it has a height
+	about:SetText("Point at an action button, spell or macro and press a key to bind it.");
+end
+
+if ( CenturionOptionsPanel ) then
+	CenturionOptionsPanel:HookScript("OnShow", BuildOptions);
 end

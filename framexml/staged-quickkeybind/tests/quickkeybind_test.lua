@@ -78,12 +78,14 @@ GameTooltip = {
 -- ------------------------------------------------------------ frames
 local function region()
 	local r = { shown = true }
-	for _, m in ipairs({ "SetPoint", "SetAllPoints", "ClearAllPoints", "SetJustifyH", "SetTexture",
+	for _, m in ipairs({ "SetAllPoints", "ClearAllPoints", "SetJustifyH", "SetTexture",
 		"SetBlendMode", "SetVertexColor", "SetSize", "SetFrameStrata", "SetToplevel", "SetBackdrop",
 		"EnableMouse", "SetMovable", "RegisterForDrag", "EnableKeyboard", "EnableMouseWheel",
-		"RegisterForClicks", "StartMoving", "StopMovingOrSizing", "RegisterEvent", "SetFontObject" }) do
+		"RegisterForClicks", "StartMoving", "StopMovingOrSizing", "RegisterEvent", "SetFontObject",
+		"SetJustifyV", "SetHeight" }) do
 		r[m] = function() end
 	end
+	function r:SetPoint(point, rel, relPoint, x, y) self.anchor = { point, rel, relPoint, x, y } end
 	function r:SetText(t) self.text = t end
 	function r:GetText() return self.text end
 	function r:Show()
@@ -160,7 +162,15 @@ local function out() return frame and select(1, frame.scripts and "" or "") end
 check(frame ~= nil and binder ~= nil, "frames made")
 check(not frame:IsShown(), "window hidden at load")
 check(UISpecialFrames[1] == "CenturionQuickKeybindFrame", "Escape closes the window")
+check(CenturionQuickKeybindButton == nil, "page section waits for the page to open")
+CreateFrame("Frame", "CenturionComboPointsDropDown")  -- loads after this file in FrameXML.toc
+fire(CenturionOptionsPanel, "OnShow")
 check(CenturionQuickKeybindButton and CenturionQuickKeybindButton.text == "Quick Keybind Mode", "button on the Centurion page")
+local heading = CenturionQuickKeybindButton.anchor[2]
+check(heading and heading.text == "Key bindings" and heading.anchor[2] == CenturionComboPointsDropDown, "section under the combo points dropdown")
+local firstButton = CenturionQuickKeybindButton
+fire(CenturionOptionsPanel, "OnShow")
+check(CenturionQuickKeybindButton == firstButton, "built once")
 check(SlashCmdList.CENTURIONQUICKKEYBIND ~= nil and SLASH_CENTURIONQUICKKEYBIND1 == "/quickkeybind", "slash command")
 
 -- pointing outside the mode does nothing
