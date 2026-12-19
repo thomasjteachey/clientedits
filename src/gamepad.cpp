@@ -40,7 +40,7 @@
 //               unless 0x5FA6B0 agrees: the camera is on the player and
 //               bits & 0x2000001 (left button or joystick bit) are held.
 //   CGCamera+0x14 the view matrix, row 0 = forward: world yaw = atan2(m1, m0)
-//               (docs/SPECTATE_CAMERA_RE.md). Unit facing = vtable +0x14C.
+//               (docs/SPECTATE_CAMERA_RE.md). Unit facing = unit+0x7A8 (not vtable +0x14C).
 //   0x00B499A4  the client's current time in ms (what those functions pass).
 //   0x004FA33C  `call 0x5FAB70` with ecx = the input control: the world frame's
 //               per-frame input update, thiscall(ic, float dt) ret 4. Hooked as
@@ -97,7 +97,7 @@ static const BYTE  kFaceCameraSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x53
 static const DWORD kSetFacing     = 0x005FB260;   // thiscall(ic, timeMs, float facing) ret 8
 static const BYTE  kSetFacingSig[] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0xD9, 0xE8, 0x45, 0xF4, 0xFF, 0xFF };
 static const int   kCamMatrix     = 0x14;         // CGCamera 3x3, row 0 = forward
-static const int   kVtGetFacing   = 0x14C;        // CGUnit vtable: thiscall() -> st0 facing
+static const int   kUnitFacing    = 0x7A8;        // CGUnit: movement (+0x788) facing (+0x20), radians
 // What SetFacing does underneath, called directly: its gate (0x5FA6B0) only
 // lets it act during mouse look, and raising the joystick bit for the call
 // did not get the stick through (12-19, owner: still only runs forward).
@@ -140,7 +140,6 @@ typedef void  (__thiscall *MouseMove_t)(void* cam, float dx, float dy, float* ou
 typedef int   (__thiscall *Steer_t)(void* ic, void* player);
 typedef void  (__thiscall *FaceCamera_t)(void* cam);
 typedef void  (__thiscall *SetFacing_t)(void* ic, DWORD timeMs, float facing);
-typedef float (__thiscall *GetFacing_t)(void* unit);
 typedef void  (__thiscall *UnitSetFacing_t)(void* unit, DWORD timeMs, float facing);
 typedef void  (__thiscall *CamLockYaw_t)(void* cam);
 typedef DWORD (__cdecl    *AsyncTime_t)();
@@ -466,10 +465,14 @@ static float Stick(SHORT rawX, SHORT rawY, float dead, float* outX, float* outY)
     return m;
 }
 
+// The unit's facing, from its movement data (CMovement at unit+0x788, the
+// facing at +0x20 - what CGUnit set facing 0x72EA50 writes through). The
+// vtable +0x14C call this used before returned 0 for the player (12-19 log:
+// "cur 0.000" while unit+0x7A8 read 3.258), so every turn started from 0
+// and the character always faced the same way, toward the camera.
 static float pGetFacing(void* unit)
 {
-    GetFacing_t fn = (GetFacing_t)(*(void***)unit)[kVtGetFacing / 4];
-    return fn(unit);
+    return *(const float*)((const BYTE*)unit + kUnitFacing);
 }
 
 static void* ActivePlayer()
@@ -844,8 +847,8 @@ static void Tick(void* ic, float dt)
                 int gate = 0;
                 __try { gate = pFacingGate(ic); } __except (EXCEPTION_EXECUTE_HANDLER) { gate = -1; }
                 *pBits = (*pBits & ~kBitJoyCamera) | (saved & kBitJoyCamera);
-                Log("face: stick %.2f,%.2f camYaw %.3f want %.3f cur %.3f -> %.3f (mem %.3f) turned %d gate %d lock %d cam98 %08lX",
-                    lx, ly, camYaw, want, cur, pGetFacing(player), *(float*)((BYTE*)player + 0x7A8),
+                Log("face: stick %.2f,%.2f camYaw %.3f want %.3f cur %.3f set %.3f -> %.3f turned %d gate %d lock %d cam98 %08lX",
+                    lx, ly, camYaw, want, cur, f, pGetFacing(player),
                     turned ? 1 : 0, gate, *(int*)((BYTE*)ic + 0x44), *(DWORD*)((BYTE*)cam + 0x98));
             }
         }
