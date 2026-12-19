@@ -4,8 +4,10 @@
 // Lumenveil), and it goes through the client's own input code instead of moving
 // the mouse pointer:
 //
-//   left stick   the movement keys' own start/stop (forward, BACK, strafe; the
-//                eight directions), so stick-down backpedals like S does
+//   left stick   the character turns to the stick's direction (relative to the
+//                camera) and runs forward, as in the modern client: stick-down
+//                runs toward the camera. FaceMovement=0: the movement keys in
+//                eight directions instead (stick-down backpedals like S)
 //   right stick  the camera, through the client's dormant joystick-camera path:
 //                orbits while standing, and while moving the character follows
 //                the camera (as with the left mouse button held)
@@ -29,6 +31,14 @@
 //               MoveForwardStop (0x5FC250) / StrafeLeftStart (0x5FC440, bit
 //               0x40) / StrafeRightStart (0x5FC4D0, 0x80). Those Lua functions
 //               add only a taint test (0x5191C0) on top.
+//   0x005FB260  CGInputControl::SetFacing, thiscall(ic, timeMs, float facing),
+//               ret 8: what mouse look turns the player with (0x6023D0 calls
+//               it); sets the facing + sends it (0x72EA50), and on the first
+//               call locks the camera yaw (0x6019B0, ic+0x44 = 1) so the view
+//               stays put while the character turns - released when a keyboard
+//               turn bit (0x300) is next set (0x5FA34F).
+//   CGCamera+0x14 the view matrix, row 0 = forward: world yaw = atan2(m1, m0)
+//               (docs/SPECTATE_CAMERA_RE.md). Unit facing = vtable +0x14C.
 //   0x00B499A4  the client's current time in ms (what those functions pass).
 //   0x004FA33C  `call 0x5FAB70` with ecx = the input control: the world frame's
 //               per-frame input update, thiscall(ic, float dt) ret 4. Hooked as
@@ -82,6 +92,11 @@ static const DWORD kSteer         = 0x005FA110;
 static const BYTE  kSteerSig[]    = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x57, 0x56 };
 static const DWORD kFaceCamera    = 0x006023D0;
 static const BYTE  kFaceCameraSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0x68, 0x1E, 0x10, 0x00, 0x00 };
+static const DWORD kSetFacing     = 0x005FB260;   // thiscall(ic, timeMs, float facing) ret 8
+static const BYTE  kSetFacingSig[] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0xD9, 0xE8, 0x45, 0xF4, 0xFF, 0xFF };
+static const int   kCamMatrix     = 0x14;         // CGCamera 3x3, row 0 = forward
+static const int   kVtGetFacing   = 0x14C;        // CGUnit vtable: thiscall() -> st0 facing
+static const float kPi            = 3.14159265f;
 static const DWORD kGetActiveGuid = 0x004D3790;
 static const BYTE  kGetActiveSig[] = { 0x64, 0x8B, 0x0D, 0x2C, 0x00, 0x00, 0x00, 0xA1 };
 static const DWORD kObjectPtr     = 0x004D4DB0;
@@ -105,6 +120,8 @@ typedef void* (__cdecl    *GetCamera_t)();
 typedef void  (__thiscall *MouseMove_t)(void* cam, float dx, float dy, float* out);
 typedef int   (__thiscall *Steer_t)(void* ic, void* player);
 typedef void  (__thiscall *FaceCamera_t)(void* cam);
+typedef void  (__thiscall *SetFacing_t)(void* ic, DWORD timeMs, float facing);
+typedef float (__thiscall *GetFacing_t)(void* unit);
 typedef unsigned __int64 (__cdecl *GetActiveGuid_t)();
 typedef void* (__cdecl    *ObjectPtr_t)(DWORD lo, DWORD hi, DWORD typeMask, const char* file, int line);
 typedef void  (__cdecl    *Execute_t)(const char* code, const char* source, int taint);
@@ -192,7 +209,9 @@ static float g_rightDead    = 0.20f;
 static float g_cameraSpeed  = 1.0f;    // x the client's own joystick rate (800/600 per sec)
 static float g_cameraCurve  = 1.6f;    // response exponent: >1 = finer near the centre
 static int   g_invertY      = 0;
-static int   g_followCamera = 1;       // while moving, the character turns with the camera
+static int   g_followCamera = 1;       // FaceMovement=0: while moving, the character turns with the camera
+static int   g_faceMovement = 1;       // the character turns to the stick direction and runs forward
+static float g_turnRate     = 14.0f;   // rad/s the character turns toward the stick
 static float g_triggerOn    = 0.30f;   // LT / RT count as held above this
 static float g_cursorSpeed  = 1.2f;    // window heights per second at full tilt
 static char  g_bind[kNumButtons][kNumLayers][64];
@@ -204,6 +223,7 @@ static GetCamera_t     pGetCamera;
 static MouseMove_t     pMouseMove;
 static Steer_t         pSteer;
 static FaceCamera_t    pFaceCamera;
+static SetFacing_t     pSetFacing;
 static GetActiveGuid_t pGetActiveGuid;
 static ObjectPtr_t     pObjectPtr;
 static Execute_t       pExecute;
@@ -399,6 +419,12 @@ static float Stick(SHORT rawX, SHORT rawY, float dead, float* outX, float* outY)
     return m;
 }
 
+static float pGetFacing(void* unit)
+{
+    GetFacing_t fn = (GetFacing_t)(*(void***)unit)[kVtGetFacing / 4];
+    return fn(unit);
+}
+
 static void* ActivePlayer()
 {
     unsigned __int64 g = pGetActiveGuid();
@@ -509,20 +535,58 @@ static void Tick(void* ic, float dt)
     }
     g_prevButtons = cur;
 
-    // ---- left stick: the movement keys, eight directions
+    // ---- left stick
     float lx, ly;
     float lm = Stick(p.lx, p.ly, g_leftDead, &lx, &ly);
-    bool fwd = false, back = false, left = false, right = false;
-    if (lm > 0) {
-        float nx = lx / lm, ny = ly / lm;          // unit direction
-        const float s = 0.3827f;                   // sin 22.5 deg: 8 sectors
-        fwd = ny > s; back = ny < -s; right = nx > s; left = nx < -s;
+    void* cam = pGetCamera();
+    void* player = lm > 0 ? ActivePlayer() : NULL;
+    bool moving = lm > 0;
+    bool faced = false;
+    if (moving && g_faceMovement && cam && player) {
+        // modern-client movement: the character turns to the stick's direction
+        // (relative to the camera) and runs forward - stick down runs toward the
+        // camera instead of backpedaling. The joystick-camera bit must be off
+        // first: with it held, starting forward turns the player to the camera.
+        DWORD bits = *(DWORD*)((BYTE*)ic + 4);
+        if (g_camHeld) {
+            if (bits & kBitJoyCamera)
+                pSetControl(ic, kBitJoyCamera, 0, now, 0);
+            g_camHeld = 0;
+        }
+        const float* m = (const float*)((BYTE*)cam + kCamMatrix);   // row 0 = forward
+        float camYaw = atan2f(m[1], m[0]);
+        float want = camYaw + atan2f(-lx, ly);                       // right = clockwise
+        float cur = pGetFacing(player);
+        float diff = want - cur;
+        while (diff > kPi) diff -= 2 * kPi;
+        while (diff < -kPi) diff += 2 * kPi;
+        float step = g_turnRate * dt;
+        if (diff > step) diff = step; else if (diff < -step) diff = -step;
+        if (fabsf(diff) > 0.002f) {
+            float f = cur + diff;
+            if (f < 0) f += 2 * kPi; else if (f >= 2 * kPi) f -= 2 * kPi;
+            pSetFacing(ic, now, f);                  // as mouse look does: packet + camera yaw lock
+        }
+        SetMoveBit(ic, kBitForward, true, now);
+        SetMoveBit(ic, kBitBack, false, now);
+        SetMoveBit(ic, kBitLeft, false, now);
+        SetMoveBit(ic, kBitRight, false, now);
+        faced = true;
     }
-    SetMoveBit(ic, kBitForward, fwd, now);
-    SetMoveBit(ic, kBitBack, back, now);
-    SetMoveBit(ic, kBitLeft, left, now);
-    SetMoveBit(ic, kBitRight, right, now);
-    bool moving = fwd || back || left || right;
+    if (!faced) {
+        // the movement keys, eight directions (FaceMovement=0, or no camera)
+        bool fwd = false, back = false, left = false, right = false;
+        if (lm > 0) {
+            float nx = lx / lm, ny = ly / lm;          // unit direction
+            const float s = 0.3827f;                   // sin 22.5 deg: 8 sectors
+            fwd = ny > s; back = ny < -s; right = nx > s; left = nx < -s;
+        }
+        SetMoveBit(ic, kBitForward, fwd, now);
+        SetMoveBit(ic, kBitBack, back, now);
+        SetMoveBit(ic, kBitLeft, left, now);
+        SetMoveBit(ic, kBitRight, right, now);
+        moving = fwd || back || left || right;
+    }
 
     // ---- right stick
     float rx, ry;
@@ -561,9 +625,20 @@ static void Tick(void* ic, float dt)
         return;
     }
 
+    if (!cam) return;
+
+    // facing the stick: the right stick turns the camera directly (the bit
+    // would make the movement start turn the player to the camera)
+    if (faced) {
+        if (rm > 0)
+            pMouseMove(cam, rx * 800.0f * dt * g_cameraSpeed,
+                       ry * 600.0f * dt * g_cameraSpeed * (g_invertY ? -1.0f : 1.0f), NULL);
+        return;
+    }
+
     // the joystick-camera bit: held while the stick turns the camera, and while
-    // moving (so the character steers with the camera, as with the left mouse
-    // button held); let go 100 ms after neither
+    // moving with FaceMovement=0 (so the character steers with the camera, as
+    // with the left mouse button held); let go 100 ms after neither
     bool want = rm > 0 || (moving && g_followCamera);
     DWORD bits = *(DWORD*)((BYTE*)ic + 4);
     if (want) {
@@ -578,14 +653,12 @@ static void Tick(void* ic, float dt)
     }
     if (!g_camHeld) return;
 
-    void* cam = pGetCamera();
-    if (!cam) return;
     if (rm > 0) {
         float dx = rx * 800.0f * dt * g_cameraSpeed;
         float dy = ry * 600.0f * dt * g_cameraSpeed * (g_invertY ? -1.0f : 1.0f);
         pMouseMove(cam, dx, dy, NULL);
     }
-    void* player = ActivePlayer();
+    if (!player) player = ActivePlayer();
     if (player && pSteer(ic, player))
         pFaceCamera(cam);
 }
@@ -612,6 +685,9 @@ void GamePad_LoadSettings(const char* dir)
     g_debug        = GetPrivateProfileIntA("GamePad", "Debug", 0, ini);
     g_invertY      = GetPrivateProfileIntA("GamePad", "InvertY", 0, ini);
     g_followCamera = GetPrivateProfileIntA("GamePad", "FollowCamera", 1, ini);
+    g_faceMovement = GetPrivateProfileIntA("GamePad", "FaceMovement", 1, ini);
+    g_turnRate     = ReadFloat(ini, "TurnRate", 14.0f);
+    if (g_turnRate < 1.0f) g_turnRate = 14.0f;
     g_leftDead     = ReadFloat(ini, "LeftDeadzone", 0.24f);
     g_rightDead    = ReadFloat(ini, "RightDeadzone", 0.20f);
     g_cameraSpeed  = ReadFloat(ini, "CameraSpeed", 1.0f);
@@ -645,6 +721,7 @@ void GamePad_Install()
         !VerifySig(kMouseMove, kMouseMoveSig, sizeof(kMouseMoveSig), "CGCamera::MouseMove") ||
         !VerifySig(kSteer, kSteerSig, sizeof(kSteerSig), "Steer") ||
         !VerifySig(kFaceCamera, kFaceCameraSig, sizeof(kFaceCameraSig), "FaceCamera") ||
+        !VerifySig(kSetFacing, kSetFacingSig, sizeof(kSetFacingSig), "SetFacing") ||
         !VerifySig(kGetActiveGuid, kGetActiveSig, sizeof(kGetActiveSig), "GetActiveGuid") ||
         !VerifySig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr") ||
         !VerifySig(kExecute, kExecuteSig, sizeof(kExecuteSig), "FrameScript_Execute")) {
@@ -657,6 +734,7 @@ void GamePad_Install()
     pMouseMove     = (MouseMove_t)kMouseMove;
     pSteer         = (Steer_t)kSteer;
     pFaceCamera    = (FaceCamera_t)kFaceCamera;
+    pSetFacing     = (SetFacing_t)kSetFacing;
     pGetActiveGuid = (GetActiveGuid_t)kGetActiveGuid;
     pObjectPtr     = (ObjectPtr_t)kObjectPtr;
     pExecute       = (Execute_t)kExecute;
