@@ -230,9 +230,11 @@ static const DefaultBind kDefaults[] = {
     { "LT+RT+RB",        "MULTIACTIONBAR3BUTTON4" },
     { "LT+RT+A",         "MULTIACTIONBAR3BUTTON5" },
     { "LT+RT+DPADUP",    "MULTIACTIONBAR3BUTTON6" },
-    { "LT+RT+DPADRIGHT", "MULTIACTIONBAR3BUTTON7" },
     { "LT+RT+DPADDOWN",  "MULTIACTIONBAR3BUTTON8" },
-    { "LT+RT+DPADLEFT",  "MULTIACTIONBAR3BUTTON9" },
+    { "LT+RT+LB",        "MULTIACTIONBAR3BUTTON7" },
+    // WoW Forever: both modifiers held + D-pad right / left = next / previous page
+    { "LT+RT+DPADRIGHT", "NEXTACTIONPAGE" },
+    { "LT+RT+DPADLEFT",  "PREVIOUSACTIONPAGE" },
 };
 
 // ------------------------------------------------------------------ settings
@@ -766,7 +768,10 @@ static bool TurnPlayer(void* ic, void* cam, void* player, float facing)
     unsigned __int64 g = pGetActiveGuid();
     if (*(DWORD*)((BYTE*)cam + 0x88) != DWORD(g) || *(DWORD*)((BYTE*)cam + 0x8C) != DWORD(g >> 32))
         return false;
-    if (*(DWORD*)((BYTE*)ic + 0x44) == 0) {
+    // Lock when the client has no lock of its own, and again whenever the
+    // camera has lost it: a relog or a view change (0x606970) gives a fresh
+    // camera / zeroes its lock count (+0xAC) while ic+0x44 still says 1.
+    if (*(DWORD*)((BYTE*)ic + 0x44) == 0 || *(int*)((BYTE*)cam + 0xAC) <= 0) {
         pCamLockYaw(cam);
         *(DWORD*)((BYTE*)ic + 4) &= ~0x40000u;
         *(DWORD*)((BYTE*)ic + 0x44) = 1;

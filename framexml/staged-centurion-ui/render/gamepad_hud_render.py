@@ -39,6 +39,7 @@ COMMAND_ICONS = {
     'TOGGLEGAMEMENU': 'INV_Misc_Gear_01', 'TOGGLEWORLDMAP': 'INV_Misc_Map_01',
     'OPENALLBAGS': 'INV_Misc_Bag_08', 'TOGGLESPELLBOOK': 'INV_Misc_Book_09',
     'CURSOR': 'Point', 'TOGGLECHARACTER0': 'TempPortrait',
+    'NEXTACTIONPAGE': 'UI-SpellbookIcon-NextPage-Up', 'PREVIOUSACTIONPAGE': 'UI-SpellbookIcon-PrevPage-Up',
 }
 # stand-in spells on the action buttons (a paladin's)
 SPELLS = ['Spell_Holy_HolyBolt', 'Spell_Holy_FlashHeal', 'Spell_Holy_SealOfMight', 'Spell_Holy_Renew',
@@ -198,3 +199,4 @@ def render(out, layer=0):
 if __name__ == '__main__':
     render(os.path.join(HERE, 'gamepad_hud_preview.png'))
     render(os.path.join(HERE, 'gamepad_hud_lt_preview.png'), layer=1)
+    render(os.path.join(HERE, 'gamepad_hud_ltrt_preview.png'), layer=3)
