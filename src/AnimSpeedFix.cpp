@@ -55,6 +55,7 @@
 #include "reactive.h"
 #include "skillshot.h"
 #include "portrait.h"
+#include "gamepad.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
 #define DEFAULT_ATTACK_ANIMS "16,17,18,19,46,49,85,86,87,88,107,117,482"
@@ -573,6 +574,13 @@ static void Install(HMODULE self)
     // its unit-frame portrait, as in WC3. Other models are untouched. [Portrait], ON.
     Portrait_LoadSettings(g_dir);
     Portrait_Install();
+
+    // Controller support (XInput): left stick = the movement keys (backpedal
+    // included), right stick = the client's own joystick camera, buttons = key
+    // bindings with LT / RT layers, Back = cursor mode. [GamePad] +
+    // [GamePadBindings], ON; idle until a pad is connected.
+    GamePad_LoadSettings(g_dir);
+    GamePad_Install();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy

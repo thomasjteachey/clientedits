@@ -1,0 +1,677 @@
+// gamepad.cpp - controller support in the client itself, for XInput pads (Xbox
+// pads; PlayStation pads through Steam Input or DS4Windows). No addon, no
+// version.dll (it rides in client-tweaks' dinput8.dll, so it never fights
+// Lumenveil), and it goes through the client's own input code instead of moving
+// the mouse pointer:
+//
+//   left stick   the movement keys' own start/stop (forward, BACK, strafe; the
+//                eight directions), so stick-down backpedals like S does
+//   right stick  the camera, through the client's dormant joystick-camera path:
+//                orbits while standing, and while moving the character follows
+//                the camera (as with the left mouse button held)
+//   buttons      key bindings by name (RunBinding, run as Blizzard code so
+//                protected actions work), with LT / RT as modifier layers
+//   cursor mode  a toggle (Back by default): the right stick moves the mouse
+//                pointer, A / B are the left / right mouse buttons
+//
+// REVERSING (Wow.exe 3.3.5a 12340, read statically 2026-12-19)
+// ---------------------------------------------------------------------------
+// CGInputControl = [0x00C24954]; its control bits are at +4 (forward 0x10, back
+// 0x20, strafe left 0x40 / right 0x80, turn 0x100/0x200, autorun 0x1000, left /
+// right mouse button 0x1 / 0x2, and the joystick's own pair 0x2000000 /
+// 0x4000000, which the bit logic groups with the mouse buttons: masks
+// 0x2000001 and 0x4000002 in 0x5FA170).
+//
+//   0x005FBE10  SetControl, thiscall(ic, bit, start, timeMs, 0), ret 0x10: what
+//               the mouse-button handlers use; start -> 0x5FA170 (set bit),
+//               stop -> 0x5FA450 (clear bit), then 0x5FBBC0(ic, time, 1), the
+//               same tail as the Lua MoveForwardStart (0x5FC200) /
+//               MoveForwardStop (0x5FC250) / StrafeLeftStart (0x5FC440, bit
+//               0x40) / StrafeRightStart (0x5FC4D0, 0x80). Those Lua functions
+//               add only a taint test (0x5191C0) on top.
+//   0x00B499A4  the client's current time in ms (what those functions pass).
+//   0x004FA33C  `call 0x5FAB70` with ecx = the input control: the world frame's
+//               per-frame input update, thiscall(ic, float dt) ret 4. Hooked as
+//               a call site (re-pointed rel32): the original runs, then Tick.
+//   0x005FAB70  that update. Its first block is the 3.3.5 joystick camera
+//               (dead in practice: gated on [0x00AD192C] != -1, the winmm
+//               joystick config): with bit 0x6000000 held it calls
+//               CGCamera::MouseMove(cam, axisX * 800 * dt, axisY * 600 * dt, 0)
+//               and, when 0x5FA110 says so, 0x6023D0 to turn the player to the
+//               camera. Tick does the same with the right stick.
+//   0x004F5960  the active camera, cdecl() -> CGCamera* ([[0xB7436C]+0x7E20]).
+//   0x006020B0  CGCamera::MouseMove, thiscall(cam, float dx, float dy, float*
+//               out), ret 0xC: the mouse-look delta handler (0x5FBA60, the
+//               relative mouse-move event, calls it too); applies mouseInvert*,
+//               the yaw/pitch speeds and the pitch clamp.
+//   0x005FA110  "steer with the camera?", thiscall(ic, player) ret 4: bit
+//               0x2000001 held and the player is moving and controllable.
+//   0x006023D0  CGCamera: turn the player to the camera's yaw/pitch
+//               (0x5FB260 SetFacing / 0x5FBE70 SetPitch, which send the facing
+//               packets), thiscall(cam).
+//   0x004D3790  active player guid, cdecl() -> edx:eax
+//   0x004D4DB0  ObjectPtr, cdecl(lo, hi, typeMask, file, line)
+//   0x00819210  FrameScript_Execute, cdecl(code, source, taint): stores taint
+//               in [0x00D4139C] for the run; 0 = Blizzard code, so protected
+//               bindings (action buttons, targeting, movement) run.
+//   RunBinding  Lua 0x0055FAD0: RunBinding("CMD") = key down, RunBinding("CMD",
+//               "up") = key up (string at 0x00A0EEF0), straight into the
+//               bindings object with the current taint.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <math.h>
+#include "gamepad.h"
+
+// ------------------------------------------------------------------ client ABI
+static const DWORD kSiteFrame     = 0x004FA33C;   // call 0x5FAB70
+static const BYTE  kSiteFrameSig[] = { 0x8B, 0xC8, 0xE8, 0x2F, 0x08, 0x10, 0x00 };  // at 0x4FA33A
+static const DWORD kSiteFrameSigAt = 0x004FA33A;
+static const DWORD kInputUpdate   = 0x005FAB70;
+
+static const DWORD kSetControl    = 0x005FBE10;
+static const BYTE  kSetControlSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x0C, 0x00, 0x53, 0x8B, 0x5D, 0x08 };
+static const DWORD kGetCamera     = 0x004F5960;
+static const BYTE  kGetCameraSig[] = { 0xA1, 0x6C, 0x43, 0xB7, 0x00, 0x85, 0xC0 };
+static const DWORD kMouseMove     = 0x006020B0;
+static const BYTE  kMouseMoveSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14, 0x53, 0x8B, 0x5D, 0x10 };
+static const DWORD kSteer         = 0x005FA110;
+static const BYTE  kSteerSig[]    = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x57, 0x56 };
+static const DWORD kFaceCamera    = 0x006023D0;
+static const BYTE  kFaceCameraSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0x68, 0x1E, 0x10, 0x00, 0x00 };
+static const DWORD kGetActiveGuid = 0x004D3790;
+static const BYTE  kGetActiveSig[] = { 0x64, 0x8B, 0x0D, 0x2C, 0x00, 0x00, 0x00, 0xA1 };
+static const DWORD kObjectPtr     = 0x004D4DB0;
+static const BYTE  kObjectPtrSig[] = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C };
+static const DWORD kExecute       = 0x00819210;
+static const BYTE  kExecuteSig[]  = { 0x55, 0x8B, 0xEC, 0x51, 0x83, 0x05, 0xA0, 0x13, 0xD4, 0x00, 0x01 };
+
+static const DWORD kInputControl  = 0x00C24954;   // CGInputControl*
+static const DWORD kTimeMs        = 0x00B499A4;
+static const DWORD kTaint         = 0x00D4139C;
+
+static const DWORD kBitForward    = 0x10;
+static const DWORD kBitBack       = 0x20;
+static const DWORD kBitLeft       = 0x40;
+static const DWORD kBitRight      = 0x80;
+static const DWORD kBitJoyCamera  = 0x2000000;    // the joystick's "left mouse button"
+
+typedef void  (__thiscall *InputUpdate_t)(void* ic, float dt);
+typedef int   (__thiscall *SetControl_t)(void* ic, DWORD bit, int start, DWORD timeMs, int arg);
+typedef void* (__cdecl    *GetCamera_t)();
+typedef void  (__thiscall *MouseMove_t)(void* cam, float dx, float dy, float* out);
+typedef int   (__thiscall *Steer_t)(void* ic, void* player);
+typedef void  (__thiscall *FaceCamera_t)(void* cam);
+typedef unsigned __int64 (__cdecl *GetActiveGuid_t)();
+typedef void* (__cdecl    *ObjectPtr_t)(DWORD lo, DWORD hi, DWORD typeMask, const char* file, int line);
+typedef void  (__cdecl    *Execute_t)(const char* code, const char* source, int taint);
+
+// ------------------------------------------------------------------ XInput
+// The struct layout of <xinput.h>, declared here so the DLL links nothing new:
+// the library is loaded on the first frame (never in DllMain).
+struct PadGamepad { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
+struct PadState   { DWORD packet; PadGamepad pad; };
+typedef DWORD (WINAPI *XInputGetState_t)(DWORD user, PadState* state);
+
+enum {
+    PAD_DUP = 0x0001, PAD_DDOWN = 0x0002, PAD_DLEFT = 0x0004, PAD_DRIGHT = 0x0008,
+    PAD_START = 0x0010, PAD_BACK = 0x0020, PAD_LS = 0x0040, PAD_RS = 0x0080,
+    PAD_LB = 0x0100, PAD_RB = 0x0200, PAD_A = 0x1000, PAD_B = 0x2000,
+    PAD_X = 0x4000, PAD_Y = 0x8000,
+};
+
+struct ButtonDef { const char* name; WORD mask; };
+static const ButtonDef kButtons[] = {
+    { "A", PAD_A }, { "B", PAD_B }, { "X", PAD_X }, { "Y", PAD_Y },
+    { "LB", PAD_LB }, { "RB", PAD_RB }, { "BACK", PAD_BACK }, { "START", PAD_START },
+    { "LS", PAD_LS }, { "RS", PAD_RS },
+    { "DPADUP", PAD_DUP }, { "DPADDOWN", PAD_DDOWN }, { "DPADLEFT", PAD_DLEFT }, { "DPADRIGHT", PAD_DRIGHT },
+};
+static const int kNumButtons = sizeof(kButtons) / sizeof(kButtons[0]);
+static const int kNumLayers  = 4;                 // none, LT, RT, LT+RT
+static const char* const kLayerPrefix[kNumLayers] = { "", "LT+", "RT+", "LT+RT+" };
+
+// Default layout. Any key in [GamePadBindings] replaces one of these; a key set
+// to nothing (or NONE) unbinds it. Commands are Bindings.xml names, plus the
+// pad's own CURSOR (toggle cursor mode), CLICK and RIGHTCLICK (mouse buttons).
+struct DefaultBind { const char* key; const char* command; };
+static const DefaultBind kDefaults[] = {
+    { "A",            "JUMP" },
+    { "X",            "ACTIONBUTTON1" },
+    { "B",            "ACTIONBUTTON2" },
+    { "Y",            "ACTIONBUTTON3" },
+    { "RB",           "ACTIONBUTTON4" },
+    { "DPADUP",       "ACTIONBUTTON5" },
+    { "DPADRIGHT",    "ACTIONBUTTON6" },
+    { "DPADDOWN",     "ACTIONBUTTON7" },
+    { "DPADLEFT",     "ACTIONBUTTON8" },
+    { "LB",           "TARGETNEARESTENEMY" },
+    { "LS",           "TOGGLEAUTORUN" },
+    { "RS",           "INTERACTTARGET" },
+    { "START",        "TOGGLEGAMEMENU" },
+    { "BACK",         "CURSOR" },
+
+    { "LT+X",         "ACTIONBUTTON9" },
+    { "LT+B",         "ACTIONBUTTON10" },
+    { "LT+Y",         "ACTIONBUTTON11" },
+    { "LT+RB",        "ACTIONBUTTON12" },
+    { "LT+A",         "MULTIACTIONBAR1BUTTON1" },
+    { "LT+DPADUP",    "MULTIACTIONBAR1BUTTON2" },
+    { "LT+DPADRIGHT", "MULTIACTIONBAR1BUTTON3" },
+    { "LT+DPADDOWN",  "MULTIACTIONBAR1BUTTON4" },
+    { "LT+DPADLEFT",  "MULTIACTIONBAR1BUTTON5" },
+    { "LT+LB",        "TARGETPREVIOUSENEMY" },
+    { "LT+RS",        "ASSISTTARGET" },
+    { "LT+START",     "TOGGLEWORLDMAP" },
+    { "LT+BACK",      "OPENALLBAGS" },
+
+    { "RT+X",         "MULTIACTIONBAR2BUTTON1" },
+    { "RT+B",         "MULTIACTIONBAR2BUTTON2" },
+    { "RT+Y",         "MULTIACTIONBAR2BUTTON3" },
+    { "RT+RB",        "MULTIACTIONBAR2BUTTON4" },
+    { "RT+A",         "MULTIACTIONBAR2BUTTON5" },
+    { "RT+DPADUP",    "MULTIACTIONBAR2BUTTON6" },
+    { "RT+DPADRIGHT", "MULTIACTIONBAR2BUTTON7" },
+    { "RT+DPADDOWN",  "MULTIACTIONBAR2BUTTON8" },
+    { "RT+DPADLEFT",  "MULTIACTIONBAR2BUTTON9" },
+    { "RT+LB",        "TARGETNEARESTFRIEND" },
+    { "RT+RS",        "TARGETSELF" },
+    { "RT+START",     "TOGGLESPELLBOOK" },
+    { "RT+BACK",      "TOGGLECHARACTER0" },
+};
+
+// ------------------------------------------------------------------ settings
+static char  g_dir[MAX_PATH];
+static int   g_enabled      = 1;
+static int   g_debug        = 0;
+static float g_leftDead     = 0.24f;   // radial deadzone, 0..1 of full tilt
+static float g_rightDead    = 0.20f;
+static float g_cameraSpeed  = 1.0f;    // x the client's own joystick rate (800/600 per sec)
+static float g_cameraCurve  = 1.6f;    // response exponent: >1 = finer near the centre
+static int   g_invertY      = 0;
+static int   g_followCamera = 1;       // while moving, the character turns with the camera
+static float g_triggerOn    = 0.30f;   // LT / RT count as held above this
+static float g_cursorSpeed  = 1.2f;    // window heights per second at full tilt
+static char  g_bind[kNumButtons][kNumLayers][64];
+
+// ------------------------------------------------------------------ state
+static InputUpdate_t   pInputUpdate;
+static SetControl_t    pSetControl;
+static GetCamera_t     pGetCamera;
+static MouseMove_t     pMouseMove;
+static Steer_t         pSteer;
+static FaceCamera_t    pFaceCamera;
+static GetActiveGuid_t pGetActiveGuid;
+static ObjectPtr_t     pObjectPtr;
+static Execute_t       pExecute;
+
+static XInputGetState_t pXInputGetState;
+static int   g_xinputTried   = 0;
+static int   g_slot          = -1;     // connected pad, -1 = none
+static DWORD g_nextScanMs    = 0;
+static WORD  g_prevButtons   = 0;
+static int   g_lt = 0, g_rt  = 0;      // modifier state (with hysteresis)
+static char  g_held[kNumButtons][64];  // the command each held button pressed
+static DWORD g_moveBits      = 0;      // movement bits this module set
+static int   g_camHeld       = 0;      // this module holds the joystick-camera bit
+static DWORD g_camLastWant   = 0;
+static int   g_cursorMode    = 0;
+static float g_cursorAccX = 0, g_cursorAccY = 0;
+static int   g_faults        = 0;
+
+// ------------------------------------------------------------------ helpers
+static void Log(const char* fmt, ...)
+{
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%sAnimSpeedFix.log", g_dir);
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(msg, sizeof(msg) - 2, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = (int)strlen(msg);
+    char line[600];
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE, "[gamepad pid%lu] %s\r\n",
+                          GetCurrentProcessId(), msg);
+    if (len < 0) return;
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(h, line, (DWORD)len, &w, NULL);
+    CloseHandle(h);
+}
+
+static bool VerifySig(DWORD addr, const BYTE* sig, size_t n, const char* name)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+        Log("0x%08X (%s) not readable - disabled", addr, name);
+        return false;
+    }
+    if (memcmp((void*)addr, sig, n) != 0) {
+        Log("0x%08X (%s) signature mismatch - disabled (wrong Wow.exe build?)", addr, name);
+        return false;
+    }
+    return true;
+}
+
+static float ReadFloat(const char* ini, const char* key, float def)
+{
+    char def_s[32], buf[64];
+    _snprintf_s(def_s, sizeof(def_s), _TRUNCATE, "%g", def);
+    GetPrivateProfileStringA("GamePad", key, def_s, buf, sizeof(buf), ini);
+    char* semi = strchr(buf, ';');              // tolerate trailing ini comments
+    if (semi) *semi = 0;
+    return (float)atof(buf);
+}
+
+// A command is a Bindings.xml name: letters, digits, underscore. Anything else
+// (quotes in particular - it goes into a Lua string) is refused.
+static void CleanCommand(char* s)
+{
+    char* semi = strchr(s, ';');
+    if (semi) *semi = 0;
+    char out[64];
+    int n = 0;
+    for (const char* c = s; *c && n < 63; ++c) {
+        if (*c == ' ' || *c == '\t') continue;
+        if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+              (*c >= '0' && *c <= '9') || *c == '_')) { n = 0; break; }
+        out[n++] = (*c >= 'a' && *c <= 'z') ? char(*c - 32) : *c;
+    }
+    out[n] = 0;
+    if (strcmp(out, "NONE") == 0) out[0] = 0;
+    strcpy_s(s, 64, out);
+}
+
+static bool RunLua(const char* code)
+{
+    DWORD* taint = (DWORD*)kTaint;
+    DWORD saved = *taint;
+    *taint = 0;
+    bool ok = true;
+    __try {
+        pExecute(code, "CenturionGamePad", 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+        if (g_faults++ < 5) Log("lua faulted (0x%08lX): %s", GetExceptionCode(), code);
+    }
+    *taint = saved;
+    return ok;
+}
+
+static void SendMouse(DWORD flags)
+{
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flags;
+    SendInput(1, &in, sizeof(in));
+}
+
+static void Press(const char* cmd)
+{
+    if (!cmd[0]) return;
+    if (strcmp(cmd, "CURSOR") == 0) {
+        g_cursorMode = !g_cursorMode;
+        g_cursorAccX = g_cursorAccY = 0;
+        if (g_debug) Log("cursor mode %s", g_cursorMode ? "on" : "off");
+        return;
+    }
+    if (strcmp(cmd, "CLICK") == 0)      { SendMouse(MOUSEEVENTF_LEFTDOWN);  return; }
+    if (strcmp(cmd, "RIGHTCLICK") == 0) { SendMouse(MOUSEEVENTF_RIGHTDOWN); return; }
+    char code[128];
+    _snprintf_s(code, sizeof(code), _TRUNCATE, "RunBinding(\"%s\")", cmd);
+    RunLua(code);
+    if (g_debug) Log("down %s", cmd);
+}
+
+static void Release(const char* cmd)
+{
+    if (!cmd[0] || strcmp(cmd, "CURSOR") == 0) return;
+    if (strcmp(cmd, "CLICK") == 0)      { SendMouse(MOUSEEVENTF_LEFTUP);  return; }
+    if (strcmp(cmd, "RIGHTCLICK") == 0) { SendMouse(MOUSEEVENTF_RIGHTUP); return; }
+    char code[128];
+    _snprintf_s(code, sizeof(code), _TRUNCATE, "RunBinding(\"%s\",\"up\")", cmd);
+    RunLua(code);
+}
+
+// The launcher's WowPadX pack (WowPad, a version.dll proxy) reads the same pad.
+// Both acting on it doubles every input, so this module stays idle while that
+// DLL is loaded. Recognised by its own "wowpad.ini" string in the image.
+static bool WowPadLoaded()
+{
+    HMODULE h = GetModuleHandleA("version.dll");
+    if (!h) return false;
+    bool found = false;
+    __try {
+        BYTE* base = (BYTE*)h;
+        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+        IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+        IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        static const char kTag[] = "wowpad.ini";
+        for (int s = 0; s < nt->FileHeader.NumberOfSections && !found; ++s) {
+            BYTE* p = base + sec[s].VirtualAddress;
+            DWORD n = sec[s].Misc.VirtualSize;
+            for (DWORD i = 0; i + sizeof(kTag) - 1 <= n; ++i)
+                if (p[i] == 'w' && memcmp(p + i, kTag, sizeof(kTag) - 1) == 0) { found = true; break; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        found = false;
+    }
+    return found;
+}
+
+static void LoadXInput()
+{
+    g_xinputTried = 1;
+    if (WowPadLoaded()) {
+        Log("WowPad (version.dll) is loaded and reads the pad too - pad support idle; "
+            "turn the launcher's WowPadX option off to use this one");
+        return;
+    }
+    static const char* const kLibs[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
+    for (int i = 0; i < 3 && !pXInputGetState; ++i) {
+        HMODULE h = LoadLibraryA(kLibs[i]);
+        if (h) {
+            pXInputGetState = (XInputGetState_t)GetProcAddress(h, "XInputGetState");
+            if (pXInputGetState) Log("using %s", kLibs[i]);
+        }
+    }
+    if (!pXInputGetState) Log("no XInput library found - pad support idle");
+}
+
+// Radial deadzone; out = direction * rescaled magnitude in 0..1.
+static float Stick(SHORT rawX, SHORT rawY, float dead, float* outX, float* outY)
+{
+    float x = rawX / 32767.0f, y = rawY / 32767.0f;
+    float mag = sqrtf(x * x + y * y);
+    if (mag <= dead || mag < 1e-4f) { *outX = *outY = 0; return 0; }
+    float m = (mag > 1.0f ? 1.0f : mag);
+    m = (m - dead) / (1.0f - dead);
+    *outX = x / mag * m;
+    *outY = y / mag * m;
+    return m;
+}
+
+static void* ActivePlayer()
+{
+    unsigned __int64 g = pGetActiveGuid();
+    if (!g) return NULL;
+    return pObjectPtr(DWORD(g), DWORD(g >> 32), 0x8, "", 0);    // TYPEMASK_UNIT, as 0x5FAB70 asks
+}
+
+static bool OurWindowActive()
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+// ------------------------------------------------------------------ per frame
+static void SetMoveBit(void* ic, DWORD bit, bool want, DWORD now)
+{
+    DWORD bits = *(DWORD*)((BYTE*)ic + 4);
+    if (want) {
+        if (!(bits & bit))
+            pSetControl(ic, bit, 1, now, 0);
+        g_moveBits |= bit;
+    } else if (g_moveBits & bit) {
+        if (bits & bit)
+            pSetControl(ic, bit, 0, now, 0);
+        g_moveBits &= ~bit;
+    }
+}
+
+static void ReleaseAll(void* ic, DWORD now)
+{
+    if (ic) {
+        SetMoveBit(ic, kBitForward, false, now);
+        SetMoveBit(ic, kBitBack, false, now);
+        SetMoveBit(ic, kBitLeft, false, now);
+        SetMoveBit(ic, kBitRight, false, now);
+        if (g_camHeld && (*(DWORD*)((BYTE*)ic + 4) & kBitJoyCamera))
+            pSetControl(ic, kBitJoyCamera, 0, now, 0);
+    }
+    g_camHeld = 0;
+    g_moveBits = 0;
+    for (int b = 0; b < kNumButtons; ++b) {
+        if (g_held[b][0]) Release(g_held[b]);
+        g_held[b][0] = 0;
+    }
+    g_prevButtons = 0;
+    g_lt = g_rt = 0;
+}
+
+static void Tick(void* ic, float dt)
+{
+    if (!g_xinputTried) LoadXInput();
+    if (!pXInputGetState || !ic) return;
+
+    DWORD now = *(DWORD*)kTimeMs;
+    if (dt < 0 || dt > 0.25f) dt = 0.25f;
+
+    // find a pad: a disconnected slot is slow to query, so scan every 2 s
+    PadState st;
+    if (g_slot < 0) {
+        if ((int)(now - g_nextScanMs) < 0) return;
+        g_nextScanMs = now + 2000;
+        for (int i = 0; i < 4; ++i) {
+            memset(&st, 0, sizeof(st));
+            if (pXInputGetState(i, &st) == ERROR_SUCCESS) { g_slot = i; Log("pad %d connected", i); break; }
+        }
+        if (g_slot < 0) return;
+    }
+    memset(&st, 0, sizeof(st));
+    if (pXInputGetState(g_slot, &st) != ERROR_SUCCESS) {
+        Log("pad %d disconnected", g_slot);
+        g_slot = -1;
+        ReleaseAll(ic, now);
+        return;
+    }
+
+    // alt-tabbed: XInput keeps reading the pad, the game must not act on it
+    if (!OurWindowActive()) {
+        ReleaseAll(ic, now);
+        return;
+    }
+
+    const PadGamepad& p = st.pad;
+
+    // ---- modifiers (LT / RT) with hysteresis
+    float lt = p.lt / 255.0f, rt = p.rt / 255.0f;
+    g_lt = g_lt ? (lt > g_triggerOn * 0.7f) : (lt > g_triggerOn);
+    g_rt = g_rt ? (rt > g_triggerOn * 0.7f) : (rt > g_triggerOn);
+    int layer = (g_lt ? 1 : 0) | (g_rt ? 2 : 0);
+
+    // ---- buttons: the layer is read at press time; the release goes to the
+    // command that was pressed even if the trigger was let go in between
+    WORD cur = p.buttons, prev = g_prevButtons;
+    for (int b = 0; b < kNumButtons; ++b) {
+        WORD m = kButtons[b].mask;
+        if ((cur & m) && !(prev & m)) {
+            const char* cmd = g_bind[b][layer];
+            if (g_cursorMode && layer == 0 && m == PAD_A) cmd = "CLICK";
+            if (g_cursorMode && layer == 0 && m == PAD_B) cmd = "RIGHTCLICK";
+            strcpy_s(g_held[b], sizeof(g_held[b]), cmd);
+            Press(g_held[b]);
+        } else if (!(cur & m) && (prev & m)) {
+            Release(g_held[b]);
+            g_held[b][0] = 0;
+        }
+    }
+    g_prevButtons = cur;
+
+    // ---- left stick: the movement keys, eight directions
+    float lx, ly;
+    float lm = Stick(p.lx, p.ly, g_leftDead, &lx, &ly);
+    bool fwd = false, back = false, left = false, right = false;
+    if (lm > 0) {
+        float nx = lx / lm, ny = ly / lm;          // unit direction
+        const float s = 0.3827f;                   // sin 22.5 deg: 8 sectors
+        fwd = ny > s; back = ny < -s; right = nx > s; left = nx < -s;
+    }
+    SetMoveBit(ic, kBitForward, fwd, now);
+    SetMoveBit(ic, kBitBack, back, now);
+    SetMoveBit(ic, kBitLeft, left, now);
+    SetMoveBit(ic, kBitRight, right, now);
+    bool moving = fwd || back || left || right;
+
+    // ---- right stick
+    float rx, ry;
+    float rm = Stick(p.rx, p.ry, g_rightDead, &rx, &ry);
+    if (rm > 0) {                                   // response curve on the magnitude
+        float k = powf(rm, g_cameraCurve) / rm;
+        rx *= k; ry *= k;
+    }
+
+    if (g_cursorMode) {
+        // the stick is the mouse pointer, inside the game window
+        if (g_camHeld) {
+            if (*(DWORD*)((BYTE*)ic + 4) & kBitJoyCamera)
+                pSetControl(ic, kBitJoyCamera, 0, now, 0);
+            g_camHeld = 0;
+        }
+        if (rm > 0) {
+            HWND hwnd = GetForegroundWindow();
+            RECT rc;
+            POINT pt;
+            if (GetClientRect(hwnd, &rc) && GetCursorPos(&pt)) {
+                float pxPerSec = g_cursorSpeed * float(rc.bottom - rc.top);
+                g_cursorAccX += rx * pxPerSec * dt;
+                g_cursorAccY -= ry * pxPerSec * dt;   // stick up = pointer up
+                int dx = (int)g_cursorAccX, dy = (int)g_cursorAccY;
+                g_cursorAccX -= dx; g_cursorAccY -= dy;
+                POINT tl = { rc.left, rc.top }, br = { rc.right - 1, rc.bottom - 1 };
+                ClientToScreen(hwnd, &tl);
+                ClientToScreen(hwnd, &br);
+                int x = pt.x + dx, y = pt.y + dy;
+                if (x < tl.x) x = tl.x; if (x > br.x) x = br.x;
+                if (y < tl.y) y = tl.y; if (y > br.y) y = br.y;
+                if (dx || dy) SetCursorPos(x, y);
+            }
+        }
+        return;
+    }
+
+    // the joystick-camera bit: held while the stick turns the camera, and while
+    // moving (so the character steers with the camera, as with the left mouse
+    // button held); let go 100 ms after neither
+    bool want = rm > 0 || (moving && g_followCamera);
+    DWORD bits = *(DWORD*)((BYTE*)ic + 4);
+    if (want) {
+        if (!(bits & kBitJoyCamera))
+            pSetControl(ic, kBitJoyCamera, 1, now, 0);
+        g_camHeld = 1;
+        g_camLastWant = now;
+    } else if (g_camHeld && now - g_camLastWant > 100) {
+        if (bits & kBitJoyCamera)
+            pSetControl(ic, kBitJoyCamera, 0, now, 0);
+        g_camHeld = 0;
+    }
+    if (!g_camHeld) return;
+
+    void* cam = pGetCamera();
+    if (!cam) return;
+    if (rm > 0) {
+        float dx = rx * 800.0f * dt * g_cameraSpeed;
+        float dy = ry * 600.0f * dt * g_cameraSpeed * (g_invertY ? -1.0f : 1.0f);
+        pMouseMove(cam, dx, dy, NULL);
+    }
+    void* player = ActivePlayer();
+    if (player && pSteer(ic, player))
+        pFaceCamera(cam);
+}
+
+// The re-pointed call: thiscall(ic, float dt) ret 4 == fastcall(ic, edx, dt).
+static void __fastcall FrameHook(void* ic, void* /*edx*/, float dt)
+{
+    pInputUpdate(ic, dt);
+    __try {
+        Tick(*(void**)kInputControl, dt);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (g_faults++ < 5) Log("tick faulted (0x%08lX)", GetExceptionCode());
+    }
+}
+
+// ------------------------------------------------------------------ setup
+void GamePad_LoadSettings(const char* dir)
+{
+    strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
+    char ini[MAX_PATH];
+    _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
+
+    g_enabled      = GetPrivateProfileIntA("GamePad", "Enabled", 1, ini);
+    g_debug        = GetPrivateProfileIntA("GamePad", "Debug", 0, ini);
+    g_invertY      = GetPrivateProfileIntA("GamePad", "InvertY", 0, ini);
+    g_followCamera = GetPrivateProfileIntA("GamePad", "FollowCamera", 1, ini);
+    g_leftDead     = ReadFloat(ini, "LeftDeadzone", 0.24f);
+    g_rightDead    = ReadFloat(ini, "RightDeadzone", 0.20f);
+    g_cameraSpeed  = ReadFloat(ini, "CameraSpeed", 1.0f);
+    g_cameraCurve  = ReadFloat(ini, "CameraCurve", 1.6f);
+    g_triggerOn    = ReadFloat(ini, "TriggerThreshold", 0.30f);
+    g_cursorSpeed  = ReadFloat(ini, "CursorSpeed", 1.2f);
+    if (g_leftDead < 0 || g_leftDead > 0.9f) g_leftDead = 0.24f;
+    if (g_rightDead < 0 || g_rightDead > 0.9f) g_rightDead = 0.20f;
+    if (g_cameraCurve < 0.5f || g_cameraCurve > 4.0f) g_cameraCurve = 1.6f;
+
+    memset(g_bind, 0, sizeof(g_bind));
+    for (int b = 0; b < kNumButtons; ++b)
+        for (int l = 0; l < kNumLayers; ++l) {
+            char key[32];
+            _snprintf_s(key, sizeof(key), _TRUNCATE, "%s%s", kLayerPrefix[l], kButtons[b].name);
+            const char* def = "";
+            for (size_t d = 0; d < sizeof(kDefaults) / sizeof(kDefaults[0]); ++d)
+                if (_stricmp(kDefaults[d].key, key) == 0) { def = kDefaults[d].command; break; }
+            GetPrivateProfileStringA("GamePadBindings", key, def, g_bind[b][l], 64, ini);
+            CleanCommand(g_bind[b][l]);
+        }
+}
+
+void GamePad_Install()
+{
+    if (!g_enabled)
+        return;
+    if (!VerifySig(kSiteFrameSigAt, kSiteFrameSig, sizeof(kSiteFrameSig), "input update call") ||
+        !VerifySig(kSetControl, kSetControlSig, sizeof(kSetControlSig), "SetControl") ||
+        !VerifySig(kGetCamera, kGetCameraSig, sizeof(kGetCameraSig), "GetCamera") ||
+        !VerifySig(kMouseMove, kMouseMoveSig, sizeof(kMouseMoveSig), "CGCamera::MouseMove") ||
+        !VerifySig(kSteer, kSteerSig, sizeof(kSteerSig), "Steer") ||
+        !VerifySig(kFaceCamera, kFaceCameraSig, sizeof(kFaceCameraSig), "FaceCamera") ||
+        !VerifySig(kGetActiveGuid, kGetActiveSig, sizeof(kGetActiveSig), "GetActiveGuid") ||
+        !VerifySig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr") ||
+        !VerifySig(kExecute, kExecuteSig, sizeof(kExecuteSig), "FrameScript_Execute")) {
+        g_enabled = 0;
+        return;
+    }
+    pInputUpdate   = (InputUpdate_t)kInputUpdate;
+    pSetControl    = (SetControl_t)kSetControl;
+    pGetCamera     = (GetCamera_t)kGetCamera;
+    pMouseMove     = (MouseMove_t)kMouseMove;
+    pSteer         = (Steer_t)kSteer;
+    pFaceCamera    = (FaceCamera_t)kFaceCamera;
+    pGetActiveGuid = (GetActiveGuid_t)kGetActiveGuid;
+    pObjectPtr     = (ObjectPtr_t)kObjectPtr;
+    pExecute       = (Execute_t)kExecute;
+
+    BYTE* p = (BYTE*)kSiteFrame;
+    DWORD old = 0;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("VirtualProtect failed at 0x%08X - disabled", kSiteFrame);
+        g_enabled = 0;
+        return;
+    }
+    *(DWORD*)(p + 1) = (DWORD)&FrameHook - (kSiteFrame + 5);
+    VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+
+    Log("installed at 0x%08X (deadzones %.2f/%.2f, camera x%.2f curve %.2f, invertY=%d, follow=%d)",
+        kSiteFrame, g_leftDead, g_rightDead, g_cameraSpeed, g_cameraCurve, g_invertY, g_followCamera);
+}
