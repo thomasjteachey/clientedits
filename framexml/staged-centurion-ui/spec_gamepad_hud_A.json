@@ -1,0 +1,11 @@
+{
+  "name": "patch-enUS-A",
+  "change": "gamepad-hud",
+  "stage": "/tmp/centmode/gamepadui/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\FrameXML.toc": "5f2916ab49fcd682cbdb0b8370f9dbbd",
+    "Interface\\FrameXML\\CenturionGamePad.lua": "91d7295729d6f503a3370d14cd787559",
+    "Interface\\FrameXML\\CenturionGamePadHUD.lua": null
+  }
+}
