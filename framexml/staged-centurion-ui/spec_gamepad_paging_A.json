@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "gamepad-paging",
+  "stage": "/tmp/centmode/gamepadui/stageP",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGamePadHUD.lua": "546a16d2dafef0ecfb3cffc744c94c00"
+  }
+}
