@@ -279,8 +279,10 @@ static WORD  g_prevButtons   = 0;
 static int   g_lt = 0, g_rt  = 0;      // modifier state (with hysteresis)
 static char  g_held[kNumButtons][64];  // the command each held button pressed
 static int   g_heldLayer[kNumButtons]; // and the layer it was pressed in
-static int   g_hudLayer = -1;          // what CenturionGamePadHUD was last told
-static DWORD g_hudNextMs = 0;
+static int   g_stateSent = -2;         // gamepadState as last set (-1 = no pad, else the layer)
+static int   g_stateCVars = 0;         // gamepadState / gamepadMenu registered
+static int   g_menuButton = -1;        // a D-pad button held in a menu (repeats)
+static DWORD g_menuRepeatMs = 0;
 static DWORD g_moveBits      = 0;      // movement bits this module set
 static int   g_camHeld       = 0;      // this module holds the joystick-camera bit
 static DWORD g_camLastWant   = 0;
@@ -630,6 +632,16 @@ void GamePad_WorldLuaReady()
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log("registering %s faulted", kBindCVar);
     }
+    // the controller's state for CenturionGamePadHUD.lua, and its "a menu is
+    // open" answer back; the value outlives a UI reload, so a fresh UI reads
+    // it once instead of waiting to be told again
+    __try {
+        reg("gamepadState", 0, 0x10, "-1", NULL, 4, 0, 1, 0);
+        reg("gamepadMenu", 0, 0x10, "0", NULL, 4, 0, 1, 0);
+        g_stateCVars = 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("registering gamepadState faulted");
+    }
 }
 
 static void PollOptions(DWORD now)
@@ -675,16 +687,43 @@ static void SetMoveBit(void* ic, DWORD bit, bool want, DWORD now)
     }
 }
 
-// CenturionGamePadHUD.lua: the layer now and then (its "a pad is connected"
-// heartbeat) and at once when it changes, and each press for the slot's look.
-static void HudState(int layer, DWORD now)
+// CenturionGamePadHUD.lua is told only when something changes: the state
+// (-1 no controller, else the layer held) into the gamepadState CVar and to
+// its handler, and each press for the slot's look. Nothing is sent while
+// the state stays the same.
+static void PadStateSet(int state)
 {
-    if (layer == g_hudLayer && (int)(now - g_hudNextMs) < 0) return;
-    g_hudLayer = layer;
-    g_hudNextMs = now + 1000;
-    char code[96];
+    if (!g_stateCVars || state == g_stateSent) return;
+    g_stateSent = state;
+    char code[160];
     _snprintf_s(code, sizeof(code), _TRUNCATE,
-        "if CenturionGamePadHUD_State then CenturionGamePadHUD_State(%d) end", layer);
+        "SetCVar(\"gamepadState\",\"%d\") if CenturionGamePadHUD_SetState then CenturionGamePadHUD_SetState(%d) end",
+        state, state);
+    RunLua(code);
+}
+
+// A window is open and the UI asked for the D-pad (gamepadMenu = 1): read at
+// press time only.
+static bool MenuOpen()
+{
+    if (!g_stateCVars || g_cursorMode) return false;
+    BYTE* cv = (BYTE*)((CVarLookup_t)kCVarLookup)("gamepadMenu");
+    if (!cv) return false;
+    const char* v = *(const char**)(cv + kCVarValue);
+    return v && v[0] == '1';
+}
+
+static bool MenuButton(WORD m)
+{
+    return m == PAD_DUP || m == PAD_DDOWN || m == PAD_DLEFT || m == PAD_DRIGHT ||
+           m == PAD_A || m == PAD_B || m == PAD_X;
+}
+
+static void MenuPress(int b)
+{
+    char code[128];
+    _snprintf_s(code, sizeof(code), _TRUNCATE,
+        "if CenturionGamePadMenu_Press then CenturionGamePadMenu_Press(\"%s\") end", kButtons[b].name);
     RunLua(code);
 }
 
@@ -744,6 +783,7 @@ static void Tick(void* ic, float dt)
     PollOptions(now);
     if (!g_enabled) {                              // turned off on the options page
         if (g_moveBits || g_camHeld || g_prevButtons) ReleaseAll(ic, now);
+        PadStateSet(-1);
         return;
     }
     if (!g_xinputTried) LoadXInput();
@@ -754,6 +794,7 @@ static void Tick(void* ic, float dt)
     // find a pad: a disconnected slot is slow to query, so scan every 2 s
     PadState st;
     if (g_slot < 0) {
+        PadStateSet(-1);
         if ((int)(now - g_nextScanMs) < 0) return;
         g_nextScanMs = now + 2000;
         for (int i = 0; i < 4; ++i) {
@@ -767,13 +808,15 @@ static void Tick(void* ic, float dt)
         Log("pad %d disconnected", g_slot);
         g_slot = -1;
         ReleaseAll(ic, now);
+        PadStateSet(-1);
         return;
     }
 
     // alt-tabbed: XInput keeps reading the pad, the game must not act on it
     if (!OurWindowActive()) {
         ReleaseAll(ic, now);
-        HudState(0, now);                          // still connected: keep the HUD up
+        g_menuButton = -1;
+        PadStateSet(0);                            // still connected: the HUD stays
         return;
     }
 
@@ -784,7 +827,7 @@ static void Tick(void* ic, float dt)
     g_lt = g_lt ? (lt > g_triggerOn * 0.7f) : (lt > g_triggerOn);
     g_rt = g_rt ? (rt > g_triggerOn * 0.7f) : (rt > g_triggerOn);
     int layer = (g_lt ? 1 : 0) | (g_rt ? 2 : 0);
-    HudState(layer, now);
+    PadStateSet(layer);
 
     // ---- buttons: the layer is read at press time; the release goes to the
     // command that was pressed even if the trigger was let go in between
@@ -792,20 +835,37 @@ static void Tick(void* ic, float dt)
     for (int b = 0; b < kNumButtons; ++b) {
         WORD m = kButtons[b].mask;
         if ((cur & m) && !(prev & m)) {
+            if (layer == 0 && MenuButton(m) && MenuOpen()) {
+                // a window is open: the D-pad, A, B and X work its buttons
+                g_held[b][0] = 0;
+                MenuPress(b);
+                bool dpad = (m & (PAD_DUP | PAD_DDOWN | PAD_DLEFT | PAD_DRIGHT)) != 0;
+                g_menuButton = dpad ? b : -1;
+                g_menuRepeatMs = now + 400;
+                continue;
+            }
             const char* cmd = g_bind[b][layer];
             if (g_cursorMode && layer == 0 && m == PAD_A) cmd = "CLICK";
             if (g_cursorMode && layer == 0 && m == PAD_B) cmd = "RIGHTCLICK";
             strcpy_s(g_held[b], sizeof(g_held[b]), cmd);
             g_heldLayer[b] = layer;
             Press(g_held[b]);
-            HudPress(b, layer, 1);
+            if (g_held[b][0]) HudPress(b, layer, 1);
         } else if (!(cur & m) && (prev & m)) {
-            Release(g_held[b]);
-            HudPress(b, g_heldLayer[b], 0);
+            if (b == g_menuButton) g_menuButton = -1;
+            if (g_held[b][0]) {
+                Release(g_held[b]);
+                HudPress(b, g_heldLayer[b], 0);
+            }
             g_held[b][0] = 0;
         }
     }
     g_prevButtons = cur;
+    // a D-pad direction held in a menu repeats
+    if (g_menuButton >= 0 && (cur & kButtons[g_menuButton].mask) && (int)(now - g_menuRepeatMs) >= 0) {
+        g_menuRepeatMs = now + 110;
+        MenuPress(g_menuButton);
+    }
 
     // ---- left stick
     float lx, ly;

@@ -12,11 +12,20 @@
 -- other command shows an icon for it. The mapping is the gamepadBindings CVar
 -- the Gamepad Buttons page edits ("A=JUMP;LT+X=ACTIONBUTTON9;...").
 --
--- The DLL calls CenturionGamePadHUD_State(layer) about once a second while a
--- controller is connected (and at once when LT / RT change the layer), and
--- CenturionGamePadHUD_Press(key, down) for each press. No call for a few
--- seconds = no controller, and the HUD hides. Nothing here is protected, so
--- it shows, hides and updates in combat as well.
+-- The DLL tells this file the controller's state only when it changes:
+-- CenturionGamePadHUD_SetState(state), -1 = no controller, else the layer
+-- held (0 none, 1 LT, 2 RT, 3 both), and the same value into the CVar
+-- gamepadState, which outlives a UI reload, so a fresh UI reads it once at
+-- load. (A once-a-second heartbeat before this made the HUD blink whenever
+-- a beat came late.) It calls CenturionGamePadHUD_Press(key, down) for each
+-- press. Nothing in the HUD
+-- is protected, so it shows, hides and updates in combat as well.
+--
+-- Menus: while a window is open (see OpenMenus) this file sets the CVar
+-- gamepadMenu to 1, and the DLL then sends the D-pad, A, B and X here
+-- (CenturionGamePadMenu_Press) instead of to their bindings: the D-pad
+-- moves a highlight between the window's buttons, A clicks, X right-clicks,
+-- B closes.
 
 local HUD = CreateFrame("Frame", "CenturionGamePadHUD", UIParent);
 HUD:SetFrameStrata("MEDIUM");
@@ -355,17 +364,6 @@ end);
 HUD:SetScript("OnShow", UpdateAll);
 
 -- ------------------------------------------------------------ from the DLL
-local lastBeat = nil;
-
-function CenturionGamePadHUD_State(newLayer)
-	lastBeat = GetTime();
-	newLayer = tonumber(newLayer) or 0;
-	if ( newLayer ~= layer and clusters[newLayer] ) then
-		layer = newLayer;
-		ShowLayer();
-	end
-end
-
 function CenturionGamePadHUD_Press(key, down)
 	local slot = slotsByKey[key];
 	if ( not slot ) then
@@ -422,30 +420,293 @@ local function StockBars(hide)
 	end
 end
 
--- shown while the DLL reports a controller and the option is on
-local driver = CreateFrame("Frame");
-local driverElapsed = 0;
-driver:SetScript("OnUpdate", function(self, elapsed)
-	driverElapsed = driverElapsed + elapsed;
-	if ( driverElapsed < 0.25 ) then
+local function CVarValue(name)
+	local ok, value = pcall(GetCVar, name);
+	if ( ok ) then
+		return value;
+	end
+	return nil;
+end
+
+-- ------------------------------------------------------------ menus with the D-pad
+-- the windows that count as a menu: Blizzard's panel slots, the frames
+-- Escape closes, the bags, popups and dropdowns, and a few that are none of
+-- those
+local MENU_FRAMES = {
+	"GameMenuFrame", "InterfaceOptionsFrame", "VideoOptionsFrame", "AudioOptionsFrame",
+	"KeyBindingFrame", "MacroFrame", "WorldMapFrame", "HelpFrame", "ChatConfigFrame",
+	"StaticPopup1", "StaticPopup2", "StaticPopup3", "StaticPopup4",
+	"DropDownList1", "DropDownList2", "LootFrame",
+};
+local PANEL_SLOTS = { "left", "center", "right", "doublewide", "fullscreen" };
+
+local function OpenMenus()
+	local list, seen = {}, {};
+	local function Add(frame)
+		if ( frame and not seen[frame] and frame.IsVisible and frame:IsVisible() ) then
+			seen[frame] = true;
+			tinsert(list, frame);
+		end
+	end
+	for _, name in ipairs(MENU_FRAMES) do
+		Add(_G[name]);
+	end
+	if ( GetUIPanel ) then
+		for _, slot in ipairs(PANEL_SLOTS) do
+			local ok, frame = pcall(GetUIPanel, slot);
+			if ( ok ) then
+				Add(frame);
+			end
+		end
+	end
+	if ( UISpecialFrames ) then
+		for _, name in ipairs(UISpecialFrames) do
+			Add(_G[name]);
+		end
+	end
+	for i = 1, (NUM_CONTAINER_FRAMES or 13) do
+		Add(_G["ContainerFrame"..i]);
+	end
+	return list;
+end
+
+-- what can be selected inside them: shown, mouse-enabled buttons, check
+-- buttons and sliders, big enough to aim at, on the screen
+local NAV_TYPES = { Button = true, CheckButton = true, Slider = true };
+
+local function Center(frame)
+	local x, y = frame:GetCenter();
+	if ( not x ) then
+		return nil;
+	end
+	local scale = frame:GetEffectiveScale();
+	return x * scale, y * scale;
+end
+
+local function Collect(frame, out, depth)
+	if ( depth > 10 ) then
 		return;
 	end
-	driverElapsed = 0;
-	local want = lastBeat and (GetTime() - lastBeat) < 3.5;
+	local children = { frame:GetChildren() };
+	for _, child in ipairs(children) do
+		if ( child:IsVisible() ) then
+			if ( NAV_TYPES[child:GetObjectType()] and child:IsMouseEnabled()
+					and (child:GetObjectType() == "Slider" or child:IsEnabled()) ) then
+				local w, h = child:GetWidth(), child:GetHeight();
+				local x, y = Center(child);
+				if ( x and w >= 6 and h >= 6 ) then
+					local sw = UIParent:GetWidth() * UIParent:GetEffectiveScale();
+					local sh = UIParent:GetHeight() * UIParent:GetEffectiveScale();
+					if ( x >= 0 and y >= 0 and x <= sw and y <= sh ) then
+						tinsert(out, child);
+					end
+				end
+			end
+			Collect(child, out, depth + 1);
+		end
+	end
+end
+
+local function Navigable()
+	local out = {};
+	for _, frame in ipairs(OpenMenus()) do
+		Collect(frame, out, 0);
+	end
+	return out;
+end
+
+local cursor = CreateFrame("Frame", "CenturionGamePadMenuCursor", UIParent);
+cursor:SetFrameStrata("TOOLTIP");
+cursor:SetBackdrop({ edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 14,
+	insets = { left = 3, right = 3, top = 3, bottom = 3 } });
+cursor:SetBackdropBorderColor(1, 0.82, 0, 1);
+cursor:EnableMouse(false);
+cursor:Hide();
+local current;
+
+local function Leave()
+	if ( current ) then
+		local leave = current:GetScript("OnLeave");
+		if ( leave ) then
+			pcall(leave, current);
+		end
+	end
+	current = nil;
+	cursor:Hide();
+end
+
+local function Select(frame)
+	if ( frame == current ) then
+		return;
+	end
+	Leave();
+	if ( not frame ) then
+		return;
+	end
+	current = frame;
+	cursor:ClearAllPoints();
+	cursor:SetPoint("TOPLEFT", frame, "TOPLEFT", -5, 5);
+	cursor:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", 5, -5);
+	cursor:Show();
+	local enter = frame:GetScript("OnEnter");
+	if ( enter ) then
+		pcall(enter, frame);
+	end
+end
+
+-- the first thing to select: top-most, then left-most
+local function First(items)
+	local best, bx, by;
+	for _, item in ipairs(items) do
+		local x, y = Center(item);
+		if ( not best or y > by + 4 or (math.abs(y - by) <= 4 and x < bx) ) then
+			best, bx, by = item, x, y;
+		end
+	end
+	return best;
+end
+
+local DIRECTIONS = { DPADUP = { 0, 1 }, DPADDOWN = { 0, -1 }, DPADLEFT = { -1, 0 }, DPADRIGHT = { 1, 0 } };
+
+local function Move(button)
+	local items = Navigable();
+	local valid = false;
+	for _, item in ipairs(items) do
+		if ( item == current ) then
+			valid = true;
+			break;
+		end
+	end
+	if ( not valid ) then
+		Select(First(items));
+		return;
+	end
+	local dir = DIRECTIONS[button];
+	-- a slider takes left / right itself
+	if ( current:GetObjectType() == "Slider" and dir[1] ~= 0 ) then
+		local lo, hi = current:GetMinMaxValues();
+		local step = current:GetValueStep();
+		if ( not step or step <= 0 ) then
+			step = (hi - lo) / 20;
+		end
+		local value = current:GetValue() + dir[1] * step;
+		if ( value < lo ) then value = lo; elseif ( value > hi ) then value = hi; end
+		current:SetValue(value);
+		return;
+	end
+	local cx, cy = Center(current);
+	local best, bestScore;
+	for _, item in ipairs(items) do
+		if ( item ~= current ) then
+			local x, y = Center(item);
+			local dx, dy = x - cx, y - cy;
+			local along = dx * dir[1] + dy * dir[2];             -- how far that way
+			local across = math.abs(dx * dir[2]) + math.abs(dy * dir[1]);
+			if ( along > 2 ) then
+				local score = along + across * 2.5;
+				if ( not bestScore or score < bestScore ) then
+					best, bestScore = item, score;
+				end
+			end
+		end
+	end
+	if ( best ) then
+		Select(best);
+	end
+end
+
+local function Close()
+	if ( DropDownList1 and DropDownList1:IsVisible() ) then
+		CloseDropDownMenus();
+	else
+		ToggleGameMenu();
+	end
+	Leave();
+end
+
+function CenturionGamePadMenu_Press(button)
+	if ( DIRECTIONS[button] ) then
+		Move(button);
+	elseif ( button == "A" or button == "X" ) then
+		if ( current and current:IsVisible() and current:GetObjectType() ~= "Slider" ) then
+			current:Click(button == "A" and "LeftButton" or "RightButton");
+		else
+			Move("DPADDOWN");
+		end
+	elseif ( button == "B" ) then
+		Close();
+	end
+end
+
+local menuSent;
+local function UpdateMenu(connected)
+	local open = connected and #OpenMenus() > 0;
+	local value = open and "1" or "0";
+	if ( value ~= menuSent ) then
+		menuSent = value;
+		pcall(SetCVar, "gamepadMenu", value);
+	end
+	if ( not open ) then
+		if ( current or cursor:IsShown() ) then
+			Leave();
+		end
+	elseif ( not current or not current:IsVisible() ) then
+		Select(First(Navigable()));
+	end
+end
+
+-- the controller's state, as the DLL last told it
+local padState = -1;
+
+local function ApplyState()
+	local connected = padState >= 0;
+	local want = connected and CVarValue("gamepadHUD") ~= "0";
 	if ( want ) then
-		local ok, value = pcall(GetCVar, "gamepadHUD");
-		want = not ok or value ~= "0";
-		local okScale, scale = pcall(GetCVar, "gamepadHUDScale");
-		scale = okScale and tonumber(scale or "") or 1;
+		if ( padState ~= layer and clusters[padState] ) then
+			layer = padState;
+			ShowLayer();
+		end
+		if ( not HUD:IsShown() ) then
+			HUD:Show();
+		end
+	elseif ( HUD:IsShown() ) then
+		HUD:Hide();
+	end
+	return connected, want;
+end
+
+function CenturionGamePadHUD_SetState(state)
+	padState = tonumber(state) or -1;
+	ApplyState();
+end
+
+-- once at load (and after a UI reload): the value the DLL set last
+local loader = CreateFrame("Frame");
+loader:RegisterEvent("PLAYER_LOGIN");
+loader:SetScript("OnEvent", function()
+	CenturionGamePadHUD_SetState(CVarValue("gamepadState"));
+end);
+
+-- The rest has no event to wait for: the HUD option and size (set on the
+-- options page), whether a window is open, and the stock bars, which other
+-- code may put back. A light look every 0.15 s; nothing is sent anywhere
+-- unless it changed.
+local driver = CreateFrame("Frame");
+local slowElapsed = 0;
+driver:SetScript("OnUpdate", function(self, elapsed)
+	slowElapsed = slowElapsed + elapsed;
+	if ( slowElapsed < 0.15 ) then
+		return;
+	end
+	slowElapsed = 0;
+	local connected, want = ApplyState();
+	if ( want ) then
+		local scale = tonumber(CVarValue("gamepadHUDScale") or "") or 1;
 		if ( scale < 0.5 ) then scale = 0.5; elseif ( scale > 1.5 ) then scale = 1.5; end
 		if ( math.abs(HUD:GetScale() - scale) > 0.001 ) then
 			HUD:SetScale(scale);
 		end
 	end
-	if ( want and not HUD:IsShown() ) then
-		HUD:Show();
-	elseif ( not want and HUD:IsShown() ) then
-		HUD:Hide();
-	end
 	StockBars(want and true or false);
+	UpdateMenu(connected);
 end);
