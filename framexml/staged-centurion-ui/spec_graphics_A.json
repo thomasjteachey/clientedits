@@ -1,0 +1,10 @@
+{
+  "name": "patch-enUS-A",
+  "change": "centurion-graphics-toggle",
+  "stage": "/tmp/centmode/graphics/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\FrameXML.toc": "be07d8158089ee30285f06a63e9a08ed",
+    "Interface\\FrameXML\\CenturionGraphics.lua": null
+  }
+}
