@@ -1,6 +1,6 @@
 -- CENTURION: Edit Mode, in the style of the modern client's HUD Edit Mode.
 --
--- Escape menu > Edit Mode (or /editmode). A grid appears, every HUD frame gets
+-- Escape menu > Edit Mode (or /editmode; /em is the emote command). A grid appears, every HUD frame gets
 -- a blue box with its name: drag a box to move the frame (it snaps to the grid
 -- and to the other frames), click it to open its settings (size, and for the
 -- action bars orientation, rows, icons, padding and when the bar shows).
@@ -1892,7 +1892,6 @@ menuButton:SetScript("OnClick", function()
 end);
 
 SLASH_CENTURIONEDITMODE1 = "/editmode";
-SLASH_CENTURIONEDITMODE2 = "/em";
 SlashCmdList["CENTURIONEDITMODE"] = function()
 	if ( editing ) then
 		Manager:Hide();
