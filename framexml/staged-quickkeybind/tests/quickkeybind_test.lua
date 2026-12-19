@@ -85,6 +85,10 @@ local function region()
 		"SetJustifyV", "SetHeight" }) do
 		r[m] = function() end
 	end
+	function r:SetWidth(w) self.width = w end
+	for _, m in ipairs({}) do
+		r[m] = function() end
+	end
 	function r:SetPoint(point, rel, relPoint, x, y) self.anchor = { point, rel, relPoint, x, y } end
 	function r:SetText(t) self.text = t end
 	function r:GetText() return self.text end
@@ -151,6 +155,9 @@ function InterfaceOptionsFrameOkay_OnClick(self, button, apply) optionsOkayed = 
 function InterfaceOptionsFrame_OpenToCategory(p) reopened = p end
 GameMenuFrame = CreateFrame("Frame", "GameMenuFrame"); GameMenuFrame:Hide()
 function HideUIPanel(f) f:Hide() end
+function ShowUIPanel(f) f:Show() end
+function GameTooltip_Hide() GameTooltip:Hide() end
+InterfaceOptionsFramePanelContainer = { displayedPanel = CenturionOptionsPanel }
 
 -- ------------------------------------------------------------ load
 local chunk = assert(loadfile(MODULE))
@@ -162,15 +169,24 @@ local function out() return frame and select(1, frame.scripts and "" or "") end
 check(frame ~= nil and binder ~= nil, "frames made")
 check(not frame:IsShown(), "window hidden at load")
 check(UISpecialFrames[1] == "CenturionQuickKeybindFrame", "Escape closes the window")
-check(CenturionQuickKeybindButton == nil, "page section waits for the page to open")
-CreateFrame("Frame", "CenturionComboPointsDropDown")  -- loads after this file in FrameXML.toc
-fire(CenturionOptionsPanel, "OnShow")
-check(CenturionQuickKeybindButton and CenturionQuickKeybindButton.text == "Quick Keybind Mode", "button on the Centurion page")
-local heading = CenturionQuickKeybindButton.anchor[2]
-check(heading and heading.text == "Key bindings" and heading.anchor[2] == CenturionComboPointsDropDown, "section under the combo points dropdown")
-local firstButton = CenturionQuickKeybindButton
-fire(CenturionOptionsPanel, "OnShow")
-check(CenturionQuickKeybindButton == firstButton, "built once")
+check(CenturionQuickKeybindButton == nil, "nothing on the Centurion page")
+check(KeyBindingFrameQuickKeybindButton == nil, "no button before Blizzard_BindingUI loads")
+-- Blizzard_BindingUI loads on demand
+KeyBindingFrame = CreateFrame("Button", "KeyBindingFrame"); KeyBindingFrame:Hide()
+KeyBindingFrame:SetScript("OnHide", function() GameMenuFrame:Show() end)  -- stock OnHide
+for _, n in ipairs({ "Default", "Unbind", "Okay", "Cancel" }) do
+	CreateFrame("Button", "KeyBindingFrame" .. n .. "Button").width = 130
+end
+local selectedCleared = false
+function KeyBindingFrame_SetSelected(v) selectedCleared = (v == nil) end
+frame.scripts.OnEvent(frame, "ADDON_LOADED", "Blizzard_BindingUI")
+local kb = KeyBindingFrameQuickKeybindButton
+check(kb and kb.text == "Quick Keybind Mode", "button in the Key Bindings window")
+check(kb and kb.anchor[2] == KeyBindingFrameDefaultButton and kb.anchor[1] == "LEFT", "right of Reset to Default")
+check(KeyBindingFrameDefaultButton.width == 116 and KeyBindingFrameCancelButton.width == 108
+	and KeyBindingFrameOkayButton.width == 108 and KeyBindingFrameUnbindButton.width == 108, "bottom row narrowed")
+frame.scripts.OnEvent(frame, "ADDON_LOADED", "Blizzard_BindingUI")
+check(KeyBindingFrameQuickKeybindButton == kb, "made once")
 check(SlashCmdList.CENTURIONQUICKKEYBIND ~= nil and SLASH_CENTURIONQUICKKEYBIND1 == "/quickkeybind", "slash command")
 
 -- pointing outside the mode does nothing
@@ -180,7 +196,7 @@ check(not binder:IsShown(), "no binder before the mode (no hooks yet)")
 -- start from Interface Options
 SetBinding("1", "ACTIONBUTTON1"); SaveBindings(1)
 InterfaceOptionsFrame.lastFrame = GameMenuFrame
-fire(CenturionQuickKeybindButton, "OnClick")
+SlashCmdList.CENTURIONQUICKKEYBIND("")
 check(frame:IsShown(), "window shown")
 check(not InterfaceOptionsFrame:IsShown(), "options closed")
 check(InterfaceOptionsFrame.lastFrame == nil, "game menu not brought back")
@@ -280,7 +296,7 @@ check(not binder:IsShown(), "empty macro slot not bindable")
 fire(CenturionQuickKeybindFrameOkay, "OnClick")
 check(not frame:IsShown(), "window closed")
 check(grid[ActionButton1] == 0, "empty slots hidden again")
-check(reopened == CenturionOptionsPanel, "back to the Centurion page")
+check(reopened == CenturionOptionsPanel, "back to the options page it came from")
 local saved = false
 for _, p in ipairs(sets[1]) do if p[1] == "G" and p[2] == "MACRO Nuke" then saved = true end end
 check(saved, "saved to the account set")
@@ -298,6 +314,16 @@ check(GetBindingAction("Z") == "ACTIONBUTTON2", "bound in mode")
 fire(CenturionQuickKeybindFrameCancel, "OnClick")
 check(GetBindingAction("Z") == "", "Cancel reverted")
 check(not frame:IsShown() and reopened == nil, "closed, not started from options")
+
+-- from the Key Bindings window: it closes (and so does the game menu its
+-- OnHide brings back), and opens again afterwards
+KeyBindingFrame:Show()
+fire(kb, "OnClick")
+check(frame:IsShown() and not KeyBindingFrame:IsShown() and not GameMenuFrame:IsShown(), "window swapped for the mode")
+check(selectedCleared, "window's selection cleared")
+fire(CenturionQuickKeybindFrameCancel, "OnClick")
+check(KeyBindingFrame:IsShown() and not frame:IsShown(), "back to the Key Bindings window")
+KeyBindingFrame.scripts.OnHide = nil; KeyBindingFrame:Hide()
 
 -- Escape with nothing under the mouse = the window hides = keys kept
 SlashCmdList.CENTURIONQUICKKEYBIND("")

@@ -1,7 +1,7 @@
 -- CENTURION: Quick Keybind mode, like the modern client's.
 --
--- Interface > Game > Centurion has a "Quick Keybind Mode" button (also
--- /quickkeybind and /qkb). In the mode the player points at an action button,
+-- The Key Bindings window has a "Quick Keybind Mode" button next to Reset to
+-- Default (also /quickkeybind and /qkb). In the mode the player points at an action button,
 -- a spell in the spellbook or a macro in the macro window and presses a key or
 -- mouse button: that key now runs it. Escape over a button clears its keys.
 -- Okay (or Escape with nothing under the mouse) saves to the binding set in use,
@@ -25,7 +25,7 @@ local hooked = {};      -- button -> true
 local gridShown = {};   -- action buttons whose empty slots the mode shows
 local overlays = {};    -- action-bar button -> tint texture
 local current;          -- the button under the binder
-local returnToOptions;  -- started from Interface Options: go back there after
+local returnTo;         -- "keybindings" or an Interface Options panel: reopened after
 
 -- ------------------------------------------------------------ what a button binds
 -- name prefix, binding command prefix, count, shows empty slots
@@ -381,9 +381,14 @@ function CenturionQuickKeybind_Stop(save)
 	end
 	ShowBars(false);
 	frame:Hide();
-	if ( returnToOptions ) then
-		returnToOptions = nil;
-		InterfaceOptionsFrame_OpenToCategory(CenturionOptionsPanel);
+	local back = returnTo;
+	returnTo = nil;
+	if ( back == "keybindings" ) then
+		if ( KeyBindingFrame ) then
+			ShowUIPanel(KeyBindingFrame);
+		end
+	elseif ( back ) then
+		InterfaceOptionsFrame_OpenToCategory(back);
 	end
 end
 
@@ -402,9 +407,16 @@ function CenturionQuickKeybind_Start()
 			return;
 		end
 	end
-	if ( InterfaceOptionsFrame and InterfaceOptionsFrame:IsShown() ) then
+	if ( KeyBindingFrame and KeyBindingFrame:IsShown() ) then
+		-- Its unsaved changes stay loaded: the mode's Okay saves them with the
+		-- rest, its Cancel drops them. Hiding it brings the game menu back,
+		-- which is put away just below.
+		returnTo = "keybindings";
+		KeyBindingFrame_SetSelected(nil);
+		HideUIPanel(KeyBindingFrame);
+	elseif ( InterfaceOptionsFrame and InterfaceOptionsFrame:IsShown() ) then
 		-- Like its Okay button, without bringing the game menu back.
-		returnToOptions = true;
+		returnTo = InterfaceOptionsFramePanelContainer and InterfaceOptionsFramePanelContainer.displayedPanel;
 		InterfaceOptionsFrame.lastFrame = nil;
 		InterfaceOptionsFrameOkay_OnClick(InterfaceOptionsFrameOkay, "LeftButton", true);
 		InterfaceOptionsFrame:Hide();
@@ -445,6 +457,8 @@ frame:SetScript("OnEvent", function(self, event, name)
 		if ( next(hooked) ) then
 			HookMacroButtons();
 		end
+	elseif ( event == "ADDON_LOADED" and name == "Blizzard_BindingUI" ) then
+		CenturionQuickKeybind_AddButton();
 	end
 end);
 
@@ -455,45 +469,34 @@ SlashCmdList["CENTURIONQUICKKEYBIND"] = function()
 	CenturionQuickKeybind_Start();
 end;
 
--- The "Key bindings" section of Interface > Game > Centurion, under the
--- name marker checkbox (CenturionNameTags.lua) and the "Combo points" dropdown
--- (CenturionComboPoints.lua, which loads after this file): so it is made the
--- first time the page opens. The page is 413 wide (InterfaceOptionsFrame.xml);
--- preview: staged-centurion-ui/render/centurion_main_render.py.
-local function BuildOptions()
-	local panel = CenturionOptionsPanel;
-	if ( not panel or CenturionQuickKeybindButton ) then
+-- The button in the Key Bindings window (Blizzard_BindingUI loads on demand).
+-- It goes in the bottom row after Reset to Default, as in the modern client;
+-- to make room Reset to Default is 116 wide and Unbind Key, Okay and Cancel
+-- 108 (all 130 in stock; Okay and Unbind Key hang off Cancel's left, so they
+-- follow). Preview: staged-centurion-ui/render/keybinding_render.py, option B.
+function CenturionQuickKeybind_AddButton()
+	if ( not KeyBindingFrame or KeyBindingFrameQuickKeybindButton ) then
 		return;
 	end
-	local heading = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-	if ( CenturionComboPointsDropDown ) then
-		-- below the dropdown's two-line hint (24 high, 2 under the dropdown)
-		heading:SetPoint("TOPLEFT", CenturionComboPointsDropDown, "BOTTOMLEFT", 16, -38);
-	elseif ( CenturionNameTagsCheck ) then
-		heading:SetPoint("TOPLEFT", CenturionNameTagsCheck, "BOTTOMLEFT", 2, -36);
-	else
-		heading:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -90);
-	end
-	heading:SetText("Key bindings");
+	KeyBindingFrameDefaultButton:SetWidth(116);
+	KeyBindingFrameUnbindButton:SetWidth(108);
+	KeyBindingFrameOkayButton:SetWidth(108);
+	KeyBindingFrameCancelButton:SetWidth(108);
 
-	local start = CreateFrame("Button", "CenturionQuickKeybindButton", panel, "UIPanelButtonTemplate");
-	start:SetSize(160, 22);
-	start:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -8);
-	start:SetText("Quick Keybind Mode");
-	start:SetScript("OnClick", function()
+	local button = CreateFrame("Button", "KeyBindingFrameQuickKeybindButton", KeyBindingFrame, "UIPanelButtonTemplate");
+	button:SetSize(128, 22);
+	button:SetPoint("LEFT", KeyBindingFrameDefaultButton, "RIGHT", 0, 0);
+	button:SetText("Quick Keybind Mode");
+	button:SetScript("OnClick", function()
 		PlaySound("igMainMenuOptionCheckBoxOn");
 		CenturionQuickKeybind_Start();
 	end);
-
-	local about = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
-	about:SetPoint("TOPLEFT", start, "BOTTOMLEFT", 2, -4);
-	about:SetPoint("RIGHT", panel, "RIGHT", -32, 0);
-	about:SetJustifyH("LEFT");
-	about:SetJustifyV("TOP");
-	about:SetHeight(24); -- a FontString only wraps when it has a height
-	about:SetText("Point at an action button, spell or macro and press a key to bind it.");
+	button:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_TOP");
+		GameTooltip:SetText("Quick Keybind Mode", 1, 1, 1);
+		GameTooltip:AddLine("Point at an action button, spell or macro and press a key to bind it.", nil, nil, nil, 1);
+		GameTooltip:Show();
+	end);
+	button:SetScript("OnLeave", GameTooltip_Hide);
 end
-
-if ( CenturionOptionsPanel ) then
-	CenturionOptionsPanel:HookScript("OnShow", BuildOptions);
-end
+CenturionQuickKeybind_AddButton();
