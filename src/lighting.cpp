@@ -5,10 +5,13 @@
 // WHAT IT DOES
 //   Once a frame, after the solid world is drawn and before water, particles and
 //   the UI:
-//     0. the sun shadow map: the frame's own opaque draws, recorded as the
-//        client made them, replayed from the sun into a 2-cascade INTZ atlas
-//        (see "sun shadow map" below); the client's own shadow maps are off
-//        meanwhile (extShadowQuality's setter at level 0, the CVar untouched);
+//     0. the sun shadow map: casters culled from the sun's side by the
+//        client's own shadow scene (models, units, buildings: on screen or
+//        not) plus the frame's own terrain draws, recorded as the client made
+//        them, replayed from the sun into a 2-cascade INTZ atlas (see "sun
+//        shadow map" and "casters from the sun's side" below); the client's own
+//        shadow maps are off meanwhile (extShadowQuality's setter at level 0,
+//        the CVar untouched);
 //     1. at Resolution x size: ambient occlusion (a hemisphere of samples around
 //        each pixel) and a sun contact shadow (a march toward the sun through
 //        the depth buffer: ContactLength yards for fine detail with the map,
@@ -65,6 +68,11 @@
 //   [0xB7436C]+0xB14  the world frame's far clip.
 //   0x004D3790 active player guid, 0x004D4DB0 ObjectPtr, 0x0071B7F0
 //               CGUnit outdoors test, fastcall(unit, 0) -> bool.
+//   0x0079AC21  `call 0x7BB570` (the client's shadow update) in the world update:
+//               re-pointed to SunShadowsHook. 0x7BC1AA / 0x7BBC96 (its clears
+//               inside the caster render 0x7BBC50) re-pointed to stubs. The
+//               shadow scene's code and context: see "casters from the sun's
+//               side" (read statically 2026-12-19).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -419,7 +427,8 @@ static bool BindOwnDepth(IDirect3DDevice9* dev, D3DFORMAT fallback)
 // 2026-12-19): models and buildings (Diffuse_*, Color_*, MapObj*) hold it
 // transposed in c2..c5 (`dp4 o0.x, c2, r0` ...), terrain and ground clutter
 // (Terrain, DetailDoodad) as rows in c4..c7 (`mad o0, r0.w, c7, r1`). Water,
-// UI and the client's own shadow casters use other layouts and are left out.
+// UI use other layouts and are left out; the client's shadow shader
+// (ShadowMap.bls, bones and all) is laid out like the models.
 // So the frame's own opaque draws, recorded as the game makes them, draw again
 // from the sun when that projection is swapped for view -> light clip: every
 // caster the camera sees, in its real shape, bones and all.
@@ -429,8 +438,10 @@ static bool BindOwnDepth(IDirect3DDevice9* dev, D3DFORMAT fallback)
 // draw that writes depth into our INTZ buffer with a classified shader and no
 // blending adds a record holding (AddRef'd) its shader, declaration, streams,
 // indices and, when alpha-tested, texture 0. The replay walks the log once per
-// cascade into one INTZ atlas. Casters the camera does not see (frustum-culled
-// by the client) cast nothing.
+// cascade into one INTZ atlas. The camera's draws miss casters it does not see
+// (culled by the client), so models and buildings come from the client's own
+// shadow scene instead when it runs ("casters from the sun's side"); terrain
+// stays the camera's.
 
 struct FrameInputs {
     D3DVIEWPORT9 vp;            // the world viewport, MinZ/MaxZ = the world depth range
@@ -557,7 +568,8 @@ struct DrawRec {
     DWORD prim;
     INT base;
     UINT minIndex, numVerts, start, count;
-    BYTE indexed, layout, alphaRef, pad;
+    BYTE indexed, layout, alphaRef;
+    BYTE space;                          // 0 = the camera's own draw; k = the game's shadow scene, cascade k - 1
 };
 static const size_t kCapLimit = 96u << 20;
 static BYTE*  g_cap = NULL;
@@ -570,6 +582,32 @@ static BOOL   g_capInitB[16];
 static float  g_capRunF[256][4];      // ... kept current while recording
 static bool   g_capProjSeen[3];
 static float  g_capProj[3][4][4];     // the first draw's projection registers, per layout
+
+// The game's own shadow scene (see "casters from the sun's side" below): while
+// it draws for cascade k, g_lightSpace = k + 1 and its draws are recorded, not
+// drawn. Its view space is the light's: the first draw's matrices say how it
+// maps to the world.
+struct LightSpace {
+    bool  seen, ok, bad;
+    float center[3], extent, cam[3];  // what we asked the game for (centre in world yards)
+    float toWorld[16];                // the shaders' view space -> world (row vectors), signs folded in
+    float upload[4][4];               // the first draw's c2..c5
+    float orthoScale;                 // its projection's x scale (1 / half width), for the log
+    int   relative;                   // its world was camera-relative
+    unsigned calls, draws, alpha, otherLayout, otherProj;
+};
+static LightSpace g_ls[2];
+static int  g_lightSpace = 0;         // the game's shadow scene is drawing cascade g_lightSpace - 1
+static bool g_lsDone     = false;     // it ran this frame for every cascade, no fault
+static unsigned g_lsClears = 0;       // its clears, swallowed
+static bool g_saidLsBad[2];
+static bool g_saidLsOk[2];
+
+// The light's matrices at the first draw. The client's: the CGxDevice view and
+// projection (the test sets its own).
+static bool Finite(const float* v, int n);
+static bool ReadGxNow(float* view, float* proj);
+static bool (*g_lsReadGx)(float* view, float* proj) = ReadGxNow;
 
 static bool CapReserve(size_t n)
 {
@@ -621,6 +659,16 @@ static void DropRecording()
     g_capDraws = g_capSkipProj = g_capSkipFvf = 0;
     memset(g_capByLayout, 0, sizeof(g_capByLayout));
     memset(g_capProjSeen, 0, sizeof(g_capProjSeen));
+    memset(g_ls, 0, sizeof(g_ls));
+    g_lsDone = false;
+    g_lsClears = 0;
+}
+
+// The game's casters cover the models and buildings this frame: the camera's
+// own model draws are then not needed (terrain still comes from the camera).
+static bool LightCastersCover()
+{
+    return g_lsDone && !g_ls[0].bad && !g_ls[1].bad;
 }
 
 static void ArmCapture(IDirect3DDevice9* dev)
@@ -636,6 +684,39 @@ static void ArmCapture(IDirect3DDevice9* dev)
     g_capturing = true;
 }
 
+// Adds the draw as the device holds it now. false = not recorded.
+static bool AppendDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                       UINT numVerts, UINT start, UINT count, BYTE layout, BYTE space)
+{
+    if (!CapReserve(sizeof(RecHead) + sizeof(DrawRec)))
+        return false;
+    DWORD at = 0, ref = 0;
+    DrawRec r = {};
+    d->GetVertexDeclaration(&r.decl);
+    if (!r.decl) { ++g_capSkipFvf; return false; }
+    for (UINT s = 0; s < 4; ++s)
+        d->GetStreamSource(s, &r.vb[s], &r.offset[s], &r.stride[s]);
+    if (indexed) d->GetIndices(&r.ib);
+    d->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
+    if (at) {
+        d->GetRenderState(D3DRS_ALPHAREF, &ref);
+        d->GetTexture(0, &r.tex);
+    }
+    r.vs = g_curVs;
+    if (r.vs) r.vs->AddRef();
+    r.prim = prim; r.base = base; r.minIndex = minIndex; r.numVerts = numVerts; r.start = start; r.count = count;
+    r.indexed = indexed ? 1 : 0;
+    r.layout = layout;
+    r.alphaRef = (BYTE)(at && r.tex ? (ref > 255 ? 255 : ref) : 0);
+    r.space = space;
+    RecHead h = { kRecDraw, 1, 0 };
+    memcpy(g_cap + g_capLen, &h, sizeof(h));
+    memcpy(g_cap + g_capLen + sizeof(h), &r, sizeof(r));
+    g_capLen += sizeof(h) + sizeof(r);
+    ++g_capDraws;
+    return true;
+}
+
 static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
                         UINT numVerts, UINT start, UINT count)
 {
@@ -644,7 +725,9 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
         return;
     if (prim != D3DPT_TRIANGLELIST && prim != D3DPT_TRIANGLESTRIP && prim != D3DPT_TRIANGLEFAN)
         return;
-    DWORD z = 0, zw = 0, blend = 0, at = 0, ref = 0;
+    if (layout == kLayoutT && LightCastersCover())
+        return;                                    // the game's shadow scene drew these from the sun
+    DWORD z = 0, zw = 0, blend = 0;
     d->GetRenderState(D3DRS_ZENABLE, &z);
     d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
     d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
@@ -660,31 +743,112 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
         ++g_capSkipProj;
         return;
     }
-    if (!CapReserve(sizeof(RecHead) + sizeof(DrawRec)))
-        return;
-    DrawRec r = {};
-    d->GetVertexDeclaration(&r.decl);
-    if (!r.decl) { ++g_capSkipFvf; return; }
-    for (UINT s = 0; s < 4; ++s)
-        d->GetStreamSource(s, &r.vb[s], &r.offset[s], &r.stride[s]);
-    if (indexed) d->GetIndices(&r.ib);
-    d->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
-    if (at) {
-        d->GetRenderState(D3DRS_ALPHAREF, &ref);
-        d->GetTexture(0, &r.tex);
+    if (AppendDraw(d, indexed, prim, base, minIndex, numVerts, start, count, layout, 0))
+        ++g_capByLayout[layout];
+}
+
+// The light's view space, from the first draw of a cascade: the projection the
+// shader got (c2..c5, transposed) against the CGxDevice's own (GL style, row
+// vectors) gives the sign of each view axis; the view's rigid inverse takes it
+// to the world, which is the absolute world or the camera-relative one: the
+// view centres the box we asked for, so whichever puts our centre on the axis.
+static bool ValidateLightSpace(LightSpace& s)
+{
+    float V[16], P[16];
+    if (!g_lsReadGx(V, P))
+        return false;
+    float U[4][4];
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col)
+            U[row][col] = s.upload[col][row];
+    s.orthoScale = P[0];
+    // an orthographic projection, the shader's the same up to axis signs
+    bool ortho = fabsf(P[3]) < 1e-4f && fabsf(P[7]) < 1e-4f && fabsf(P[11]) < 1e-4f && fabsf(P[15] - 1) < 1e-4f &&
+                 fabsf(P[0]) > 1e-6f && fabsf(P[5]) > 1e-6f && fabsf(P[10]) > 1e-9f;
+    bool same = ortho &&
+                fabsf(fabsf(U[0][0]) - fabsf(P[0])) <= 0.02f * fabsf(P[0]) &&
+                fabsf(fabsf(U[1][1]) - fabsf(P[5])) <= 0.02f * fabsf(P[5]) &&
+                fabsf(U[0][3]) < 1e-4f && fabsf(U[1][3]) < 1e-4f && fabsf(U[2][3]) < 1e-4f &&
+                fabsf(U[3][3] - 1) < 1e-3f && fabsf(U[2][2]) > 1e-9f;
+    // a rigid view
+    double rowLen[3], dots = 0;
+    for (int i = 0; i < 3; ++i) {
+        rowLen[i] = sqrt((double)V[i * 4] * V[i * 4] + (double)V[i * 4 + 1] * V[i * 4 + 1] +
+                         (double)V[i * 4 + 2] * V[i * 4 + 2]);
     }
-    r.vs = g_curVs;
-    if (r.vs) r.vs->AddRef();
-    r.prim = prim; r.base = base; r.minIndex = minIndex; r.numVerts = numVerts; r.start = start; r.count = count;
-    r.indexed = indexed ? 1 : 0;
-    r.layout = layout;
-    r.alphaRef = (BYTE)(at && r.tex ? (ref > 255 ? 255 : ref) : 0);
-    RecHead h = { kRecDraw, 1, 0 };
-    memcpy(g_cap + g_capLen, &h, sizeof(h));
-    memcpy(g_cap + g_capLen + sizeof(h), &r, sizeof(r));
-    g_capLen += sizeof(h) + sizeof(r);
-    ++g_capDraws;
-    ++g_capByLayout[layout];
+    for (int i = 0; i < 3; ++i)
+        for (int j = i + 1; j < 3; ++j)
+            dots += fabs((double)V[i * 4] * V[j * 4] + (double)V[i * 4 + 1] * V[j * 4 + 1] +
+                         (double)V[i * 4 + 2] * V[j * 4 + 2]);
+    bool rigid = fabs(rowLen[0] - 1) < 1e-3 && fabs(rowLen[1] - 1) < 1e-3 && fabs(rowLen[2] - 1) < 1e-3 &&
+                 dots < 3e-3 && fabsf(V[3]) < 1e-4f && fabsf(V[7]) < 1e-4f && fabsf(V[11]) < 1e-4f;
+    // where our centre lands, absolute and camera-relative
+    double axisOff[2];
+    for (int mode = 0; mode < 2; ++mode) {
+        double c[3];
+        for (int i = 0; i < 3; ++i) c[i] = s.center[i] - (mode ? s.cam[i] : 0.0f);
+        double vx = c[0] * V[0] + c[1] * V[4] + c[2] * V[8] + V[12];
+        double vy = c[0] * V[1] + c[1] * V[5] + c[2] * V[9] + V[13];
+        axisOff[mode] = sqrt(vx * vx + vy * vy);
+    }
+    double tol = 2.0 + 0.02 * s.extent;
+    s.relative = axisOff[0] <= tol ? 0 : axisOff[1] <= tol ? 1 : -1;
+    if (!same || !rigid || s.relative < 0) {
+        int k = (int)(&s - g_ls);
+        if (!g_saidLsBad[k])
+            Log("game shadow scene, cascade %d: its light space is not understood (ortho %d, shader matches %d, "
+                "rigid view %d, our centre %.1f yd off its axis absolute / %.1f camera-relative; shader x %.5f y "
+                "%.5f z %.5f w %.3f vs x %.5f y %.5f z %.5f); the camera's own model draws stand in",
+                k, ortho ? 1 : 0, same ? 1 : 0, rigid ? 1 : 0, axisOff[0], axisOff[1], U[0][0], U[1][1], U[2][2],
+                U[3][3], P[0], P[5], P[10]);
+        g_saidLsBad[k] = true;
+        return false;
+    }
+    float sg[3] = { (U[0][0] < 0) == (P[0] < 0) ? 1.0f : -1.0f, (U[1][1] < 0) == (P[5] < 0) ? 1.0f : -1.0f,
+                    (U[2][2] < 0) == (P[10] < 0) ? 1.0f : -1.0f };
+    // shader view = CGx view with the axis signs; world = CGx view . inverse(V) (+ camera)
+    for (int j = 0; j < 3; ++j) {
+        for (int i = 0; i < 3; ++i) s.toWorld[j * 4 + i] = sg[j] * V[i * 4 + j];
+        s.toWorld[j * 4 + 3] = 0;
+    }
+    for (int i = 0; i < 3; ++i)
+        s.toWorld[12 + i] = -(V[12] * V[i * 4 + 0] + V[13] * V[i * 4 + 1] + V[14] * V[i * 4 + 2]) +
+                            (s.relative ? s.cam[i] : 0.0f);
+    s.toWorld[15] = 1;
+    int k = (int)(&s - g_ls);
+    if (!g_saidLsOk[k])
+        Log("game shadow scene, cascade %d: light space accepted (%s world, axis signs %+.0f %+.0f %+.0f, ortho "
+            "half width %.1f yd for the %.1f we asked)", k, s.relative ? "camera-relative" : "absolute", sg[0],
+            sg[1], sg[2], 1.0f / fabsf(P[0]), s.extent);
+    g_saidLsOk[k] = true;
+    return true;
+}
+
+// A draw of the game's shadow scene: recorded with its cascade, never drawn.
+static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                             UINT numVerts, UINT start, UINT count)
+{
+    LightSpace& s = g_ls[g_lightSpace - 1];
+    ++s.calls;
+    if (!g_capturing || s.bad || !count)
+        return;
+    if (prim != D3DPT_TRIANGLELIST && prim != D3DPT_TRIANGLESTRIP && prim != D3DPT_TRIANGLEFAN)
+        return;
+    if (g_curLayout != kLayoutT) { ++s.otherLayout; return; }
+    const float* proj = g_capRunF[kLayoutBase[kLayoutT]];
+    if (!s.seen) {
+        memcpy(s.upload, proj, sizeof(s.upload));
+        s.seen = true;
+        s.ok = ValidateLightSpace(s);
+        if (!s.ok) { s.bad = true; return; }
+    } else if (memcmp(s.upload, proj, sizeof(s.upload)) != 0) {
+        ++s.otherProj;
+        return;
+    }
+    if (AppendDraw(d, indexed, prim, base, minIndex, numVerts, start, count, kLayoutT, (BYTE)g_lightSpace)) {
+        ++s.draws;
+        if (((const DrawRec*)(g_cap + g_capLen - sizeof(DrawRec)))->tex) ++s.alpha;
+    }
 }
 
 // --- the device hooks
@@ -703,6 +867,10 @@ static HRESULT __stdcall SetDSHook(IDirect3DDevice9* d, IDirect3DSurface9* s)
 
 static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, UINT start, UINT count)
 {
+    if (g_lightSpace) {                // the game's shadow scene: recorded, not drawn
+        CaptureLightDraw(d, false, p, 0, 0, 0, start, count);
+        return D3D_OK;
+    }
     if (g_capturing && !g_inPass)
         CaptureDraw(d, false, p, 0, 0, 0, start, count);
     return g_realDrawPrim(d, p, start, count);
@@ -711,6 +879,10 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
 static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, INT base, UINT minIndex,
                                      UINT numVerts, UINT start, UINT count)
 {
+    if (g_lightSpace) {
+        CaptureLightDraw(d, true, p, base, minIndex, numVerts, start, count);
+        return D3D_OK;
+    }
     if (g_capturing && !g_inPass)
         CaptureDraw(d, true, p, base, minIndex, numVerts, start, count);
     return g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
@@ -795,9 +967,17 @@ static void HookShadowDevice(IDirect3DDevice9* dev)
 // --- the light: cascades fitted to the view, snapped to the texel grid
 struct Cascade {
     float m[16];            // view -> light clip (row vectors; x, y -1..1, z 0..1)
+    double w[16];           // world -> light clip (the game's shadow scene draws in world terms)
     float rowU[4], rowV[4], rowD[4];   // view -> atlas texel u, v and depth
     float texelYards, biasDepth, radius;
+    float centerW[3];       // the sphere's centre in the world
 };
+
+// Last frame's cascades: what the game's shadow scene is asked to cull for (it
+// runs before the frame's camera is final).
+static bool  g_prevCasOk = false;
+static int   g_prevCasCount = 0;
+static float g_prevCenter[2][3], g_prevRad[2], g_prevCam[3], g_prevTravel[3];
 
 static bool BuildCascades(const FrameInputs& in, Cascade* cas, int count, float& split, float& distance)
 {
@@ -858,6 +1038,20 @@ static bool BuildCascades(const FrameInputs& in, Cascade* cas, int count, float&
         m[13] = (float)((T[1] - lc[1]) / rad);
         m[14] = (float)((T[2] - zmin) / zr);
         m[15] = 1;
+        double* w = cas[c].w;
+        for (int j = 0; j < 3; ++j) {
+            w[j * 4 + 0] = axes[0][j] / rad;
+            w[j * 4 + 1] = axes[1][j] / rad;
+            w[j * 4 + 2] = axes[2][j] / zr;
+            w[j * 4 + 3] = 0;
+        }
+        w[12] = -lc[0] / rad;
+        w[13] = -lc[1] / rad;
+        w[14] = -zmin / zr;
+        w[15] = 1;
+        for (int k = 0; k < 3; ++k)
+            cas[c].centerW[k] = (float)(ctr[0] * vw[0 * 4 + k] + ctr[1] * vw[1 * 4 + k] + ctr[2] * vw[2 * 4 + k] +
+                                        vw[12 + k]);
         double hs = 0.5 * g_smSize, lo = (double)c * g_smSize;
         for (int j = 0; j < 4; ++j) {
             cas[c].rowU[j] = (float)(m[j * 4 + 0] * hs + (j == 3 ? hs + lo : 0));
@@ -943,8 +1137,26 @@ static bool RenderShadowMap(IDirect3DDevice9* dev, const FrameInputs& in, const 
             layoutOk[L] = ProjectionSigns(L, in.proj, sign[L]);
             if (!layoutOk[L]) g_layoutBad[L] = true;
         }
-    if (!layoutOk[1] && !layoutOk[2])
+    bool light = LightCastersCover();
+    if (!layoutOk[1] && !layoutOk[2] && !light)
         return false;
+    // the game's shadow scene, cascade c: its view -> world -> this cascade's light clip
+    float lightRegs[2][4][4] = {};
+    bool lightOk[2] = { false, false };
+    for (int c = 0; c < count && light; ++c) {
+        const LightSpace& s = g_ls[c];
+        if (!s.ok) continue;
+        double lm[16];
+        for (int i = 0; i < 4; ++i)
+            for (int k = 0; k < 4; ++k) {
+                double v = 0;
+                for (int j = 0; j < 4; ++j) v += (double)s.toWorld[i * 4 + j] * cas[c].w[j * 4 + k];
+                lm[i * 4 + k] = v;
+            }
+        for (int i = 0; i < 4; ++i)
+            for (int k = 0; k < 4; ++k) lightRegs[c][i][k] = (float)lm[k * 4 + i];   // T: columns
+        lightOk[c] = true;
+    }
     if (!EnsureShadowMap(dev, (UINT)(g_smSize * count), (UINT)g_smSize))
         return false;
 
@@ -1014,15 +1226,21 @@ static bool RenderShadowMap(IDirect3DDevice9* dev, const FrameInputs& in, const 
             } else {
                 const DrawRec& r = *(const DrawRec*)(g_cap + pos);
                 pos += sizeof(DrawRec);
-                if (!layoutOk[r.layout])
-                    continue;
+                const float* projRegs;
+                if (r.space) {
+                    if (r.space != c + 1 || !lightOk[c]) continue;
+                    projRegs = &lightRegs[c][0][0];
+                } else {
+                    if (!layoutOk[r.layout] || (light && r.layout == kLayoutT)) continue;
+                    projRegs = &regs[c][r.layout][0][0];
+                }
                 g_realSetVS(dev, r.vs);
                 dev->SetVertexDeclaration(r.decl);
                 for (UINT s = 0; s < 4; ++s)
                     dev->SetStreamSource(s, r.vb[s], r.offset[s], r.stride[s]);
                 if (r.indexed) dev->SetIndices(r.ib);
                 g_realSetConstF(dev, 2, cur[2], 6);   // what the other layout's matrix overwrote
-                g_realSetConstF(dev, kLayoutBase[r.layout], &regs[c][r.layout][0][0], 4);
+                g_realSetConstF(dev, kLayoutBase[r.layout], projRegs, 4);
                 IDirect3DPixelShader9* want = r.tex ? g_psSmAlpha : g_psSmSolid;
                 if (want != ps) { dev->SetPixelShader(want); ps = want; }
                 if (r.tex) {
@@ -1034,7 +1252,7 @@ static bool RenderShadowMap(IDirect3DDevice9* dev, const FrameInputs& in, const 
                     g_realDrawIdx(dev, (D3DPRIMITIVETYPE)r.prim, r.base, r.minIndex, r.numVerts, r.start, r.count);
                 else
                     g_realDrawPrim(dev, (D3DPRIMITIVETYPE)r.prim, r.start, r.count);
-                if (c == 0) ++g_lastReplayDraws;
+                ++g_lastReplayDraws;
             }
         }
     }
@@ -1062,6 +1280,175 @@ static void StockShadows(bool ours)
         g_stockOk = false;
         Log("switching the client's shadow maps faulted; they are left alone");
     }
+}
+
+// --- casters from the sun's side: the game's own shadow scene
+// The client culls its world for the camera, so the frame's own draws miss
+// every caster off screen (a building behind you, an arch above the view): its
+// shadow would come and go as the camera turns. The client's shadow-map code
+// (0x875F80, idle at level 0) has a scene of its own that culls models,
+// doodads, units and buildings for an orthographic box seen from the sun. Once
+// a frame, where the client would update its shadow maps (0x79AC21, in the
+// world update, before the frame is drawn), we run that scene's player-map
+// sequence for each cascade with our box: init (0x8753F0), setup (0x7BAFD0:
+// lookAt from 2000 yd up the light, ortho 1..4000), frustum (0x983990), cull
+// (0x7BD200, every caster kind: 0xD), render (0x7BBC50). Its draws come through
+// our device hooks while g_lightSpace is set: recorded with their cascade and
+// skipped, so nothing reaches the screen; its clears (0x7BC1AA, 0x7BBC96) are
+// swallowed. The replay draws them with view -> world -> our cascade, where the
+// camera's own model draws went before. Terrain still comes from the camera.
+static const DWORD kSiteSunShadows  = 0x0079AC21;   // call 0x7BB570 (the client's shadow update)
+static const DWORD kSunShadows      = 0x007BB570;
+static const BYTE  kSunShadowsSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24, 0xA1, 0xA8, 0x04, 0xCE };
+static const DWORD kSiteShClear     = 0x007BC1AA;   // call 0x6813B0: gx clear (3, white) before the casters
+static const DWORD kGxClear         = 0x006813B0;
+static const BYTE  kGxClearSig[]    = { 0x55, 0x8B, 0xEC, 0x8B, 0x55, 0x0C, 0x8B, 0x0D, 0x88, 0xDF };
+static const DWORD kSiteShEmpty     = 0x007BBC96;   // call 0x7BB830: clear the map, nothing to cast
+static const DWORD kShEmpty         = 0x007BB830;
+static const BYTE  kShEmptySig[]    = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x1C, 0x8B, 0x0D, 0x88, 0xDF };
+static const DWORD kShCtxInit       = 0x008753F0;   // thiscall(ctx)
+static const BYTE  kShCtxInitSig[]  = { 0xD9, 0xEE, 0x53, 0x56, 0x8B, 0xF1, 0xD9, 0x56, 0x24, 0x57 };
+static const DWORD kShFrustum       = 0x00983990;   // thiscall(view, planes out), ret 4
+static const BYTE  kShFrustumSig[]  = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x18, 0x6A, 0x08 };
+static const DWORD kGxGetTarget     = 0x00682D50;   // thiscall(gx, index, &target), ret 8
+static const BYTE  kGxGetTargetSig[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x8B, 0x55, 0x0C };
+// the scene's callbacks, registered by 0x7BD3A0
+#define kShSetupFn   (*(const DWORD*)0x00D4315C)
+#define kShCullFn    (*(const DWORD*)0x00D43160)
+#define kShRenderFn  (*(const DWORD*)0x00D43164)
+static const DWORD kShSetupExpect = 0x007BAFD0, kShCullExpect = 0x007BD200, kShRenderExpect = 0x007BBC50;
+#define kShLightDir  ((float*)0x00D43180)           // the way the light travels (setup reads it)
+// the scene's context (0xB8C bytes on 0x875F80's stack), per view i
+static const DWORD kCtx_Size = 0xB8C, kCtx_Flags = 0x0, kCtx_Planes = 0x24, kCtx_View = 0x6C,
+                   kCtx_ViewStride = 0xF4, kCtx_Center = 0x930, kCtx_Box = 0x964, kCtx_Rect = 0x994,
+                   kCtx_Proj = 0x9C4, kCtx_Last = 0xA84, kCtx_Combined = 0xA88;
+static const DWORD kShAllCasters = 0xD;             // units | doodads | static doodads, + map objects
+
+typedef void (__fastcall* ShCtxInit_t)(void* ctx, void* unused);
+typedef void (__fastcall* ShFrustum_t)(void* view, void* unused, void* planes);
+typedef void (__fastcall* GxGetTarget_t)(void* gx, void* unused, int index, void** out);
+typedef int  (__cdecl*    ShSetup_t)(void* view, void* proj, const float* up, void* ctx, int index);
+typedef int  (__cdecl*    ShCull_t)(void* ctx, int stagger);
+typedef int  (__cdecl*    ShRender_t)(void* ctx, int index, void* target, void* target2, const float* up);
+typedef void (__cdecl*    GxClear_t)(int flags, int color);
+typedef void (__cdecl*    ShEmpty_t)(void* target, void* target2, const float* rect);
+
+static bool g_shOk = false;                         // the scene's code checked and hooked
+static __declspec(align(16)) BYTE g_shCtx[0xC00];
+static float g_shUp[16] = { 1, 0, 0 };
+static bool  g_saidShCallbacks = false;
+
+static void __cdecl ShClearStub(int flags, int color)
+{
+    if (g_lightSpace) { ++g_lsClears; return; }
+    ((GxClear_t)kGxClear)(flags, color);
+}
+
+static void __cdecl ShEmptyStub(void* target, void* target2, const float* rect)
+{
+    if (g_lightSpace) { ++g_lsClears; return; }
+    ((ShEmpty_t)kShEmpty)(target, target2, rect);
+}
+
+static void LightSpaceBegin(int i, const float* center, float extent, const float* cam)
+{
+    LightSpace& s = g_ls[i];
+    memset(&s, 0, sizeof(s));
+    memcpy(s.center, center, sizeof(s.center));
+    memcpy(s.cam, cam, sizeof(s.cam));
+    s.extent = extent;
+    g_lightSpace = i + 1;
+}
+
+static void LightSpaceEnd()
+{
+    g_lightSpace = 0;
+}
+
+static bool ReadGxNow(float* view, float* proj)
+{
+    BYTE* gx = kGxDevice;
+    if (!gx) return false;
+    DWORD index = *(DWORD*)(gx + kGx_ViewIndex);
+    if (index >= kGx_ViewDepth) return false;
+    memcpy(view, gx + kGx_ViewBase + index * kGx_ViewStride, 64);
+    memcpy(proj, gx + kGx_Projection, 64);
+    return Finite(view, 16) && Finite(proj, 16);
+}
+
+static void LightWindow()
+{
+    g_lsDone = false;
+    if (!g_shOk || !g_capturing || g_inPass || !g_prevCasOk || !g_active || !g_smEnabled || g_failed)
+        return;
+    if (kShSetupFn != kShSetupExpect || kShCullFn != kShCullExpect || kShRenderFn != kShRenderExpect) {
+        if (!g_saidShCallbacks)
+            Log("game shadow scene: its callbacks are 0x%08lX 0x%08lX 0x%08lX, not the stock ones; casters come "
+                "from the camera only", kShSetupFn, kShCullFn, kShRenderFn);
+        g_saidShCallbacks = true;
+        return;
+    }
+    BYTE* gx = kGxDevice;
+    if (!gx || !Finite(kCameraPos, 3))
+        return;
+    float saved[3];
+    memcpy(saved, kShLightDir, sizeof(saved));
+    __try {
+        void* target = NULL;
+        ((GxGetTarget_t)kGxGetTarget)(gx, NULL, 0, &target);
+        if (!target)
+            return;
+        BYTE* ctx = g_shCtx;
+        memset(ctx, 0, sizeof(g_shCtx));
+        ((ShCtxInit_t)kShCtxInit)(ctx, NULL);
+        memcpy(kShLightDir, g_prevTravel, sizeof(g_prevTravel));
+        float cam[3] = { kCameraPos[0], kCameraPos[1], kCameraPos[2] };
+        float d[3] = { cam[0] - g_prevCam[0], cam[1] - g_prevCam[1], cam[2] - g_prevCam[2] };
+        float moved = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        int n = g_prevCasCount;
+        float center[2][3], extent[2];
+        for (int i = 0; i < n; ++i) {
+            // our square tile turns about the light against the game's: its half
+            // width must cover the circle round our corners, and last frame's lag
+            for (int k = 0; k < 3; ++k) center[i][k] = g_prevCenter[i][k] + d[k];
+            extent[i] = g_prevRad[i] * 1.5f + 3.0f + moved;
+            float* c = (float*)(ctx + kCtx_Center + 12 * i);
+            c[0] = center[i][0]; c[1] = center[i][1]; c[2] = center[i][2];
+            float* box = (float*)(ctx + kCtx_Box + 16 * i);
+            box[0] = -extent[i]; box[1] = extent[i]; box[2] = -extent[i]; box[3] = extent[i];
+            float* rect = (float*)(ctx + kCtx_Rect + 16 * i);
+            rect[0] = 0; rect[1] = 1; rect[2] = 0; rect[3] = 1;
+            g_shUp[0] = 1; g_shUp[1] = 0; g_shUp[2] = 0;
+            ((ShSetup_t)kShSetupFn)(ctx + kCtx_View + kCtx_ViewStride * i, ctx + kCtx_Proj + 64 * i, g_shUp, ctx, i);
+            ((ShFrustum_t)kShFrustum)(ctx + kCtx_View + kCtx_ViewStride * i, NULL, ctx + kCtx_Planes + 24 * i);
+            *(DWORD*)(ctx + kCtx_Flags + 4 * i) = kShAllCasters;
+        }
+        *(int*)(ctx + kCtx_Last) = n - 1;
+        *(int*)(ctx + kCtx_Combined) = 0;
+        ((ShCull_t)kShCullFn)(ctx, 0);
+        for (int i = 0; i < n; ++i) {
+            g_shUp[0] = 1; g_shUp[1] = 0; g_shUp[2] = 0;
+            LightSpaceBegin(i, center[i], extent[i], cam);
+            ((ShRender_t)kShRenderFn)(ctx, i, target, NULL, g_shUp);
+            LightSpaceEnd();
+        }
+        g_lsDone = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LightSpaceEnd();
+        g_lsDone = false;
+        g_shOk = false;
+        Log("fault 0x%08lX in the game's shadow scene: casters come from the camera only for this session",
+            GetExceptionCode());
+    }
+    memcpy(kShLightDir, saved, sizeof(saved));
+}
+
+// Replaces `call 0x7BB570` at 0x79AC21 (no arguments, cdecl): the client's own
+// shadow update first (idle at level 0 but for its light direction), then ours.
+static void __cdecl SunShadowsHook()
+{
+    ((void(__cdecl*)())kSunShadows)();
+    LightWindow();
 }
 
 static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
@@ -1358,11 +1745,24 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     float split = 0, distance = 0;
     LARGE_INTEGER t0, t1, freq;
     QueryPerformanceCounter(&t0);
-    bool map = g_smEnabled && g_smHooked && g_capDraws > 0 && in.shadowW > 0 &&
-               BuildCascades(in, cas, cascades, split, distance) && RenderShadowMap(dev, in, cas, cascades);
+    bool fitted = g_smEnabled && g_smHooked && in.shadowW > 0 && BuildCascades(in, cas, cascades, split, distance);
+    bool map = fitted && g_capDraws > 0 && RenderShadowMap(dev, in, cas, cascades);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
-    if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
+    // next frame's request to the game's shadow scene
+    g_prevCasOk = fitted;
+    if (fitted) {
+        g_prevCasCount = cascades;
+        for (int i = 0; i < cascades; ++i) {
+            memcpy(g_prevCenter[i], cas[i].centerW, sizeof(g_prevCenter[i]));
+            g_prevRad[i] = cas[i].radius;
+        }
+        for (int k = 0; k < 3; ++k) {
+            g_prevCam[k] = in.viewToWorld[12 + k];
+            g_prevTravel[k] = -in.sunW[k];
+        }
+    }
+    if (g_logLeft > 0 || (g_frameNo % 3600) == 0) {
         Log("frame %lu: shadow map %s: %u draws recorded (%u model/building, %u terrain; %u other projection, "
             "%u FVF), %u replayed in %.2f ms CPU, log %lu KB%s; cascades %.1f / %.1f yd radius, split %.0f, "
             "distance %.0f; shaders seen %u/%u/%u (none/model/terrain)",
@@ -1371,6 +1771,13 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
             (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart, (unsigned long)(g_capLen >> 10),
             g_capOverflow ? " (overflowed)" : "", cas[0].radius, cas[1].radius, split, distance,
             g_vsClassified[0], g_vsClassified[1], g_vsClassified[2]);
+        Log("frame %lu: casters from the sun's side %s: cascade 0 %u of %u draws (%u alpha-tested, %u other "
+            "shader, %u other projection)%s, cascade 1 %u of %u (%u, %u, %u)%s; %u clears swallowed",
+            g_frameNo, !g_shOk ? "unavailable" : LightCastersCover() ? "in use" : "not this frame (camera's own)",
+            g_ls[0].draws, g_ls[0].calls, g_ls[0].alpha, g_ls[0].otherLayout, g_ls[0].otherProj,
+            g_ls[0].bad ? " REFUSED" : "", g_ls[1].draws, g_ls[1].calls, g_ls[1].alpha, g_ls[1].otherLayout,
+            g_ls[1].otherProj, g_ls[1].bad ? " REFUSED" : "", g_lsClears);
+    }
 
     const float c[20][4] = {
         { (float)dd.Width, (float)dd.Height, 1.0f / dd.Width, 1.0f / dd.Height },
@@ -1674,6 +2081,21 @@ void Lighting_Install()
                Sig(kCVarLookup, kCVarLookupSig, sizeof(kCVarLookupSig), "CVar lookup");
     g_stockOk = Sig(kSetShadowQuality, kSetShadowQualitySig, sizeof(kSetShadowQualitySig),
                     "shadow quality setter");
+    // the game's shadow scene (casters from the sun's side); without it the
+    // camera's own draws are the casters
+    g_shOk = Sig(kSunShadows, kSunShadowsSig, sizeof(kSunShadowsSig), "shadow update") &&
+             Sig(kGxClear, kGxClearSig, sizeof(kGxClearSig), "gx clear") &&
+             Sig(kShEmpty, kShEmptySig, sizeof(kShEmptySig), "shadow map clear") &&
+             Sig(kShCtxInit, kShCtxInitSig, sizeof(kShCtxInitSig), "shadow scene init") &&
+             Sig(kShFrustum, kShFrustumSig, sizeof(kShFrustumSig), "frustum from view") &&
+             Sig(kGxGetTarget, kGxGetTargetSig, sizeof(kGxGetTargetSig), "gx render target") &&
+             CallTargets(kSiteSunShadows, kSunShadows) && CallTargets(kSiteShClear, kGxClear) &&
+             CallTargets(kSiteShEmpty, kShEmpty);
+    if (g_shOk)
+        g_shOk = WriteCall(kSiteShClear, (void*)&ShClearStub) && WriteCall(kSiteShEmpty, (void*)&ShEmptyStub) &&
+                 WriteCall(kSiteSunShadows, (void*)&SunShadowsHook);
+    if (!g_shOk)
+        Log("the game's shadow scene is not hooked: casters come from the camera's own draws");
     Log("installed (graphics %s): resolution %.2f, AO %.2f x %.2f yd (%d samples), shadow %.2f x %.1f yd "
         "(%d steps, %.1f yd thick), debug %d; switch = %s",
         g_active ? "on" : "off", g_resolution, g_aoStrength, g_aoRadius, g_aoSamples, g_shStrength, g_shLength,

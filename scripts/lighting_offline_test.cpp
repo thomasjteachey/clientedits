@@ -19,6 +19,12 @@
 //   ground in the box shadow, beyond the contact reach -> shadow map (each cascade)
 //   ground beside that shadow               -> lit
 //   the box face toward the camera (faces away from the sun) -> no shadow
+// Then the casters from the sun's side: a box floating above the view (the
+// client culls it for the camera, so it is not among the frame's draws) drawn
+// only by a stand-in for the game's shadow scene, once per cascade, in that
+// scene's light space (one absolute, one camera-relative with a flipped z axis):
+//   its shadow on the ground in view       -> absent without the scene, there with it
+//   the near box's shadow                  -> still there (from the scene's draws now)
 //
 // Build + run: scripts\lighting_offline_test.bat
 #include "../src/lighting.cpp"
@@ -42,6 +48,13 @@ static Vec Cross(Vec a, Vec b) { Vec r = { a.y * b.z - a.z * b.y, a.z * b.x - a.
 static Vec Norm(Vec a) { float l = sqrtf(Dot(a, a)); Vec r = { a.x / l, a.y / l, a.z / l }; return r; }
 
 static float g_view[16], g_proj[16];
+static float g_testLightView[16], g_testLightProj[16];   // what the CGxDevice would hold
+static bool TestReadGx(float* view, float* proj)
+{
+    memcpy(view, g_testLightView, 64);
+    memcpy(proj, g_testLightProj, 64);
+    return true;
+}
 static Vec g_cam;
 
 static void BuildCamera()
@@ -198,22 +211,28 @@ int main()
     Check("terrain-style shader classified (projection in c4..c7)", ts && ts->layout == kLayoutR, ts ? (float)ts->layout : -1.0f);
 
     // ground (terrain shader), the near box and the far box (model shader)
-    float tris[30 * 3][4];
+    float tris[64 * 3][4];
     int n = 0;
     auto quad = [&](Vec a, Vec b, Vec c, Vec d) {
         Vec q[6] = { a, b, c, a, c, d };
         for (int i = 0; i < 6; ++i) { tris[n][0] = q[i].x; tris[n][1] = q[i].y; tris[n][2] = q[i].z; tris[n][3] = 1; ++n; }
     };
-    auto box = [&](float x0, float x1, float y0, float y1, float z1) {
-        quad(Vec{ x0, y0, 0 }, Vec{ x0, y1, 0 }, Vec{ x0, y1, z1 }, Vec{ x0, y0, z1 });   // front (toward camera)
-        quad(Vec{ x1, y0, 0 }, Vec{ x1, y1, 0 }, Vec{ x1, y1, z1 }, Vec{ x1, y0, z1 });
-        quad(Vec{ x0, y0, 0 }, Vec{ x1, y0, 0 }, Vec{ x1, y0, z1 }, Vec{ x0, y0, z1 });
-        quad(Vec{ x0, y1, 0 }, Vec{ x1, y1, 0 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
+    auto box = [&](float x0, float x1, float y0, float y1, float z1, float z0 = 0) {
+        quad(Vec{ x0, y0, z0 }, Vec{ x0, y1, z0 }, Vec{ x0, y1, z1 }, Vec{ x0, y0, z1 });   // front (toward camera)
+        quad(Vec{ x1, y0, z0 }, Vec{ x1, y1, z0 }, Vec{ x1, y1, z1 }, Vec{ x1, y0, z1 });
+        quad(Vec{ x0, y0, z0 }, Vec{ x1, y0, z0 }, Vec{ x1, y0, z1 }, Vec{ x0, y0, z1 });
+        quad(Vec{ x0, y1, z0 }, Vec{ x1, y1, z0 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
         quad(Vec{ x0, y0, z1 }, Vec{ x1, y0, z1 }, Vec{ x1, y1, z1 }, Vec{ x0, y1, z1 });
+        if (z0 > 0) quad(Vec{ x0, y0, z0 }, Vec{ x1, y0, z0 }, Vec{ x1, y1, z0 }, Vec{ x0, y1, z0 });
     };
     quad(Vec{ -50, -80, 0 }, Vec{ 250, -80, 0 }, Vec{ 250, 80, 0 }, Vec{ -50, 80, 0 });
     int groundVerts = n;
     box(9, 11, -1, 1, 4);
+    int nearBoxVerts = n - groundVerts;
+    // floating above the view (44 deg up; the view's top edge is 25 deg up): its
+    // shadow falls on x 11.5..16, y 5..7, in view
+    box(39, 41, 5, 7, 44, 40);
+    int floatVerts = n - groundVerts - nearBoxVerts;
     IDirect3DVertexBuffer9* vb = NULL;
     dev->CreateVertexBuffer(n * 16, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb, NULL);
     void* mem = NULL;
@@ -261,7 +280,62 @@ int main()
     // draws it, after Present arms the recording), then our passes.
     IDirect3DSurface9* low = NULL;
     IDirect3DSurface9* out = NULL;
-    auto frame = [&](float split, int debug) -> bool {
+    // A stand-in for the game's shadow scene (LightWindow in the client): for each
+    // cascade, the box we asked for seen from 2000 yd up the light (lookAt, up =
+    // x, GL ortho 1..4000), drawn through the hooked device like the client's
+    // shadow shader (c2..c5 / c31..c33). Cascade 1's world is camera-relative to
+    // a far-off "camera" and its view z is flipped in the shader, as a check that
+    // both are worked out.
+    g_lsReadGx = TestReadGx;
+    unsigned lsDraws[2] = {}, lsT = 0, lsClears = 0;
+    bool lsOk[2] = {};
+    auto sunSide = [&]() {
+        const float fakeCam[3] = { 500.0f, -300.0f, 20.0f };
+        Vec travel = { -sunW.x, -sunW.y, -sunW.z };
+        for (int i = 0; i < g_prevCasCount; ++i) {
+            bool rel = i == 1;
+            float off[3] = { rel ? fakeCam[0] : 0.0f, rel ? fakeCam[1] : 0.0f, rel ? fakeCam[2] : 0.0f };
+            float s[3] = { 1, 1, rel ? -1.0f : 1.0f };
+            float e = g_prevRad[i] * 1.5f + 3.0f;
+            Vec ctr = { g_prevCenter[i][0] - off[0], g_prevCenter[i][1] - off[1], g_prevCenter[i][2] - off[2] };
+            Vec eye = { ctr.x - travel.x * 2000, ctr.y - travel.y * 2000, ctr.z - travel.z * 2000 };
+            Vec zA = Norm(Sub(eye, ctr)), xA = Norm(Cross(Vec{ 1, 0, 0 }, zA)), yA = Cross(zA, xA);
+            float V[16] = { xA.x, yA.x, zA.x, 0,  xA.y, yA.y, zA.y, 0,  xA.z, yA.z, zA.z, 0,
+                            -Dot(xA, eye), -Dot(yA, eye), -Dot(zA, eye), 1 };
+            float nn = 1, ff = 4000;
+            float P[16] = { 1 / e, 0, 0, 0,  0, 1 / e, 0, 0,  0, 0, -2 / (ff - nn), 0,  0, 0, -(ff + nn) / (ff - nn), 1 };
+            memcpy(g_testLightView, V, 64);
+            memcpy(g_testLightProj, P, 64);
+            float pdL[16];
+            memcpy(pdL, P, 64);
+            for (int r = 0; r < 4; ++r) pdL[r * 4 + 2] = 0.5f * (P[r * 4 + 2] + P[r * 4 + 3]);
+            // modelview = translate(-off) . V . D, projection = D . pd (D = the axis signs)
+            float MV[16];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) {
+                    float v = V[r * 4 + c];
+                    if (r == 3) v += -off[0] * V[c] - off[1] * V[4 + c] - off[2] * V[8 + c];
+                    MV[r * 4 + c] = v * (c < 3 ? s[c] : 1.0f);
+                }
+            float regsL[4][4], mvL[3][4];
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r) regsL[c][r] = pdL[r * 4 + c] * (r < 3 ? s[r] : 1.0f);
+            for (int c = 0; c < 3; ++c)
+                for (int r = 0; r < 4; ++r) mvL[c][r] = MV[r * 4 + c];
+            float ctrW[3] = { g_prevCenter[i][0], g_prevCenter[i][1], g_prevCenter[i][2] };
+            LightSpaceBegin(i, ctrW, e, fakeCam);
+            dev->SetVertexShader(modelVs);
+            dev->SetVertexShaderConstantF(2, &regsL[0][0], 4);
+            dev->SetVertexShaderConstantF(31, &mvL[0][0], 3);
+            ShClearStub(3, -1);                  // the scene's clear: swallowed (never reaches the gx)
+            dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, nearBoxVerts / 3);
+            dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts + nearBoxVerts, floatVerts / 3);
+            LightSpaceEnd();
+        }
+        g_lsDone = true;
+    };
+
+    auto frame = [&](float split, int debug, bool withScene = false) -> bool {
         if (low) { low->Release(); low = NULL; }
         if (out) { out->Release(); out = NULL; }
         g_smSplit = split;
@@ -271,6 +345,7 @@ int main()
         dev->SetDepthStencilSurface(depth);
         ArmCapture(dev);
         dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFF, 1.0f, 0);
+        if (withScene) sunSide();
         dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
@@ -289,15 +364,19 @@ int main()
         dev->SetVertexShader(modelVs);
         dev->SetVertexShaderConstantF(2, &modelRegs[0][0], 4);
         dev->SetVertexShaderConstantF(31, &mvCols[0][0], 3);
-        dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, 10);
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, nearBoxVerts / 3);
         dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
         unsigned recorded = g_capDraws;
+        lsDraws[0] = g_ls[0].draws; lsDraws[1] = g_ls[1].draws;
+        lsOk[0] = g_ls[0].ok; lsOk[1] = g_ls[1].ok;
+        lsT = g_capByLayout[kLayoutT];
+        lsClears = g_lsClears;
         g_logLeft = 1;
         bool ok = RenderLighting(dev, depth, depthTex, dd, scene, in);
         dev->EndScene();
         low = Readback(dev, g_lowSurf, g_lowW, g_lowH);
         out = Readback(dev, scene, W, H);
-        return ok && recorded == 2;
+        return ok && recorded == (withScene ? 1u + lsDraws[0] + lsDraws[1] : 2u);
     };
 
     float scale = 0;
@@ -313,7 +392,7 @@ int main()
 
     Check("frame 1: two draws recorded, passes ran", frame(25.0f, 0), (float)g_lastReplayDraws);
     scale = (float)g_lowW / W;
-    Check("both draws replayed into the shadow map", g_lastReplayDraws == 2, (float)g_lastReplayDraws);
+    Check("both draws replayed into both cascades", g_lastReplayDraws == 4, (float)g_lastReplayDraws);
     Check("both projections accepted", !g_layoutBad[kLayoutT] && !g_layoutBad[kLayoutR],
           (float)((g_layoutBad[kLayoutT] ? 1 : 0) + (g_layoutBad[kLayoutR] ? 2 : 0)));
     printf("Lighting offline test (%ux%u, pass 1 at %ux%u; shadow map %ux%u, %d cascades, split %.0f)\n", W, H,
@@ -343,6 +422,8 @@ int main()
     Check("beside the box shadow: lit", comp > 0.95f, comp);
     at("box face toward the camera", Vec{ 9, 0.3f, 3 }, ao, ct, comp);
     Check("box front faces away from the sun: no shadow", ct > 0.99f && comp > 0.9f, comp);
+    at("under the floating box (camera only)", Vec{ 14, 6, 0 }, ao, ct, comp);
+    Check("floating box, camera's draws only: no shadow (the old gap)", comp > 0.95f, comp);
     SaveBmp(out, W, H, "composite.bmp");
     SaveBmp(low, g_lowW, g_lowH, "terms.bmp");
 
@@ -355,6 +436,40 @@ int main()
     at("open ground, far cascade", Vec{ 6, 4, 0 }, ao, ct, comp);
     Check("open ground, far cascade: lit (no acne)", comp > 0.95f, comp);
     SaveBmp(out, W, H, "composite_far.bmp");
+
+    // casters from the sun's side, near cascade then far
+    for (int pass = 0; pass < 2; ++pass) {
+        float split = pass ? 4.0f : 25.0f;
+        const char* cn = pass ? "far" : "near";
+        char what[96];
+        bool ran = frame(split, 0, true);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: passes ran", cn);
+        Check(what, ran, (float)g_lastReplayDraws);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: 2 + 2 scene draws recorded", cn);
+        Check(what, lsDraws[0] == 2 && lsDraws[1] == 2, (float)(lsDraws[0] * 10 + lsDraws[1]));
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: both light spaces understood", cn);
+        Check(what, lsOk[0] && lsOk[1], (float)((lsOk[0] ? 1 : 0) + (lsOk[1] ? 2 : 0)));
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: camera's model draws left out", cn);
+        Check(what, lsT == 0, (float)lsT);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: the scene's clears swallowed", cn);
+        Check(what, lsClears == 2, (float)lsClears);
+        at("under the floating box", Vec{ 14, 6, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: floating box casts", cn);
+        Check(what, comp < 0.8f, comp);
+        at("near box shadow", Vec{ 7.4f, 0.2f, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: near box shadow still there", cn);
+        Check(what, comp < 0.8f, comp);
+        at("beside the near box shadow", Vec{ 7.4f, 2.5f, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: beside it lit", cn);
+        Check(what, comp > 0.95f, comp);
+        at("open ground", Vec{ 6, 4, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: open ground lit (no acne)", cn);
+        Check(what, comp > 0.95f, comp);
+        at("open ground, far", Vec{ 45, -12, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: far open ground lit", cn);
+        Check(what, comp > 0.95f, comp);
+        if (!pass) SaveBmp(out, W, H, "composite_sunside.bmp");
+    }
 
     // for a look by eye: the AO term and the shadow-map visibility alone
     frame(25.0f, 1);
