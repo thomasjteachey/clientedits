@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "gamepad-options-tabs",
+  "stage": "/tmp/centmode/gamepadui/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGamePad.lua": "200ac72ffb9a669b7e4a6aaeb518ef74"
+  }
+}
