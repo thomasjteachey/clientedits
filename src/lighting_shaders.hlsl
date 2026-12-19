@@ -1,0 +1,241 @@
+// lighting_shaders.hlsl - screen-space ambient occlusion and sun contact
+// shadows for lighting.cpp. Compiled ahead of time by
+// scripts/build_lighting_shaders.bat into lighting_shaders.h (vs_3_0 / ps_3_0),
+// so the client needs no D3DX.
+//
+// Everything works in the client's VIEW space: x right, y up, z forward
+// (positive in front of the camera), rebuilt from the depth buffer with the
+// client's own GL-style projection (see lighting.cpp: cProj, cDepth).
+//
+// Pass 1 (PS_Occlusion) runs at Resolution x the depth buffer into a small
+// A8R8G8B8 target: R = ambient-occlusion multiplier, G = sun-shadow multiplier.
+// Pass 2 (PS_Composite) runs over the world viewport at full size, smooths the
+// small target with a depth-aware 4x4 filter, and the blend state multiplies the
+// scene by R * G (or, with Debug, writes the term as grey).
+
+sampler2D sDepth : register(s0);   // INTZ: the client's depth, 0..1, point
+sampler2D sTerms : register(s1);   // pass-1 output, point
+
+float4 cDepthSize  : register(c0);  // w, h, 1/w, 1/h of the depth buffer
+float4 cViewport   : register(c1);  // the world viewport: x, y, w, h (pixels)
+float4 cProj       : register(c2);  // ndc.x = vx/vz * p0 + p8, ndc.y = vy/vz * p5 + p9: (p0, p5, p8, p9)
+float4 cDepth      : register(c3);  // vz = B / (d - A): (A, B, far limit, low/full scale)
+float4 cSun        : register(c4);  // toward the sun in view space (xyz), shadow strength (w; 0 = none)
+float4 cRadii      : register(c5);  // AO radius, AO strength, shadow length, shadow thickness (yards)
+float4 cFades      : register(c6);  // AO fade start, end; shadow fade start, end (yards from the camera)
+float4 cLight      : register(c7);  // ambient luminance, direct luminance, debug mode, frame number
+float4 cLowSize    : register(c8);  // w, h, 1/w, 1/h of the pass-1 target
+float4 cCounts     : register(c9);  // AO samples, shadow steps, normal bias (yards), 0
+
+// ------------------------------------------------------------------ helpers
+
+float ViewZ(float d)
+{
+    return cDepth.y / (d - cDepth.x);
+}
+
+float DepthAt(float2 pixel)
+{
+    return tex2Dlod(sDepth, float4(pixel * cDepthSize.zw, 0, 0)).r;
+}
+
+float2 PixelToNdc(float2 pixel)
+{
+    return float2((pixel.x - cViewport.x) / cViewport.z * 2.0 - 1.0,
+                  1.0 - (pixel.y - cViewport.y) / cViewport.w * 2.0);
+}
+
+float2 NdcToPixel(float2 ndc)
+{
+    return float2((ndc.x * 0.5 + 0.5) * cViewport.z + cViewport.x,
+                  (0.5 - ndc.y * 0.5) * cViewport.w + cViewport.y);
+}
+
+float3 ViewAt(float2 pixel, float d)
+{
+    float z = ViewZ(d);
+    float2 ndc = PixelToNdc(pixel);
+    return float3((ndc.x - cProj.z) / cProj.x * z, (ndc.y - cProj.w) / cProj.y * z, z);
+}
+
+float2 ViewToPixel(float3 v)
+{
+    return NdcToPixel(float2(v.x / v.z * cProj.x + cProj.z, v.y / v.z * cProj.y + cProj.w));
+}
+
+bool InViewport(float2 pixel)
+{
+    return pixel.x >= cViewport.x && pixel.y >= cViewport.y &&
+           pixel.x < cViewport.x + cViewport.z && pixel.y < cViewport.y + cViewport.w;
+}
+
+bool IsSky(float d)
+{
+    float z = ViewZ(d);
+    return d >= 0.999999 || !(z > 0) || z > cDepth.z;
+}
+
+// Interleaved gradient noise (Jimenez 2014), stepped each frame so a still
+// picture does not show a fixed pattern.
+float Noise(float2 pixel)
+{
+    pixel += cLight.w * float2(5.588238, 5.588238);
+    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
+// The surface normal from the depth of the four neighbours, taking on each axis
+// the side nearer in depth, so edges do not smear into the background.
+// slope = how much view depth changes per pixel on this surface: a surface seen
+// at a grazing angle changes a lot, and the depth buffer, sampled at texel
+// centres, is off by up to about one pixel's worth - the bias must cover that or
+// flat ground occludes and shadows itself in bands.
+float3 NormalAt(float2 pixel, float3 p, out float slope)
+{
+    float3 l = ViewAt(pixel - float2(1, 0), DepthAt(pixel - float2(1, 0)));
+    float3 r = ViewAt(pixel + float2(1, 0), DepthAt(pixel + float2(1, 0)));
+    float3 u = ViewAt(pixel - float2(0, 1), DepthAt(pixel - float2(0, 1)));
+    float3 b = ViewAt(pixel + float2(0, 1), DepthAt(pixel + float2(0, 1)));
+    float3 dx = abs(r.z - p.z) < abs(p.z - l.z) ? r - p : p - l;
+    float3 dy = abs(b.z - p.z) < abs(p.z - u.z) ? b - p : p - u;
+    slope = max(abs(dx.z), abs(dy.z));
+    float3 n = normalize(cross(dx, dy));
+    return dot(n, p) > 0 ? -n : n;      // face the camera
+}
+
+// The full-size depth texel a small-target texel stands for. Its centre, not
+// (low + 0.5) / scale: at scale 0.5 that lands exactly on a boundary between two
+// depth texels, point sampling flips between them as the floats round, and the
+// position rebuilt from the "wrong" one drew lines across flat ground.
+float2 LowToFull(float2 lowTexel)
+{
+    return floor((lowTexel + 0.5) / cDepth.w) + 0.5;
+}
+
+// ------------------------------------------------------------------ shaders
+
+float4 VS(float4 pos : POSITION) : POSITION
+{
+    return pos;
+}
+
+float4 PS_Occlusion(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = LowToFull(vpos);
+    if (!InViewport(pixel))
+        return float4(1, 1, 1, 1);
+    float d = DepthAt(pixel);
+    if (IsSky(d))
+        return float4(1, 1, 1, 1);
+
+    float3 p = ViewAt(pixel, d);
+    float slope;
+    float3 n = NormalAt(pixel, p, slope);
+    // the sample's own pixel is up to ~half a pixel off on each axis, the depth
+    // it reads another half: about two pixels of slope, plus a little per yard
+    float surfaceBias = 0.02 + p.z * 0.001 + slope * 2.0;
+    float noise = Noise(vpos);
+
+    // --- ambient occlusion: a normal-oriented hemisphere of samples
+    float ao = 1;
+    float aoFade = 1 - smoothstep(cFades.x, cFades.y, p.z);
+    if (cRadii.y > 0 && aoFade > 0) {
+        float3 t = normalize(cross(n, abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0)));
+        float3 bt = cross(n, t);
+        float count = max(cCounts.x, 1);
+        float occluded = 0;
+        [loop] for (float i = 0; i < count; i += 1) {
+            float h = lerp(0.2, 1.0, (i + 0.5) / count);       // height along the normal
+            float ring = sqrt(saturate(1 - h * h));
+            float a = i * 2.3999632 + noise * 6.2831853;       // golden angle spiral
+            float s = frac(i * 0.618034 + noise);
+            s = lerp(0.15, 1.0, s * s);
+            float3 dir = (t * cos(a) + bt * sin(a)) * ring + n * h;
+            float3 q = p + dir * (cRadii.x * s);
+            if (q.z <= 0.05)
+                continue;
+            float2 qp = ViewToPixel(q);
+            if (!InViewport(qp))
+                continue;
+            float qd = DepthAt(qp);
+            if (IsSky(qd))
+                continue;
+            float sceneZ = ViewZ(qd);
+            if (sceneZ < q.z - surfaceBias)
+                occluded += smoothstep(0, 1, cRadii.x / abs(p.z - sceneZ));
+        }
+        ao = lerp(1, saturate(1 - occluded / count), cRadii.y * aoFade);
+    }
+
+    // --- sun contact shadow: march toward the sun through the depth buffer
+    float sun = 1;
+    float hit = 0;
+    float ndl = dot(n, cSun.xyz);
+    float shadowFade = 1 - smoothstep(cFades.z, cFades.w, p.z);
+    if (cSun.w > 0 && ndl > 0.02 && shadowFade > 0) {
+        float steps = max(cCounts.y, 1);
+        float3 stepVec = cSun.xyz * (cRadii.z / steps);
+        float3 start = p + n * (cCounts.z * (1 + p.z * 0.01));
+        // No value is assigned on a path that leaves the loop: a march written
+        // with `hit = ...; break;` lost the hit (offline test, 2026-12-19), so the
+        // loop only sets `done` and breaks at the top of the next step.
+        float done = 0;
+        [loop] for (float j = 0; j < steps; j += 1) {
+            if (done > 0)
+                break;
+            float3 q = start + stepVec * (j + noise);
+            float2 qp = ViewToPixel(q);
+            if (q.z <= 0.05 || !InViewport(qp)) {
+                done = 1;
+            } else {
+                float qd = DepthAt(qp);
+                float delta = q.z - ViewZ(qd);
+                if (!IsSky(qd) && delta > surfaceBias && delta < cRadii.w) {
+                    // fade a hit near the screen edge, where the caster may be cut off
+                    float2 edge = min(qp - cViewport.xy, cViewport.xy + cViewport.zw - qp) / (0.05 * cViewport.zw);
+                    hit = saturate(min(edge.x, edge.y));
+                    done = 1;
+                }
+            }
+        }
+        // In shadow the direct light goes and the ambient stays.
+        float lit = cLight.x + cLight.y * ndl;
+        float ratio = lit > 1e-4 ? cLight.x / lit : 1;
+        sun = lerp(1, ratio, cSun.w * hit * shadowFade);
+    }
+
+    // B, A: diagnostics only (N.L and the march hit), read by the offline test
+    return float4(ao, sun, saturate(ndl), hit);
+}
+
+float4 PS_Composite(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = vpos + 0.5;
+    float d = DepthAt(pixel);
+    if (IsSky(d))
+        return float4(1, 1, 1, 1);
+    float z = ViewZ(d);
+
+    // 4x4 small-target texels around this pixel, weighted by depth likeness
+    float2 lowPos = pixel * cDepth.w - 0.5;
+    float2 base = floor(lowPos) - 1;
+    float2 sum = 0;
+    float weight = 0;
+    float tolerance = z * 0.03 + 0.05;
+    [unroll] for (int y = 0; y < 4; ++y) {
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float2 texel = base + float2(x, y);
+            float2 tapPixel = LowToFull(texel);
+            float tapD = DepthAt(tapPixel);
+            float2 off = abs(texel - lowPos);
+            float w = saturate(1.5 - off.x * 0.5) * saturate(1.5 - off.y * 0.5);
+            w *= IsSky(tapD) ? 0 : exp(-abs(ViewZ(tapD) - z) / tolerance);
+            sum += tex2Dlod(sTerms, float4((texel + 0.5) * cLowSize.zw, 0, 0)).rg * w;
+            weight += w;
+        }
+    }
+    float2 terms = weight > 1e-4 ? sum / weight : float2(1, 1);
+
+    float debug = cLight.z;
+    float value = debug == 1 ? terms.r : debug == 2 ? terms.g : terms.r * terms.g;
+    return float4(value, value, value, 1);
+}

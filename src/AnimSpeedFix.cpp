@@ -56,6 +56,7 @@
 #include "skillshot.h"
 #include "portrait.h"
 #include "gamepad.h"
+#include "lighting.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
 #define DEFAULT_ATTACK_ANIMS "16,17,18,19,46,49,85,86,87,88,107,117,482"
@@ -581,6 +582,13 @@ static void Install(HMODULE self)
     // [GamePadBindings], ON; idle until a pad is connected.
     GamePad_LoadSettings(g_dir);
     GamePad_Install();
+
+    // Screen-space ambient occlusion + sun contact shadows, drawn between the
+    // solid world and the water; swaps the automatic depth buffer for a
+    // readable INTZ one at device creation (or reads Lumenveil's). Ctrl+F9
+    // toggles in game. [Lighting], OFF.
+    Lighting_LoadSettings(g_dir);
+    Lighting_Install();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
