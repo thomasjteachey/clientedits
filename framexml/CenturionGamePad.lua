@@ -73,6 +73,8 @@ local follow = MakeCheck("CenturionGamePadFollow", "gamepadFollowCamera",
 	"Character turns with the camera while moving", face, 16, -4);
 local invert = MakeCheck("CenturionGamePadInvert", "gamepadInvertY",
 	"Invert camera up and down", follow, -16, -4);
+local showHUD = MakeCheck("CenturionGamePadShowHUD", "gamepadHUD",
+	"Show the controller action bars", invert, 0, -4);
 
 local faceNote = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
 faceNote:SetPoint("LEFT", CenturionGamePadFaceText, "RIGHT", 8, 0);
@@ -118,7 +120,7 @@ local function MakeSlider(name, cvar, label, lo, hi, step, fmt, anchor, x, y)
 end
 
 local controlsHeader = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-controlsHeader:SetPoint("TOPLEFT", invert, "BOTTOMLEFT", 2, -14);
+controlsHeader:SetPoint("TOPLEFT", showHUD, "BOTTOMLEFT", 2, -14);
 controlsHeader:SetText("Sticks");
 
 local camera = MakeSlider("CenturionGamePadCamera", "gamepadCameraSpeed",
@@ -131,6 +133,8 @@ local leftDead = MakeSlider("CenturionGamePadLeftDead", "gamepadLeftDeadzone",
 	"Left stick dead zone", 0.05, 0.6, 0.01, "%.2f", controlsHeader, 228, -24);
 local rightDead = MakeSlider("CenturionGamePadRightDead", "gamepadRightDeadzone",
 	"Right stick dead zone", 0.05, 0.6, 0.01, "%.2f", leftDead, 0, -38);
+local hudScale = MakeSlider("CenturionGamePadHUDScale", "gamepadHUDScale",
+	"Action bar size", 0.5, 1.5, 0.05, "%.2f", rightDead, 0, -38);
 
 -- ------------------------------------------------------------ the layout
 local buttonsHeader = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
@@ -165,6 +169,7 @@ function panel.Refresh()
 	-- turning with the camera only applies when the stick does not steer
 	follow:SetUsable(present and on and not faceOn);
 	turn:SetUsable(present and on and faceOn);
+	hudScale:SetUsable(present and on and GamePad_Get("gamepadHUD") ~= "0");
 	if ( not present ) then
 		enable:SetChecked(false);
 		note:SetText("Needs the Centurion client tweaks (dinput8.dll), which this client is not running.");

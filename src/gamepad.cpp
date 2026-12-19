@@ -209,6 +209,16 @@ static const DefaultBind kDefaults[] = {
     { "RT+RS",        "TARGETSELF" },
     { "RT+START",     "TOGGLESPELLBOOK" },
     { "RT+BACK",      "TOGGLECHARACTER0" },
+
+    { "LT+RT+X",         "MULTIACTIONBAR3BUTTON1" },
+    { "LT+RT+B",         "MULTIACTIONBAR3BUTTON2" },
+    { "LT+RT+Y",         "MULTIACTIONBAR3BUTTON3" },
+    { "LT+RT+RB",        "MULTIACTIONBAR3BUTTON4" },
+    { "LT+RT+A",         "MULTIACTIONBAR3BUTTON5" },
+    { "LT+RT+DPADUP",    "MULTIACTIONBAR3BUTTON6" },
+    { "LT+RT+DPADRIGHT", "MULTIACTIONBAR3BUTTON7" },
+    { "LT+RT+DPADDOWN",  "MULTIACTIONBAR3BUTTON8" },
+    { "LT+RT+DPADLEFT",  "MULTIACTIONBAR3BUTTON9" },
 };
 
 // ------------------------------------------------------------------ settings
@@ -225,6 +235,8 @@ static int   g_faceMovement = 1;       // the character turns to the stick direc
 static float g_turnRate     = 14.0f;   // rad/s the character turns toward the stick
 static float g_triggerOn    = 0.30f;   // LT / RT count as held above this
 static float g_cursorSpeed  = 1.2f;    // window heights per second at full tilt
+static int   g_hud          = 1;       // CenturionGamePadHUD.lua shows the controller action bars
+static float g_hudScale     = 1.0f;    // and at this size (both only stored here, for the page)
 static char  g_bind[kNumButtons][kNumLayers][64];
 
 // ------------------------------------------------------------------ state
@@ -246,6 +258,9 @@ static DWORD g_nextScanMs    = 0;
 static WORD  g_prevButtons   = 0;
 static int   g_lt = 0, g_rt  = 0;      // modifier state (with hysteresis)
 static char  g_held[kNumButtons][64];  // the command each held button pressed
+static int   g_heldLayer[kNumButtons]; // and the layer it was pressed in
+static int   g_hudLayer = -1;          // what CenturionGamePadHUD was last told
+static DWORD g_hudNextMs = 0;
 static DWORD g_moveBits      = 0;      // movement bits this module set
 static int   g_camHeld       = 0;      // this module holds the joystick-camera bit
 static DWORD g_camLastWant   = 0;
@@ -472,6 +487,8 @@ static Option g_options[] = {
     { "gamepadLeftDeadzone",  "LeftDeadzone",  NULL, &g_leftDead,     0.05f, 0.6f },
     { "gamepadRightDeadzone", "RightDeadzone", NULL, &g_rightDead,    0.05f, 0.6f },
     { "gamepadCursorSpeed",   "CursorSpeed",   NULL, &g_cursorSpeed,  0.2f, 4.0f },
+    { "gamepadHUD",           "HUD",           &g_hud,          NULL,           0, 1 },
+    { "gamepadHUDScale",      "HUDScale",      NULL, &g_hudScale,     0.5f, 1.5f },
 };
 static const int kNumOptions = sizeof(g_options) / sizeof(g_options[0]);
 
@@ -634,6 +651,28 @@ static void SetMoveBit(void* ic, DWORD bit, bool want, DWORD now)
     }
 }
 
+// CenturionGamePadHUD.lua: the layer now and then (its "a pad is connected"
+// heartbeat) and at once when it changes, and each press for the slot's look.
+static void HudState(int layer, DWORD now)
+{
+    if (layer == g_hudLayer && (int)(now - g_hudNextMs) < 0) return;
+    g_hudLayer = layer;
+    g_hudNextMs = now + 1000;
+    char code[96];
+    _snprintf_s(code, sizeof(code), _TRUNCATE,
+        "if CenturionGamePadHUD_State then CenturionGamePadHUD_State(%d) end", layer);
+    RunLua(code);
+}
+
+static void HudPress(int b, int layer, int down)
+{
+    char code[128];
+    _snprintf_s(code, sizeof(code), _TRUNCATE,
+        "if CenturionGamePadHUD_Press then CenturionGamePadHUD_Press(\"%s%s\",%d) end",
+        kLayerPrefix[layer], kButtons[b].name, down);
+    RunLua(code);
+}
+
 static void ReleaseAll(void* ic, DWORD now)
 {
     if (ic) {
@@ -647,7 +686,7 @@ static void ReleaseAll(void* ic, DWORD now)
     g_camHeld = 0;
     g_moveBits = 0;
     for (int b = 0; b < kNumButtons; ++b) {
-        if (g_held[b][0]) Release(g_held[b]);
+        if (g_held[b][0]) { Release(g_held[b]); HudPress(b, g_heldLayer[b], 0); }
         g_held[b][0] = 0;
     }
     g_prevButtons = 0;
@@ -689,6 +728,7 @@ static void Tick(void* ic, float dt)
     // alt-tabbed: XInput keeps reading the pad, the game must not act on it
     if (!OurWindowActive()) {
         ReleaseAll(ic, now);
+        HudState(0, now);                          // still connected: keep the HUD up
         return;
     }
 
@@ -699,6 +739,7 @@ static void Tick(void* ic, float dt)
     g_lt = g_lt ? (lt > g_triggerOn * 0.7f) : (lt > g_triggerOn);
     g_rt = g_rt ? (rt > g_triggerOn * 0.7f) : (rt > g_triggerOn);
     int layer = (g_lt ? 1 : 0) | (g_rt ? 2 : 0);
+    HudState(layer, now);
 
     // ---- buttons: the layer is read at press time; the release goes to the
     // command that was pressed even if the trigger was let go in between
@@ -710,9 +751,12 @@ static void Tick(void* ic, float dt)
             if (g_cursorMode && layer == 0 && m == PAD_A) cmd = "CLICK";
             if (g_cursorMode && layer == 0 && m == PAD_B) cmd = "RIGHTCLICK";
             strcpy_s(g_held[b], sizeof(g_held[b]), cmd);
+            g_heldLayer[b] = layer;
             Press(g_held[b]);
+            HudPress(b, layer, 1);
         } else if (!(cur & m) && (prev & m)) {
             Release(g_held[b]);
+            HudPress(b, g_heldLayer[b], 0);
             g_held[b][0] = 0;
         }
     }
@@ -884,6 +928,8 @@ void GamePad_LoadSettings(const char* dir)
     g_cameraCurve  = ReadFloat(ini, "CameraCurve", 1.6f);
     g_triggerOn    = ReadFloat(ini, "TriggerThreshold", 0.30f);
     g_cursorSpeed  = ReadFloat(ini, "CursorSpeed", 1.2f);
+    g_hud          = GetPrivateProfileIntA("GamePad", "HUD", 1, ini);
+    g_hudScale     = ReadFloat(ini, "HUDScale", 1.0f);
     if (g_leftDead < 0 || g_leftDead > 0.9f) g_leftDead = 0.24f;
     if (g_rightDead < 0 || g_rightDead > 0.9f) g_rightDead = 0.20f;
     if (g_cameraCurve < 0.5f || g_cameraCurve > 4.0f) g_cameraCurve = 1.6f;

@@ -170,7 +170,8 @@ def gamepad_page(c, x0, y0, pw):
     y = checkbox(c, x, y, 'Turn and run toward the stick direction', True,
                  note='(off: back-pedal and strafe)') + 4
     y = checkbox(c, x + 16, y, 'Character turns with the camera while moving', True, enabled=False) + 4
-    y = checkbox(c, x, y, 'Invert camera up and down', False) + 14
+    y = checkbox(c, x, y, 'Invert camera up and down', False) + 4
+    y = checkbox(c, x, y, 'Show the controller action bars', True) + 14
 
     c.text('Sticks', x + 2, y, 12, GOLD)
     hy = y + 12
@@ -180,6 +181,7 @@ def gamepad_page(c, x0, y0, pw):
     slider(c, sx, sy + 110, 'Cursor speed', '1.20', '0.20', '4.00')
     slider(c, x + 2 + 228, sy, 'Left stick dead zone', '0.24', '0.05', '0.60')
     slider(c, x + 2 + 228, sy + 55, 'Right stick dead zone', '0.20', '0.05', '0.60')
+    slider(c, x + 2 + 228, sy + 110, 'Action bar size', '1.00', '0.50', '1.50')
 
     by = sy + 110 + 17 + 28
     c.text('Buttons', sx - 8, by, 12, GOLD)
@@ -222,6 +224,7 @@ def name_of(cmd):
     if cmd in NAMES:
         return NAMES[cmd]
     for pre, label in (('MULTIACTIONBAR1BUTTON', 'BottomLeft Action Button '),
+                       ('MULTIACTIONBAR3BUTTON', 'Right Action Button '),
                        ('MULTIACTIONBAR2BUTTON', 'BottomRight Action Button '),
                        ('ACTIONBUTTON', 'Action Button ')):
         if cmd.startswith(pre):
