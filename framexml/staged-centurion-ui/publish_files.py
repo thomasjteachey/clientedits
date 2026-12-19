@@ -24,7 +24,9 @@ PATCHES = '/var/www/html/downloads/patches'
 spec = json.load(open(sys.argv[1]))
 NAME, CHANGE, STAGE = spec['name'], spec['change'], spec['stage']
 FILES = spec['files']
-WORK = '/tmp/centmode/publish-%s' % NAME
+# One work folder per run: two sessions publishing the same archive at once used to
+# share /tmp/centmode/publish-<name> and overwrite each other's MPQ mid-check.
+WORK = '/tmp/centmode/publish-%s-%s-%d' % (NAME, CHANGE, os.getpid())
 
 
 def md5_bytes(data):
@@ -157,6 +159,13 @@ if os.path.exists(bak_zip) or os.path.exists(bak_ver):
     sys.exit('backup already exists: %s' % bak_zip)
 shutil.copy2(zip_path, bak_zip)
 shutil.copy2(ver_path, bak_ver)
+# Someone else published this archive while this run was building: swapping now
+# would throw their change away. Start again from the new live copy instead.
+if open(ver_path).read().strip() != old_version:
+    os.remove(new_zip)
+    os.remove(bak_zip)
+    os.remove(bak_ver)
+    sys.exit('%s moved past %s while this ran; nothing published, run again' % (NAME, old_version))
 shutil.copymode(zip_path, new_zip)
 os.replace(new_zip, zip_path)
 tmp_ver = ver_path + '.new-' + CHANGE

@@ -180,6 +180,7 @@ function Region:HookScript(name, fn)
 end
 function Region:RegisterEvent(e) self.events = self.events or {} self.events[e] = true end
 function Region:UnregisterEvent(e) if self.events then self.events[e] = nil end end
+function Region:UnregisterAllEvents() self.events = nil end
 function Region:EnableMouse(on) self.mouse = on and true or false end
 function Region:IsMouseEnabled() return self.mouse end
 function Region:SetAttribute(k, v) self.attributes[k] = v end
