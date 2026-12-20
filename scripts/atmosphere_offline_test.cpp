@@ -11,6 +11,15 @@
 //            1.0 (left) and 0.75 (right), SoftRange 1: additive and alpha blends
 //            come out at the fade (0.5 / 0.25), modulate fades toward white;
 //            outside a particle pass, or with soft particles off, nothing changes.
+//   models   every shader model 3 M2 model pixel shader (27 Combiners_* files)
+//            patches with the fog tail, every model vertex shader with the
+//            clip position, and the runtime accepts them.
+//   fog      a see-through draw in the transparent passes takes the haze for
+//            its own distance: alpha / premultiplied / solid mix toward the
+//            fog colour, additive only dims, modulate eases toward neutral;
+//            the sky's haze and the shafts' light likewise; nothing with
+//            FogTransparent off, outside those passes, or without this
+//            frame's constants; a particle there is softened and fogged.
 //   restore  after the draw the game's shaders, the pixel constants, the
 //            texture and sampler states we borrowed are back.
 //   depth    the depth copy holds the view z the INTZ depth stands for, and
@@ -36,6 +45,8 @@ static int g_failures = 0;
 // lighting.cpp's side of the volume pass, stood in (the test fills g_testVol)
 static LightingVolume g_testVol;
 bool Lighting_TakeVolume(LightingVolume& out) { out = g_testVol; return true; }
+// sky.cpp's side of the haze, stood in (none: the fog test sets the tail's constants itself)
+bool Sky_HazeConstants(float out[19][4]) { (void)out; return false; }
 
 static void Check(const char* what, bool ok, double v)
 {
@@ -285,6 +296,251 @@ static void SoftTests(IDirect3DDevice9* dev, const char* dir, int sm)
     Check(what, l > 0.98f, l);
     dev->EndScene();
 
+    rt->Release(); rtTex->Release(); white->Release(); decl->Release();
+    vs->Release(); ps->Release();
+}
+
+// ------------------------------------------------------------ fog on transparent draws
+// Every shader model 3 M2 model / particle pixel shader patches with the fog
+// tail (and Combiners_Mod with soft particles + fog), every model vertex shader
+// with the clip position, and the runtime accepts them all.
+static void PatchModels(IDirect3DDevice9* dev, const char* dir)
+{
+    Check("the fog tail shader reads", g_tail.ok, g_tail.maxTemp);
+    const char* ps[] = { "Opaque", "Mod", "Mod2x", "Add", "Fade", "Opaque_Opaque", "Opaque_Mod", "Opaque_Mod2x",
+                         "Opaque_Add", "Opaque_AddNA", "Opaque_Mod2xNA", "Opaque_AddAlpha", "Mod_Opaque", "Mod_Mod",
+                         "Mod_Mod2x", "Mod_Add", "Mod_AddNA", "Mod_Mod2xNA", "Mod2x_Opaque", "Mod2x_Mod2x",
+                         "Mod2x_Add", "Add_Opaque", "Add_Mod", "Add_Mod2x", "Add_Add", "Opaque_Mod2xNA_Alpha",
+                         "Opaque_AddAlpha_Alpha" };
+    int files = 0, perms = 0, patched = 0, created = 0, origOk = 0;
+    for (const char* n : ps) {
+        char path[MAX_PATH];
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\ps_3_0_Combiners_%s.bls", dir, n);
+        auto all = LoadBls(path);
+        if (all.empty()) continue;
+        ++files;
+        for (int mode = 0; mode < 2; ++mode) {
+            if (mode == 1 && strcmp(n, "Mod")) continue;        // soft + fog: the particle shader
+            for (auto& code : all) {
+                ++perms;
+                IDirect3DPixelShader9* o = NULL;
+                if (SUCCEEDED(dev->CreatePixelShader(code.data(), &o))) ++origOk;
+                if (o) o->Release();
+                UINT words = 0;
+                PsPatch p;
+                if (!PatchPs(code.data(), (UINT)code.size(), g_outBuf, sizeof(g_outBuf) / 4, words, p, mode == 1,
+                             true))
+                    continue;
+                ++patched;
+                IDirect3DPixelShader9* s = NULL;
+                if (SUCCEEDED(dev->CreatePixelShader(g_outBuf, &s))) ++created;
+                if (s) s->Release();
+            }
+        }
+    }
+    char what[160];
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "fog patch: %d model pixel shader files, %d of %d patched, %d created",
+                files, patched, perms, created);
+    Check(what, files == 27 && patched == perms && created == origOk, patched);
+    const char* vs[] = { "Diffuse_T1", "Diffuse_T2", "Diffuse_Env", "Diffuse_T1_T2", "Diffuse_T1_Env",
+                         "Diffuse_Env_T2", "Diffuse_Env_Env" };
+    files = perms = patched = created = origOk = 0;
+    for (const char* n : vs) {
+        char path[MAX_PATH];
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\vs_3_0_%s.bls", dir, n);
+        auto all = LoadBls(path);
+        if (all.empty()) continue;
+        ++files;
+        for (auto& code : all) {
+            ++perms;
+            IDirect3DVertexShader9* o = NULL;
+            if (SUCCEEDED(dev->CreateVertexShader(code.data(), &o))) ++origOk;
+            if (o) o->Release();
+            UINT words = 0;
+            if (!PatchVs(code.data(), (UINT)code.size(), g_outBuf, sizeof(g_outBuf) / 4, words)) continue;
+            ++patched;
+            IDirect3DVertexShader9* s = NULL;
+            if (SUCCEEDED(dev->CreateVertexShader(g_outBuf, &s))) ++created;
+            if (s) s->Release();
+        }
+    }
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "clip patch: %d model vertex shader files, %d of %d patched, %d created",
+                files, patched, perms, created);
+    Check(what, files == 7 && patched == perms && created == origOk, patched);
+}
+
+// The share of the colour left at pixel (px, py) of the test quad (view z 0.5,
+// projection p0 = p5 = 1) under uniform fog of density d per yard from 0 yd.
+static float FogT(UINT px, UINT py, float d)
+{
+    float nx = (px + 0.5f) / W * 2 - 1, ny = 1 - (py + 0.5f) / H * 2;
+    float z = 0.5f, dist = sqrtf(nx * z * nx * z + ny * z * ny * z + z * z);
+    return expf(-d * dist);
+}
+
+static USHORT Half(float f)
+{
+    // positive normal numbers only (enough for the test texture)
+    DWORD b = *(DWORD*)&f;
+    int e = (int)((b >> 23) & 0xFF) - 127 + 15;
+    return (USHORT)((e << 10) | ((b >> 13) & 0x3FF));
+}
+
+static void FogTests(IDirect3DDevice9* dev, const char* dir)
+{
+    char p[MAX_PATH];
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\vs_3_0_Color_T1.bls", dir);
+    IDirect3DVertexShader9* vs = MakeVs(dev, p);
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\ps_3_0_Combiners_Mod.bls", dir);
+    IDirect3DPixelShader9* ps = MakePs(dev, p);
+    if (!vs || !ps) { Check("load the game's particle shaders", false, 3); return; }
+    static const D3DVERTEXELEMENT9 el[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0 },
+        { 0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+        D3DDECL_END()
+    };
+    IDirect3DVertexDeclaration9* decl = NULL;
+    dev->CreateVertexDeclaration(el, &decl);
+    IDirect3DTexture9* white = NULL;
+    dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &white, NULL);
+    D3DLOCKED_RECT lr;
+    white->LockRect(0, &lr, NULL, 0); *(DWORD*)lr.pBits = 0xFFFFFFFF; white->UnlockRect(0);
+    IDirect3DTexture9* rtTex = NULL; IDirect3DSurface9* rt = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtTex, NULL);
+    rtTex->GetSurfaceLevel(0, &rt);
+    // a stand-in shaft texture: light 0.5, scene 100 yd behind
+    IDirect3DTexture9* vol = NULL;
+    dev->CreateTexture(1, 1, 1, 0, D3DFMT_A16B16G16R16F, D3DPOOL_MANAGED, &vol, NULL);
+    if (vol && SUCCEEDED(vol->LockRect(0, &lr, NULL, 0))) {
+        USHORT* h = (USHORT*)lr.pBits;
+        h[0] = h[1] = h[2] = Half(0.5f); h[3] = Half(100.0f);
+        vol->UnlockRect(0);
+    }
+
+    g_failed = false; g_active = true; g_transOk = true; g_fogTrans = 1; g_partOk = true;
+    g_zW = W; g_zH = H;
+    dev->SetRenderTarget(0, rt);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    dev->SetViewport(&vp);
+    dev->BeginScene();
+    char what[200];
+    const UINT cx = W / 2, cy = H / 2;
+    const float d = 2.0f;
+    float T = FogT(cx, cy, d);
+
+    auto Reset = [&]() {
+        memset(g_tailC, 0, sizeof(g_tailC));
+        g_tailC[0][0] = 1; g_tailC[0][1] = 1;                     // projection
+        g_tailC[1][2] = 1;                                         // world z = view z (no matter: falloff 0)
+        g_tailC[4][0] = 1; g_tailC[5][1] = 1; g_tailC[6][2] = 1;   // view = world
+        g_tailC[18][1] = 150;
+        g_tailFrame = g_frame;
+    };
+    auto Fog = [&](float r, float g, float b) {
+        g_tailC[2][0] = d; g_tailC[2][1] = 0; g_tailC[2][2] = 0; g_tailC[2][3] = 1;
+        g_tailC[3][0] = r; g_tailC[3][1] = g; g_tailC[3][2] = b; g_tailC[3][3] = 1;
+    };
+    auto Draw = [&](DWORD src, DWORD dst, DWORD color, DWORD clear, bool* restored) {
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, clear, 1, 0);
+        g_inTransparent = 1;
+        DrawParticle(dev, vs, ps, decl, white, src, dst, color, true, restored);
+        g_inTransparent = 0;
+    };
+    struct Case { const char* name; DWORD src, dst, color, clear; float fr, fg, fb; int ch; float want; } cases[] = {
+        { "alpha, black fog: white dims to the fog's share", D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF,
+          0xFF000000, 0, 0, 0, 2, T },
+        { "alpha, red fog: red stays full", D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000,
+          1, 0, 0, 2, 1.0f },
+        { "alpha, red fog: green dims", D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000,
+          1, 0, 0, 1, T },
+        { "additive, red fog: the fog adds nothing", D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, 0xFF000000,
+          1, 0, 0, 2, T },
+        { "premultiplied, red fog: red stays full", D3DBLEND_ONE, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000,
+          1, 0, 0, 2, 1.0f },
+        { "modulate: a black particle darkens grey less", D3DBLEND_DESTCOLOR, D3DBLEND_ZERO, 0xFF000000,
+          0xFF808080, 0, 0, 0, 2, 0.502f * (1 - T) },
+        { "solid (ONE, ZERO), red fog: green dims", D3DBLEND_ONE, D3DBLEND_ZERO, 0xFFFFFFFF, 0xFF000000,
+          1, 0, 0, 1, T },
+    };
+    for (auto& cs : cases) {
+        Reset();
+        Fog(cs.fr, cs.fg, cs.fb);
+        bool restored = false;
+        unsigned before = g_ftFogged;
+        Draw(cs.src, cs.dst, cs.color, cs.clear, &restored);
+        float v = ReadPixel(dev, rt, cx, cy, cs.ch);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "fog %s: %.3f (got %.3f)", cs.name, cs.want, v);
+        Check(what, g_ftFogged == before + 1 && fabsf(v - cs.want) < 0.03f, v);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "fog %s: shaders, constants, sampler 15 put back", cs.name);
+        Check(what, restored, restored);
+    }
+    // the sky's haze: green bands, max 1, 2 per yard
+    Reset();
+    for (int i = 9; i <= 14; ++i) { g_tailC[i][0] = 0; g_tailC[i][1] = 1; g_tailC[i][2] = 0; }
+    g_tailC[11][3] = 1; g_tailC[12][3] = d;
+    g_tailC[7][2] = 1;
+    Draw(D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000, NULL);
+    float r = ReadPixel(dev, rt, cx, cy, 2), g = ReadPixel(dev, rt, cx, cy, 1);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "sky haze: red dims to %.3f (got %.3f), green stays (%.3f)", T, r, g);
+    Check(what, fabsf(r - T) < 0.03f && g > 0.97f, r);
+
+    // the shafts: 0.5 light, half of the way to the 1 yd reach -> 0.25
+    Reset();
+    g_tailC[18][0] = 1; g_tailC[18][1] = 0.25f;               // reach clamps to 1 yd
+    IDirect3DTexture9* keepVol = g_volTex;
+    g_volTex = vol; g_volFrame = g_frame;
+    Draw(D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFF000000, 0xFF000000, NULL);
+    r = ReadPixel(dev, rt, cx, cy, 2);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "shafts: a black see-through model gets the air's light 0.25 (got %.3f)",
+                r);
+    Check(what, fabsf(r - 0.25f) < 0.03f, r);
+    Draw(D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, 0xFF000000, NULL);
+    r = ReadPixel(dev, rt, cx, cy, 2);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "shafts: an additive one dims to 0.75 (got %.3f)", r);
+    Check(what, fabsf(r - 0.75f) < 0.03f, r);
+    g_volFrame = g_frame - 1;                                  // not drawn this frame: strength stands, no texture
+    Draw(D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFF000000, 0xFF000000, NULL);
+    r = ReadPixel(dev, rt, cx, cy, 2);
+    Check("shafts: no shaft texture this frame, no light", r < 0.03f, r);
+    g_volTex = keepVol;
+
+    // off switches: untouched
+    Reset(); Fog(0, 0, 0);
+    g_fogTrans = 0;
+    Draw(D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000, NULL);
+    r = ReadPixel(dev, rt, cx, cy, 2);
+    Check("FogTransparent = 0: full brightness", r > 0.98f, r);
+    g_fogTrans = 1;
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+    DrawParticle(dev, vs, ps, decl, white, D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, true, NULL);
+    r = ReadPixel(dev, rt, cx, cy, 2);
+    Check("outside the transparent passes: full brightness", r > 0.98f, r);
+    g_tailFrame = g_frame - 1;
+    Draw(D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000, NULL);
+    r = ReadPixel(dev, rt, cx, cy, 2);
+    Check("no constants this frame (the pass did not run): full brightness", r > 0.98f, r);
+
+    // a particle in the transparent pass: soft fade AND fog (depth copy 1.0 / 0.75 from the soft test)
+    Reset(); Fog(0, 0, 0);
+    g_zValid = true; g_zFrame = g_frame; g_soft = 1; g_softRange = 1.0f;
+    float zl = ReadPixel(dev, g_zSurf, 10, 10);
+    float fl = (zl - 0.5f) / 1.0f;
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+    g_inParticles = 1; g_inTransparent = 1;
+    unsigned softBefore = g_spSoft;
+    bool restored = false;
+    DrawParticle(dev, vs, ps, decl, white, D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, true, &restored);
+    g_inParticles = 0; g_inTransparent = 0;
+    float want = fl * FogT(W / 4, H / 2, d);
+    float l = ReadPixel(dev, rt, W / 4, H / 2);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "particle in the transparent pass: faded and fogged %.3f (got %.3f)",
+                want, l);
+    Check(what, g_spSoft == softBefore + 1 && fabsf(l - want) < 0.03f, l);
+    Check("particle in the transparent pass: everything put back", restored, restored);
+    dev->EndScene();
+
+    if (vol) vol->Release();
     rt->Release(); rtTex->Release(); white->Release(); decl->Release();
     vs->Release(); ps->Release();
 }
@@ -812,10 +1068,14 @@ int main(int argc, char** argv)
         return 2;
     }
     printf("patch:\n");
+    LoadTail();
     PatchAll(dev, dir);
+    PatchModels(dev, dir);
     printf("soft particles:\n");
     SoftTests(dev, dir, 3);
     SoftTests(dev, dir, 2);
+    printf("fog on transparent draws:\n");
+    FogTests(dev, dir);
     printf("depth copy + height fog:\n");
     DepthAndFog(dev, d3d);
     printf("ground mist:\n");

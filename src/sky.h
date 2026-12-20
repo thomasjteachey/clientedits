@@ -19,3 +19,9 @@ void Sky_Install();
 // postfx.cpp lowers auto exposure's ceiling by it, so the eye does not just
 // adapt the night back to day brightness.
 float Sky_NightDarkness();
+
+// The aerial perspective of this frame's sky pass, for atmosphere.cpp's fog on
+// transparent draws: sky_shaders.hlsl's pixel constants c0..c18 (c4..c6 view
+// rows, c7..c16 sun and bands, c11.w haze max, c12.w haze per yard). False when
+// the sky drew no haze since the last call (each pass's constants are taken once).
+bool Sky_HazeConstants(float out[19][4]);

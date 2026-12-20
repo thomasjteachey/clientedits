@@ -71,6 +71,22 @@
 //   DrawIndexedPrimitive hooks (Atmosphere_BeforeDraw / AfterDraw), which
 //   restore every constant, texture and sampler state they touch.
 //
+// FOG ON TRANSPARENT DRAWS ([Atmosphere] FogTransparent, default 1, no page box)
+//   The sky haze, height fog and shafts are full-screen passes at 0x4F9138,
+//   before the transparent half of the frame, so a see-through unit (a
+//   CreatureDisplayInfo opacity under 255, a ghost), a spell model or a
+//   particle drawn later kept its full colour inside the haze. Every draw
+//   inside the M2 scene's transparent passes (0x823CB0 passes 1 and 2, call
+//   sites below) now runs with the soft-particle vertex patch (its clip
+//   position) and a pixel shader with fogtail_shaders.hlsl spliced onto its
+//   end: the same three effects worked out for the fragment's own distance as
+//   colour * T + S, mixed per blend state (alpha / premultiplied / solid take
+//   the air's colour, additive only dims, modulate eases toward neutral). Its
+//   constants are this frame's (MakeTailConstants; the sky's come from
+//   Sky_HazeConstants); the shafts read PS_Volume's half-size target. Shader
+//   model 3 only; particles in those passes get the fade and the fog in one
+//   shader. The ground mist is left out (it lies within the fog's 20 yd start).
+//
 // WOW.EXE 3.3.5a 12340 ADDRESSES (read statically 2026-12-19)
 //   0x007ECEF0  `mov eax, 0xD38B00; ret`: the world light block. The fog the
 //               world draws with is at +0x8C colour (D3DCOLOR), +0x90 start,
@@ -95,6 +111,10 @@
 //               particle pass around the original call.
 //   [0xC5DF88]  CGxDevice (+0x397C device, +0xF80 depth range, +0xF88
 //               projection, +0x1AF8 / +0x1B00 view stack): as lighting.cpp.
+//   0x004F916B / 0x004F91A6 / 0x004F91B9  `call 0x823CB0`: the M2 scene's
+//               transparent passes (thiscall(scene, pass 2 / 1), ret 4; pass 0,
+//               the solid world, is 0x4F911D before the frame hook). Re-pointed
+//               to TransparentThunk, which counts us inside them.
 //   0x004F9175  `call 0x77F030` in the world orchestrator: `mov ecx, [0xCD7544];
 //               jmp 0x78CA50`, the weather render (after the liquid). Re-pointed
 //               to WeatherThunk: the original, then our rain / snow. (The
@@ -117,6 +137,7 @@
 #include "atmosphere.h"
 #include "atmosphere_shaders.h"
 #include "lighting.h"
+#include "sky.h"
 #include "framecheck.h"
 
 // ------------------------------------------------------------------ client ABI
@@ -132,6 +153,13 @@ static const BYTE  kWeatherSig[]     = { 0x8B, 0x0D, 0x44, 0x75, 0xCD, 0x00, 0xE
 static const DWORD kSiteRibbon       = 0x00823AAD;
 static const DWORD kRibbonFn         = 0x00820F40;
 static const BYTE  kRibbonSig[]      = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x50 };
+// the M2 scene's draw of one pass (thiscall(scene, pass), ret 4): pass 0 is the
+// solid world (0x4F911D, before our frame hook), passes 2 and 1 the transparent
+// half, after it: above water 2 (0x4F916B) / liquid / weather / 1 (0x4F91B9),
+// under water 1 (0x4F91A6) / weather / liquid / 2 (0x4F91B9).
+static const DWORD kSceneDrawFn      = 0x00823CB0;
+static const BYTE  kSceneDrawSig[]   = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xBC, 0x00, 0x00, 0x00, 0x56, 0x57 };
+static const DWORD kSiteTransparent[3] = { 0x004F916B, 0x004F91A6, 0x004F91B9 };
 static const DWORD kLightBlockFn     = 0x007ECEF0;
 static const BYTE  kLightBlockSig[]  = { 0xB8, 0x00, 0x8B, 0xD3, 0x00, 0xC3 };
 #define kFogColor  (*(const DWORD*)0x00D38B8C)
@@ -178,6 +206,7 @@ static int   g_hooks       = 1;
 static int   g_enabled     = 0;        // [Lighting] Enabled until the CVar is there
 static int   g_fog         = 1;        // [Atmosphere] HeightFog
 static int   g_soft        = 1;        // [Atmosphere] SoftParticles
+static int   g_fogTrans    = 1;        // [Atmosphere] FogTransparent: the haze on see-through models / particles
 static int   g_volOn       = 1;        // [Atmosphere] Volumetrics
 static float g_volStrength = 1.0f;     // [Atmosphere] VolumetricStrength (the page's slider)
 static float g_volDensity  = 0.012f;   // per yard at the fog's base height
@@ -215,6 +244,14 @@ static DWORD g_nextPoll  = 0, g_nextIni = 0;
 static DWORD g_frameNext = 0;          // what 0x4F9138 called before us
 static DWORD g_batchOrig = kBatchFn, g_ribbonOrig = kRibbonFn;
 static int   g_inParticles = 0;        // inside the game's particle / ribbon passes
+static int   g_inTransparent = 0;      // inside the M2 scene's transparent passes (1, 2)
+static bool  g_transOk = false;        // those call sites are ours
+// the fog tail's constants c0..c20 for this frame (fogtail_shaders.hlsl); c17
+// (shaft uv) and c19 / c20 (blend) are filled per draw
+static float g_tailC[21][4];
+static DWORD g_tailFrame = 0xFFFFFFFF; // the frame they were made for
+static DWORD g_volFrame  = 0xFFFFFFFF; // the frame the shaft texture was drawn
+static float g_hazeCopy[19][4];        // sky.cpp's constants of this frame
 static DWORD g_frame = 0;
 static bool  g_saidNoDepth = false, g_saidRun = false;
 
@@ -283,6 +320,8 @@ static float g_outdoor = 1.0f;
 
 // soft-particle counters (logged every 3600 frames)
 static unsigned g_spDraws = 0, g_spSoft = 0, g_spNoDepth = 0, g_spOpaque = 0, g_spBlend = 0, g_spShader = 0;
+// fog on transparent draws (logged with them)
+static unsigned g_ftDraws = 0, g_ftFogged = 0, g_ftBlend = 0, g_ftShader = 0, g_ftStale = 0;
 
 static void Log(const char* fmt, ...)
 {
@@ -374,6 +413,7 @@ static void ReadSettings()
 {
     g_fog        = GetPrivateProfileIntA("Atmosphere", "HeightFog", 1, g_ini) != 0;
     g_soft       = GetPrivateProfileIntA("Atmosphere", "SoftParticles", 1, g_ini) != 0;
+    g_fogTrans   = GetPrivateProfileIntA("Atmosphere", "FogTransparent", 1, g_ini) != 0;
     g_fogDensity = IniFloat("FogDensity", 0.003f, 0.0f, 0.2f);
     g_fogFalloff = IniFloat("FogFalloff", 20.0f, 1.0f, 500.0f);
     g_fogStart   = IniFloat("FogStart", 20.0f, 0.0f, 500.0f);
@@ -575,31 +615,147 @@ static bool PatchVs(const DWORD* code, UINT words, DWORD* out, UINT cap, UINT& o
     return true;
 }
 
+// ------------------------------------------------- the fog tail
+// fogtail_shaders.hlsl's PS_FogTail, read once: its defs, the registers it
+// names, and its instructions, which PatchPs copies onto the end of a game
+// pixel shader with every register moved into one the game shader leaves free.
+struct TailDef { int reg; DWORD v[4]; };
+struct TailInfo {
+    bool ok;
+    int maxTemp;
+    int colIn, clipIn, sampler;        // the tail's v registers (texcoord14 / 15) and its sampler
+    BYTE used[256];                    // constants it reads
+    BYTE isDef[256];                   // ... of those, the ones it defines itself
+    TailDef defs[32];
+    int nDefs;
+    const DWORD* code;
+    UINT bodyAt, endAt;                // its instructions: [bodyAt, endAt), dcl / def / comments skipped
+};
+static TailInfo g_tail;
+static const int kTailConsts = 21;     // c0..c20 are set by us (see fogtail_shaders.hlsl)
+
+static bool FlowOp(DWORD op)
+{
+    switch (op) {
+    case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:   // call callnz loop ret endloop label
+    case 0x26: case 0x27: case 0x28: case 0x29: case 0x2A: case 0x2B:   // rep endrep if ifc else endif
+    case 0x2C: case 0x2D: case 0x2E: case 0x41: case 0x5E: case 0x60:   // break breakc mova texkill setp breakp
+        return true;
+    }
+    return false;
+}
+
+static bool ParseTail(const DWORD* code, UINT words, TailInfo& t)
+{
+    memset(&t, 0, sizeof(t));
+    t.colIn = t.clipIn = t.sampler = -1;
+    t.maxTemp = -1;
+    t.code = code;
+    if (words < 2 || code[0] != 0xFFFF0300) return false;
+    bool body = false;
+    for (UINT i = 1; i < words;) {
+        DWORD tk = code[i];
+        DWORD op = tk & 0xFFFF;
+        if (op == 0xFFFF) { t.endAt = i; if (!body) t.bodyAt = i; break; }
+        if (op == 0xFFFE) {
+            if (body) return false;    // a comment between instructions: not expected
+            i += 1 + ((tk >> 16) & 0x7FFF);
+            continue;
+        }
+        UINT n = (tk >> 24) & 0xF;
+        if (i + 1 + n > words) return false;
+        const DWORD* a = code + i + 1;
+        if (op == kOpDcl && n == 2) {
+            if (body) return false;
+            int rt = RegType(a[1]), rn = RegNum(a[1]);
+            DWORD usage = a[0] & 0x1F, uidx = (a[0] >> 16) & 0xF;
+            if (rt == kRegSampler) t.sampler = rn;
+            else if (rt == kRegInput && usage == kTexcoordUsage && uidx == 14) t.colIn = rn;
+            else if (rt == kRegInput && usage == kTexcoordUsage && uidx == 15) t.clipIn = rn;
+            else return false;
+        } else if (op == kOpDef && n == 5) {
+            if (body || t.nDefs >= 32) return false;
+            int rn = RegNum(a[0]);
+            if (RegType(a[0]) != kRegConst || rn >= 224) return false;
+            t.defs[t.nDefs].reg = rn;
+            memcpy(t.defs[t.nDefs].v, a + 1, 16);
+            ++t.nDefs;
+            t.isDef[rn] = 1;
+        } else if (op == kOpDefI || op == kOpDefB || FlowOp(op)) {
+            return false;
+        } else {
+            if (!body) { body = true; t.bodyAt = i; }
+            for (UINT k = 0; k < n; ++k) {
+                DWORD r = a[k];
+                if (r & 0x2000) return false;            // relative addressing
+                int rt = RegType(r), rn = RegNum(r);
+                if (rt == kRegTemp) { if (rn > t.maxTemp) t.maxTemp = rn; }
+                else if (rt == kRegConst) { if (rn >= 224) return false; t.used[rn] = 1; }
+                else if (rt == kRegInput) { if (rn != t.colIn && rn != t.clipIn) return false; }
+                else if (rt == kRegSampler) { if (rn != t.sampler) return false; }
+                else if (rt == kRegColorOut) { if (rn != 0) return false; }
+                else return false;
+            }
+        }
+        i += 1 + n;
+    }
+    if (!t.endAt || t.colIn < 0 || t.clipIn < 0 || t.sampler < 0 || t.bodyAt >= t.endAt) return false;
+    for (int c = kTailConsts; c < 224; ++c)
+        if (t.used[c] && !t.isDef[c]) return false;    // only c0..c20 come from us
+    t.ok = true;
+    return true;
+}
+
+static void LoadTail()
+{
+    if (g_tail.ok || g_tail.code) return;
+    if (!ParseTail((const DWORD*)kAtmosFogTailPS, sizeof(kAtmosFogTailPS) / 4, g_tail)) {
+        g_tail.code = (const DWORD*)kAtmosFogTailPS;     // tried: do not parse again
+        Log("the fog tail shader could not be read: no fog on transparent draws");
+    }
+}
+
 struct PsPatch {
-    int sampler;                       // where the depth copy goes
-    int k[5];                          // the constants the fade reads
+    int sampler;                       // where the depth copy goes (soft)
+    int k[5];                          // the constants the fade reads (soft)
+    int fogSampler;                    // where the shaft texture goes (fog)
+    int tk[kTailConsts];               // where the tail's c0..c20 went (-1: not read)
+    bool soft, fog;
 };
 
-// The pixel shader with its colour output faded by the depth difference:
-//   rcp  A.w, P.w            ; P = the clip position the vertex shader passed on
-//   mul  A, P, A.w           ; ndc
-//   mul  A, A, K0
-//   add  A, A, K1            ; -> uv of the depth copy
-//   texld B, A, sS           ; scene view z
-//   add  B, B.x, -P.w        ; scene - particle (yards)
-//   mul_sat B, B, K0.z       ; fade 0..1 over SoftRange
-//   mul  B, B, K2
-//   add  B, B, K3            ; gain per channel: f * k + (1 - k)
-//   add  A, T, -K4           ; colour - neutral
-//   mad  T, A, B, K4         ; neutral + (colour - neutral) * gain
-//   mov  oC0, T
-static bool PatchPs(const DWORD* code, UINT words, DWORD* out, UINT cap, UINT& outWords, PsPatch& p)
+static DWORD Remap(DWORD r, int type, int num)
 {
+    return (r & ~(0x70001800u | 0x7FFu)) | TypeBits(type) | (DWORD)num;
+}
+
+// The pixel shader with its colour output taken into a temp T and then
+//   soft: faded by the depth difference:
+//     rcp  A.w, P.w            ; P = the clip position the vertex shader passed on
+//     mul  A, P, A.w           ; ndc
+//     mul  A, A, K0
+//     add  A, A, K1            ; -> uv of the depth copy
+//     texld B, A, sS           ; scene view z
+//     add  B, B.x, -P.w        ; scene - particle (yards)
+//     mul_sat B, B, K0.z       ; fade 0..1 over SoftRange
+//     mul  B, B, K2
+//     add  B, B, K3            ; gain per channel: f * k + (1 - k)
+//     add  A, T, -K4           ; colour - neutral
+//     mad  T, A, B, K4         ; neutral + (colour - neutral) * gain
+//   fog (shader model 3 only): the fog tail, reading T and P, writing oC0;
+//   otherwise mov oC0, T.
+static bool PatchPs(const DWORD* code, UINT words, DWORD* out, UINT cap, UINT& outWords, PsPatch& p,
+                    bool soft = true, bool fog = false)
+{
+    memset(&p, 0xFF, sizeof(p));
+    p.soft = soft; p.fog = fog;
+    if (!soft && !fog) return false;
     ShaderScan s;
     if (!Scan(code, words, false, s) || s.relConst) return false;
+    if (fog && (s.major != 3 || !g_tail.ok)) return false;
     int temps = s.major == 3 ? 32 : 12;
-    int T = s.maxTemp + 1, A = T + 1, B = T + 2;
+    int T = s.maxTemp + 1, A = T + 1, B = T + 2, base = T + 3;
     if (B >= temps) return false;
+    if (fog && base + g_tail.maxTemp >= temps) return false;
     int P;                             // input register holding the position
     if (s.major == 3) {
         if (s.softSemantic) return false;
@@ -609,35 +765,70 @@ static bool PatchPs(const DWORD* code, UINT words, DWORD* out, UINT cap, UINT& o
         P = (s.inputs & (1u << kSoftT)) ? -1 : (int)kSoftT;
     }
     if (P < 0) return false;
-    p.sampler = -1;
-    for (int k = 15; k >= 0; --k) if (!(s.samplers & (1u << k))) { p.sampler = k; break; }
-    if (p.sampler < 0) return false;
-    int got = 0;
-    for (int c = (s.major == 3 ? 223 : 31); c >= 0 && got < 5; --c)
-        if (!s.constUsed[c]) p.k[got++] = c;
-    if (got < 5) return false;
-    if (s.endAt + 48 > cap) return false;
+    // samplers, highest free first: the depth copy, then the shaft texture
+    int k = 15;
+    if (soft) {
+        while (k >= 0 && (s.samplers & (1u << k))) --k;
+        if (k < 0) return false;
+        p.sampler = k--;
+    }
+    if (fog) {
+        while (k >= 0 && (s.samplers & (1u << k))) --k;
+        if (k < 0) return false;
+        p.fogSampler = k;
+    }
+    // constants, highest free first: the fade's five, then the tail's
+    int tailMap[224];
+    for (int c = 0; c < 224; ++c) tailMap[c] = -1;
+    int c = s.major == 3 ? 223 : 31;
+    auto take = [&]() -> int {
+        while (c >= 0 && s.constUsed[c]) --c;
+        return c >= 0 ? c-- : -1;
+    };
+    if (soft)
+        for (int i = 0; i < 5; ++i) if ((p.k[i] = take()) < 0) return false;
+    if (fog)
+        for (int tc = 0; tc < 224; ++tc)
+            if (g_tail.used[tc] || g_tail.isDef[tc]) {
+                if ((tailMap[tc] = take()) < 0) return false;
+                if (tc < kTailConsts && !g_tail.isDef[tc]) p.tk[tc] = tailMap[tc];
+            }
+    UINT tailWords = fog ? (g_tail.endAt - g_tail.bodyAt) + 6 * g_tail.nDefs + 8 : 0;
+    if (s.endAt + 56 + tailWords > cap) return false;
 
     int pType = s.major == 3 ? kRegInput : kRegTexture;
     UINT w = 0;
     out[w++] = code[0];
+    if (fog)
+        for (int i = 0; i < g_tail.nDefs; ++i) {
+            out[w++] = Ins(kOpDef, 5);
+            out[w++] = Dst(kRegConst, tailMap[g_tail.defs[i].reg]);
+            for (int j = 0; j < 4; ++j) out[w++] = g_tail.defs[i].v[j];
+        }
     out[w++] = Ins(kOpDcl, 2);
     out[w++] = s.major == 3 ? (0x80000000 | kTexcoordUsage | (kSoftTexcoord << 16)) : 0x80000000;
     out[w++] = Dst(pType, P);
-    out[w++] = Ins(kOpDcl, 2);
-    out[w++] = 0x90000000;             // 2D
-    out[w++] = Dst(kRegSampler, p.sampler);
+    if (soft) {
+        out[w++] = Ins(kOpDcl, 2);
+        out[w++] = 0x90000000;         // 2D
+        out[w++] = Dst(kRegSampler, p.sampler);
+    }
+    if (fog) {
+        out[w++] = Ins(kOpDcl, 2);
+        out[w++] = 0x90000000;
+        out[w++] = Dst(kRegSampler, p.fogSampler);
+    }
     bool wrote = false;
     for (UINT i = 1; i < s.endAt;) {
         DWORD t = code[i];
         DWORD op = t & 0xFFFF;
         UINT n = (op == 0xFFFE) ? ((t >> 16) & 0x7FFF) : ((t >> 24) & 0xF);
         out[w++] = t;
-        for (UINT k = 0; k < n; ++k) {
-            DWORD r = code[i + 1 + k];
-            if (k == 0 && op != 0xFFFE && op != kOpDcl && op != kOpDef && op != kOpDefI && op != kOpDefB &&
+        for (UINT k2 = 0; k2 < n; ++k2) {
+            DWORD r = code[i + 1 + k2];
+            if (k2 == 0 && op != 0xFFFE && op != kOpDcl && op != kOpDef && op != kOpDefI && op != kOpDefB &&
                 !NoDest(op) && RegType(r) == kRegColorOut && RegNum(r) == 0) {
-                r = (r & ~(0x70001800u | 0x7FFu)) | TypeBits(kRegTemp) | (DWORD)T;
+                r = Remap(r, kRegTemp, T);
                 wrote = true;
             }
             out[w++] = r;
@@ -645,25 +836,46 @@ static bool PatchPs(const DWORD* code, UINT words, DWORD* out, UINT cap, UINT& o
         i += 1 + n;
     }
     if (!wrote) return false;
-    // one constant register per instruction: the D3D9 runtime refuses two different ones
-    const int* K = p.k;
-    out[w++] = Ins(kOpRcp, 2);   out[w++] = Dst(kRegTemp, A, 0x8); out[w++] = Src(pType, P, kSwzW);
-    out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(pType, P); out[w++] = Src(kRegTemp, A, kSwzW);
-    out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(kRegTemp, A); out[w++] = Src(kRegConst, K[0]);
-    out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(kRegTemp, A); out[w++] = Src(kRegConst, K[1]);
-    out[w++] = Ins(kOpTexld, 3); out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, A);
-                                 out[w++] = Src(kRegSampler, p.sampler);
-    out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, B, kSwzX);
-                                 out[w++] = Src(pType, P, kSwzW, true);
-    out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, B, 0xF, true); out[w++] = Src(kRegTemp, B);
-                                 out[w++] = Src(kRegConst, K[0], kSwzZ);
-    out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, B); out[w++] = Src(kRegConst, K[2]);
-    out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, B); out[w++] = Src(kRegConst, K[3]);
-    out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(kRegTemp, T);
-                                 out[w++] = Src(kRegConst, K[4], 0xE4, true);
-    out[w++] = Ins(kOpMad, 4);   out[w++] = Dst(kRegTemp, T); out[w++] = Src(kRegTemp, A);
-                                 out[w++] = Src(kRegTemp, B); out[w++] = Src(kRegConst, K[4]);
-    out[w++] = Ins(kOpMov, 2);   out[w++] = Dst(kRegColorOut, 0); out[w++] = Src(kRegTemp, T);
+    if (soft) {
+        // one constant register per instruction: the D3D9 runtime refuses two different ones
+        const int* K = p.k;
+        out[w++] = Ins(kOpRcp, 2);   out[w++] = Dst(kRegTemp, A, 0x8); out[w++] = Src(pType, P, kSwzW);
+        out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(pType, P); out[w++] = Src(kRegTemp, A, kSwzW);
+        out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(kRegTemp, A); out[w++] = Src(kRegConst, K[0]);
+        out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(kRegTemp, A); out[w++] = Src(kRegConst, K[1]);
+        out[w++] = Ins(kOpTexld, 3); out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, A);
+                                     out[w++] = Src(kRegSampler, p.sampler);
+        out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, B, kSwzX);
+                                     out[w++] = Src(pType, P, kSwzW, true);
+        out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, B, 0xF, true); out[w++] = Src(kRegTemp, B);
+                                     out[w++] = Src(kRegConst, K[0], kSwzZ);
+        out[w++] = Ins(kOpMul, 3);   out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, B); out[w++] = Src(kRegConst, K[2]);
+        out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, B); out[w++] = Src(kRegTemp, B); out[w++] = Src(kRegConst, K[3]);
+        out[w++] = Ins(kOpAdd, 3);   out[w++] = Dst(kRegTemp, A); out[w++] = Src(kRegTemp, T);
+                                     out[w++] = Src(kRegConst, K[4], 0xE4, true);
+        out[w++] = Ins(kOpMad, 4);   out[w++] = Dst(kRegTemp, T); out[w++] = Src(kRegTemp, A);
+                                     out[w++] = Src(kRegTemp, B); out[w++] = Src(kRegConst, K[4]);
+    }
+    if (fog) {
+        for (UINT i = g_tail.bodyAt; i < g_tail.endAt;) {
+            DWORD t = g_tail.code[i];
+            UINT n = (t >> 24) & 0xF;
+            out[w++] = t;
+            for (UINT k2 = 0; k2 < n; ++k2) {
+                DWORD r = g_tail.code[i + 1 + k2];
+                int rt = RegType(r), rn = RegNum(r);
+                if (rt == kRegTemp) r = Remap(r, kRegTemp, base + rn);
+                else if (rt == kRegConst) r = Remap(r, kRegConst, tailMap[rn]);
+                else if (rt == kRegInput && rn == g_tail.colIn) r = Remap(r, kRegTemp, T);
+                else if (rt == kRegInput && rn == g_tail.clipIn) r = Remap(r, pType, P);
+                else if (rt == kRegSampler) r = Remap(r, kRegSampler, p.fogSampler);
+                out[w++] = r;
+            }
+            i += 1 + n;
+        }
+    } else {
+        out[w++] = Ins(kOpMov, 2);   out[w++] = Dst(kRegColorOut, 0); out[w++] = Src(kRegTemp, T);
+    }
     out[w++] = 0x0000FFFF;
     outWords = w;
     return true;
@@ -671,12 +883,13 @@ static bool PatchPs(const DWORD* code, UINT words, DWORD* out, UINT cap, UINT& o
 
 // ------------------------------------------------- patched shader cache
 struct VsEntry { IDirect3DVertexShader9* orig; IDirect3DVertexShader9* soft; int major; bool ok; };
-struct PsEntry { IDirect3DPixelShader9* orig; IDirect3DPixelShader9* soft; PsPatch p; int major; bool ok; };
-static const int kCache = 128;
+struct PsEntry { IDirect3DPixelShader9* orig; IDirect3DPixelShader9* soft; PsPatch p; int major; int mode; bool ok; };
+enum { kModeSoft = 1, kModeFog = 2 };
+static const int kCache = 256;
 static VsEntry g_vsCache[kCache];
 static PsEntry g_psCache[kCache];
 static int g_vsN = 0, g_psN = 0;
-static DWORD g_codeBuf[16384], g_outBuf[16384 + 64];
+static DWORD g_codeBuf[16384], g_outBuf[16384 + 1024];
 
 static void DropCache()
 {
@@ -705,38 +918,43 @@ static VsEntry* SoftVs(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs)
         SUCCEEDED(dev->CreateVertexShader(g_outBuf, &e.soft)))
         e.ok = true;
     else
-        Log("a particle vertex shader (version 0x%08lX, %u bytes) could not be patched: those draws stay hard",
+        Log("a vertex shader (version 0x%08lX, %u bytes) could not be patched: those draws stay as they are",
             size ? g_codeBuf[0] : 0, size);
     return &e;
 }
 
-static PsEntry* SoftPs(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
+// The patched copy of ps for this mode (soft, fog or both).
+static PsEntry* SoftPs(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps, int mode)
 {
-    for (int i = 0; i < g_psN; ++i) if (g_psCache[i].orig == ps) return &g_psCache[i];
+    for (int i = 0; i < g_psN; ++i) if (g_psCache[i].orig == ps && g_psCache[i].mode == mode) return &g_psCache[i];
     if (g_psN >= kCache) return NULL;
     PsEntry& e = g_psCache[g_psN++];
     e.orig = ps; ps->AddRef();
-    e.soft = NULL; e.ok = false; e.major = 0;
+    e.soft = NULL; e.ok = false; e.major = 0; e.mode = mode;
     UINT size = 0, words = 0;
     if (SUCCEEDED(ps->GetFunction(NULL, &size)) && size && size <= sizeof(g_codeBuf) &&
         SUCCEEDED(ps->GetFunction(g_codeBuf, &size)) && (e.major = (int)((g_codeBuf[0] >> 8) & 0xFF)) != 0 &&
-        PatchPs(g_codeBuf, size / 4, g_outBuf, sizeof(g_outBuf) / 4, words, e.p) &&
+        PatchPs(g_codeBuf, size / 4, g_outBuf, sizeof(g_outBuf) / 4, words, e.p, (mode & kModeSoft) != 0,
+                (mode & kModeFog) != 0) &&
         SUCCEEDED(dev->CreatePixelShader(g_outBuf, &e.soft)))
         e.ok = true;
     else
-        Log("a particle pixel shader (version 0x%08lX, %u bytes) could not be patched: those draws stay hard",
-            size ? g_codeBuf[0] : 0, size);
+        Log("a pixel shader (version 0x%08lX, %u bytes) could not be patched for %s: those draws stay as they are",
+            size ? g_codeBuf[0] : 0, size,
+            mode == kModeSoft ? "soft particles" : mode == kModeFog ? "fog" : "soft particles + fog");
     return &e;
 }
 
 // ------------------------------------------------- per draw (lighting.cpp's hooks)
+static const int kMaxBorrow = 5 + kTailConsts;
 struct Saved {
     IDirect3DVertexShader9* vs;
     IDirect3DPixelShader9* ps;
-    IDirect3DBaseTexture9* tex;
-    int sampler, k[5];
-    float c[5][4];
-    DWORD ss[6];
+    int nk, k[kMaxBorrow];
+    float c[kMaxBorrow][4];
+    int smp[2];                        // borrowed samplers (-1: none)
+    IDirect3DBaseTexture9* tex[2];
+    DWORD ss[2][6];
 };
 static Saved g_saved;
 static bool  g_inDraw = false;
@@ -762,72 +980,151 @@ static bool FadeFor(IDirect3DDevice9* dev, float& kRgb, float& kA, float& n)
     return false;
 }
 
+// How the fog tail mixes into this blend state (fogtail_shaders.hlsl): the
+// colour that draws nothing (n), and how much of the air's own light it lets
+// through (k0 + ka * alpha). False: a state we do not know.
+static bool FogFor(IDirect3DDevice9* dev, float& n, float& k0, float& ka)
+{
+    DWORD on = FALSE, src = 0, dst = 0;
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &on);
+    n = 0; k0 = 1; ka = 0;
+    if (!on) return true;                                                       // drawn solid
+    dev->GetRenderState(D3DRS_SRCBLEND, &src);
+    dev->GetRenderState(D3DRS_DESTBLEND, &dst);
+    if (dst == D3DBLEND_ONE) { k0 = 0; return true; }                          // additive: the air is behind it
+    if (src == D3DBLEND_SRCALPHA && dst == D3DBLEND_INVSRCALPHA) return true;   // alpha
+    if (src == D3DBLEND_ONE && dst == D3DBLEND_ZERO) return true;              // solid
+    if (src == D3DBLEND_ONE && dst == D3DBLEND_INVSRCALPHA) { k0 = 0; ka = 1; return true; }   // premultiplied
+    if ((src == D3DBLEND_DESTCOLOR && dst == D3DBLEND_ZERO) ||
+        (src == D3DBLEND_ZERO && dst == D3DBLEND_SRCCOLOR)) { n = 1; k0 = 0; return true; }   // modulate
+    if (src == D3DBLEND_DESTCOLOR && dst == D3DBLEND_SRCCOLOR) { n = 0.5f; k0 = 0; return true; }   // modulate 2x
+    return false;
+}
+
+static void Borrow(IDirect3DDevice9* dev, int reg, const float* v)
+{
+    Saved& s = g_saved;
+    s.k[s.nk] = reg;
+    dev->GetPixelShaderConstantF(reg, s.c[s.nk], 1);
+    ++s.nk;
+    dev->SetPixelShaderConstantF(reg, v, 1);
+}
+
+static void BorrowSampler(IDirect3DDevice9* dev, int slot, int smp, IDirect3DBaseTexture9* tex)
+{
+    Saved& s = g_saved;
+    s.smp[slot] = smp;
+    s.tex[slot] = NULL;
+    dev->GetTexture(smp, &s.tex[slot]);
+    for (int i = 0; i < 6; ++i) dev->GetSamplerState(smp, kSs[i], &s.ss[slot][i]);
+    dev->SetTexture(smp, tex);
+    dev->SetSamplerState(smp, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(smp, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(smp, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(smp, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(smp, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(smp, D3DSAMP_SRGBTEXTURE, FALSE);
+}
+
+// Called before every draw. Inside a particle pass: soft particles. Inside the
+// transparent model passes: the fog tail too (particles there get both).
 bool Atmosphere_BeforeDraw(IDirect3DDevice9* dev)
 {
-    if (g_inParticles <= 0 || g_inDraw || !g_partOk || g_failed) return false;
-    if (!g_active || !g_soft || dev != g_dev) return false;
-    ++g_spDraws;
-    if (!g_zValid || g_zFrame != g_frame || !g_zTex) { ++g_spNoDepth; return false; }
+    if (g_inParticles <= 0 && g_inTransparent <= 0) return false;
+    if (g_inDraw || g_failed || !g_active || dev != g_dev) return false;
+    bool partPass = g_inParticles > 0 && g_partOk && g_soft;
+    bool fogPass = g_inTransparent > 0 && g_transOk && g_fogTrans && g_tail.ok;
+    if (!partPass && !fogPass) return false;
     __try {
-        float kRgb, kA, n;
-        if (!FadeFor(dev, kRgb, kA, n)) {
-            DWORD on = FALSE;
-            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &on);
-            if (on) ++g_spBlend; else ++g_spOpaque;
-            return false;
+        float kRgb = 1, kA = 1, n = 0, fn = 0, k0 = 1, ka = 0;
+        bool soft = false, fog = false;
+        if (partPass) {
+            ++g_spDraws;
+            if (!g_zValid || g_zFrame != g_frame || !g_zTex) {
+                ++g_spNoDepth;
+            } else if (FadeFor(dev, kRgb, kA, n)) {
+                soft = true;
+            } else {
+                DWORD on = FALSE;
+                dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &on);
+                if (on) ++g_spBlend; else ++g_spOpaque;
+            }
         }
+        if (fogPass) {
+            ++g_ftDraws;
+            if (g_tailFrame != g_frame) ++g_ftStale;
+            else if (FogFor(dev, fn, k0, ka)) fog = true;
+            else ++g_ftBlend;
+        }
+        if (!soft && !fog) return false;
         IDirect3DVertexShader9* vs = NULL;
         IDirect3DPixelShader9* ps = NULL;
         dev->GetVertexShader(&vs);
         dev->GetPixelShader(&ps);
         VsEntry* ve = vs ? SoftVs(dev, vs) : NULL;
-        PsEntry* pe = ps ? SoftPs(dev, ps) : NULL;
+        PsEntry* pe = NULL;
+        if (ve && ve->ok && ps) {
+            int mode = (soft ? kModeSoft : 0) | (fog ? kModeFog : 0);
+            pe = SoftPs(dev, ps, mode);
+            if ((!pe || !pe->ok) && mode == (kModeSoft | kModeFog)) {   // e.g. shader model 2: soft only
+                fog = false;
+                pe = SoftPs(dev, ps, kModeSoft);
+            }
+        }
         // both patched, and of one shader model (3 links by semantic, 2 by oT7 / t7)
         bool match = ve && pe && ve->ok && pe->ok && (ve->major == 3) == (pe->major == 3);
         if (!match) {
             if (vs) vs->Release();
             if (ps) ps->Release();
-            ++g_spShader;
+            if (soft) ++g_spShader;
+            if (fog) ++g_ftShader;
             return false;
         }
         Saved& s = g_saved;
         s.vs = vs; s.ps = ps;          // references kept until AfterDraw
-        s.sampler = pe->p.sampler;
-        memcpy(s.k, pe->p.k, sizeof(s.k));
-        for (int i = 0; i < 5; ++i) dev->GetPixelShaderConstantF(s.k[i], s.c[i], 1);
-        s.tex = NULL;
-        dev->GetTexture(s.sampler, &s.tex);
-        for (int i = 0; i < 6; ++i) dev->GetSamplerState(s.sampler, kSs[i], &s.ss[i]);
+        s.nk = 0;
+        s.smp[0] = s.smp[1] = -1;
 
         D3DVIEWPORT9 vp;
         if (FAILED(dev->GetViewport(&vp)) || !vp.Width || !vp.Height) {
             vp.X = vp.Y = 0; vp.Width = g_zW; vp.Height = g_zH;
         }
-        float tw = (float)g_zW, th = (float)g_zH;
-        float k[5][4] = {
-            { 0.5f * vp.Width / tw, -0.5f * vp.Height / th, 1.0f / g_softRange, 0 },
-            { (vp.X + 0.5f * vp.Width + 0.5f) / tw, (vp.Y + 0.5f * vp.Height + 0.5f) / th, 0, 0 },
-            { kRgb, kRgb, kRgb, kA },
-            { 1 - kRgb, 1 - kRgb, 1 - kRgb, 1 - kA },
-            { n, n, n, 0 },
-        };
-        for (int i = 0; i < 5; ++i) dev->SetPixelShaderConstantF(s.k[i], k[i], 1);
-        dev->SetTexture(s.sampler, g_zTex);
-        dev->SetSamplerState(s.sampler, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        dev->SetSamplerState(s.sampler, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-        dev->SetSamplerState(s.sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-        dev->SetSamplerState(s.sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        dev->SetSamplerState(s.sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        dev->SetSamplerState(s.sampler, D3DSAMP_SRGBTEXTURE, FALSE);
+        if (soft) {
+            float tw = (float)g_zW, th = (float)g_zH;
+            float k[5][4] = {
+                { 0.5f * vp.Width / tw, -0.5f * vp.Height / th, 1.0f / g_softRange, 0 },
+                { (vp.X + 0.5f * vp.Width + 0.5f) / tw, (vp.Y + 0.5f * vp.Height + 0.5f) / th, 0, 0 },
+                { kRgb, kRgb, kRgb, kA },
+                { 1 - kRgb, 1 - kRgb, 1 - kRgb, 1 - kA },
+                { n, n, n, 0 },
+            };
+            for (int i = 0; i < 5; ++i) Borrow(dev, pe->p.k[i], k[i]);
+            BorrowSampler(dev, 0, pe->p.sampler, g_zTex);
+        }
+        if (fog) {
+            // the shaft texture: half the depth copy's size, texel t for full pixel 2t
+            float lw = 2.0f * ((g_zW + 1) / 2), lh = 2.0f * ((g_zH + 1) / 2);
+            float c17[4] = { 0.5f * vp.Width / lw, -0.5f * vp.Height / lh,
+                             (vp.X + 0.5f * vp.Width) / lw, (vp.Y + 0.5f * vp.Height) / lh };
+            float c19[4] = { fn, fn, fn, 0 }, c20[4] = { k0, ka, 0, 0 };
+            for (int i = 0; i < kTailConsts; ++i) {
+                int reg = pe->p.tk[i];
+                if (reg < 0) continue;
+                Borrow(dev, reg, i == 17 ? c17 : i == 19 ? c19 : i == 20 ? c20 : g_tailC[i]);
+            }
+            bool vol = g_volFrame == g_frame && g_volTex;
+            BorrowSampler(dev, 1, pe->p.fogSampler, vol ? (IDirect3DBaseTexture9*)g_volTex : NULL);
+            ++g_ftFogged;
+        }
         g_inDraw = true;               // our own Set* calls below come back through the hooks
         dev->SetVertexShader(ve->soft);
         dev->SetPixelShader(pe->soft);
-        ++g_spSoft;
+        if (soft) ++g_spSoft;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         g_inDraw = false;
-        Log("fault 0x%08lX in a particle draw: soft particles and height fog off for this session",
+        Log("fault 0x%08lX in a particle / transparent draw: soft particles and height fog off for this session",
             GetExceptionCode());
         return false;
     }
@@ -841,16 +1138,19 @@ void Atmosphere_AfterDraw(IDirect3DDevice9* dev)
         Saved& s = g_saved;
         dev->SetVertexShader(s.vs);
         dev->SetPixelShader(s.ps);
-        for (int i = 0; i < 5; ++i) dev->SetPixelShaderConstantF(s.k[i], s.c[i], 1);
-        dev->SetTexture(s.sampler, s.tex);
-        for (int i = 0; i < 6; ++i) dev->SetSamplerState(s.sampler, kSs[i], s.ss[i]);
-        if (s.tex) s.tex->Release();
+        for (int i = s.nk - 1; i >= 0; --i) dev->SetPixelShaderConstantF(s.k[i], s.c[i], 1);
+        for (int j = 0; j < 2; ++j) {
+            if (s.smp[j] < 0) continue;
+            dev->SetTexture(s.smp[j], s.tex[j]);
+            for (int i = 0; i < 6; ++i) dev->SetSamplerState(s.smp[j], kSs[i], s.ss[j][i]);
+            if (s.tex[j]) s.tex[j]->Release();
+        }
         if (s.vs) s.vs->Release();
         if (s.ps) s.ps->Release();
         memset(&s, 0, sizeof(s));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
-        Log("fault 0x%08lX restoring after a particle draw: off for this session", GetExceptionCode());
+        Log("fault 0x%08lX restoring after a particle / transparent draw: off for this session", GetExceptionCode());
     }
 }
 
@@ -878,6 +1178,20 @@ static __declspec(naked) void RibbonThunk()
         call dword ptr [g_ribbonOrig]
         dec g_inParticles
         ret
+    }
+}
+
+// 0x823CB0: thiscall(scene, pass), ret 4. Every draw inside is transparent
+// (passes 1 and 2) and comes after our frame pass: fog them in their shaders.
+static DWORD g_sceneOrig = kSceneDrawFn;
+static __declspec(naked) void TransparentThunk()
+{
+    __asm {
+        inc g_inTransparent
+        push dword ptr [esp + 4]
+        call dword ptr [g_sceneOrig]
+        dec g_inTransparent
+        ret 4
     }
 }
 
@@ -1322,6 +1636,7 @@ static void RenderVolume(IDirect3DDevice9* dev, IDirect3DSurface9* rt, const Atm
     dev->SetPixelShader(g_psVolComp);
     DrawFullScreen(dev);
     ++g_volFrames;
+    g_volFrame = g_frame;              // the transparent draws read it too
 }
 
 // Where the mist lies: on the ground the player last stood on. A jump keeps it
@@ -1561,6 +1876,38 @@ static void Poll()
     }
 }
 
+// The fog tail's constants for this frame (fogtail_shaders.hlsl c0..c20), the
+// same numbers the frame's own sky haze, height fog and shafts were drawn with.
+static void MakeTailConstants(const AtmosInputs& in, float base, bool haze)
+{
+    float (*c)[4] = g_tailC;
+    memset(g_tailC, 0, sizeof(g_tailC));
+    c[0][0] = in.proj[0]; c[0][1] = in.proj[5]; c[0][2] = in.proj[8]; c[0][3] = in.proj[9];
+    c[1][0] = in.worldZ[0]; c[1][1] = in.worldZ[1]; c[1][2] = in.worldZ[2];
+    // the height fog, as RenderAtmosphere drew it (weight 0 when it did not)
+    float under = (in.fogEnd - 60.0f) / 80.0f;
+    under = under < 0 ? 0 : under > 1 ? 1 : under;
+    float dc = g_fogDensity * expf(-(in.camZ - base) / g_fogFalloff);
+    if (dc > 1.0f) dc = 1.0f;
+    float weight = g_fog ? under * in.outdoor : 0.0f;
+    if (!(weight > 0.001f && dc > 0.0f)) weight = 0.0f;
+    c[2][0] = dc; c[2][1] = 1.0f / g_fogFalloff; c[2][2] = g_fogStart; c[2][3] = g_fogMax;
+    c[3][0] = ((in.fogColor >> 16) & 0xFF) / 255.0f;
+    c[3][1] = ((in.fogColor >> 8) & 0xFF) / 255.0f;
+    c[3][2] = (in.fogColor & 0xFF) / 255.0f;
+    c[3][3] = weight;
+    for (int r = 0; r < 3; ++r)
+        for (int j = 0; j < 3; ++j)
+            c[4 + r][j] = in.v2w[r][j];
+    // the sky's haze (c11.w = 0 when there is none: no haze, the colours unused)
+    if (haze)
+        memcpy(c[7], g_hazeCopy[7], sizeof(float) * 4 * 10);
+    // the shafts: only if the texture was drawn this frame
+    c[18][0] = g_volFrame == g_frame ? g_volStrength : 0.0f;
+    c[18][1] = g_volDistance;
+    g_tailFrame = g_frame;
+}
+
 static void RunPass(IDirect3DDevice9* dev)
 {
     BYTE* gx = kGxDevice;
@@ -1651,7 +1998,11 @@ static void RunPass(IDirect3DDevice9* dev)
     g_drop.outdoor = g_outdoor;
 
     float base = FogBase(in.camZ, Finite(kCameraPos, 3) ? kCameraPos : NULL);
-    if (!RenderAtmosphere(dev, depth, depthTex, dd, rt, in, g_fog != 0, base)) {
+    bool haze = Sky_HazeConstants(g_hazeCopy);
+    bool ran = RenderAtmosphere(dev, depth, depthTex, dd, rt, in, g_fog != 0, base);
+    if (ran)
+        MakeTailConstants(in, base, haze);
+    if (!ran) {
         if (!g_failed) Log("could not create the pass objects this frame");
     } else if (!g_saidRun) {
         g_saidRun = true;
@@ -1667,6 +2018,10 @@ static void RunPass(IDirect3DDevice9* dev)
             "not patchable %u); shaders patched vs %d / ps %d; fog colour %08X end %.0f yd, weight %.2f, camera z "
             "%.1f, base %.1f", g_frame, g_spDraws, g_spSoft, g_spNoDepth, g_spOpaque, g_spBlend, g_spShader, g_vsN,
             g_psN, in.fogColor, in.fogEnd, g_lastFogA, in.camZ, base);
+    if (g_frame % 3600 == 0 && g_transOk)
+        Log("frame %lu: transparent-pass draws %u, fogged %u (blend unknown %u, shaders not patchable %u, no "
+            "constants this frame %u); sky haze %d, fog tail %s", g_frame, g_ftDraws, g_ftFogged, g_ftBlend,
+            g_ftShader, g_ftStale, haze ? 1 : 0, !g_fogTrans ? "off" : g_tail.ok ? "on" : "unreadable");
     if (g_frame % 3600 == 0 && g_volOn)
         Log("frame %lu: volumetrics drawn %u frames; this frame atlas %d, sun weight %.2f, lights %d", g_frame,
             g_volFrames, in.vol && in.vol->atlas ? 1 : 0, in.vol ? in.vol->sunWeight : 0.0f,
@@ -1783,6 +2138,23 @@ void Atmosphere_Install()
                WriteCall(kSiteBatch, (void*)&BatchThunk) && WriteCall(kSiteRibbon, (void*)&RibbonThunk);
     if (!g_partOk)
         Log("the particle passes are not hooked: soft particles off (height fog unaffected)");
-    Log("installed (follows %s, now %s; HeightFog %d, GroundMist %d, SoftParticles %d, Volumetrics %d; chained "
-        "after 0x%08lX)", kCVarName, g_active ? "on" : "off", g_fog, g_mist, g_soft, g_volOn, next);
+    LoadTail();
+    g_transOk = g_tail.ok && Sig(kSceneDrawFn, kSceneDrawSig, sizeof(kSceneDrawSig), "M2 scene pass draw");
+    for (int i = 0; i < 3 && g_transOk; ++i)
+        if (CallTarget(kSiteTransparent[i]) != kSceneDrawFn) {
+            Log("0x%08lX calls 0x%08lX, not the scene pass draw (another mod?)", kSiteTransparent[i],
+                CallTarget(kSiteTransparent[i]));
+            g_transOk = false;
+        }
+    for (int i = 0; i < 3 && g_transOk; ++i)
+        if (!WriteCall(kSiteTransparent[i], (void*)&TransparentThunk)) {
+            Log("could not patch 0x%08lX", kSiteTransparent[i]);
+            g_transOk = i > 0;         // the ones before stay hooked and work
+            break;
+        }
+    if (!g_transOk)
+        Log("the transparent model passes are not hooked: see-through models and particles miss the haze");
+    Log("installed (follows %s, now %s; HeightFog %d, GroundMist %d, SoftParticles %d, Volumetrics %d, "
+        "FogTransparent %d; chained after 0x%08lX)", kCVarName, g_active ? "on" : "off", g_fog, g_mist, g_soft,
+        g_volOn, g_fogTrans, next);
 }

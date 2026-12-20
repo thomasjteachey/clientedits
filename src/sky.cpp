@@ -162,6 +162,8 @@ static DWORD g_lastTick = 0;
 static bool  g_nightHooked = false;
 static float g_nightOutdoor = 1.0f;    // eased player-outdoors for the night
 static float g_nightNow = 0.0f;        // the night's share this frame, 0..1 (Sky_NightDarkness)
+static float g_hazeC[19][4];           // the last drawn pass's constants (Sky_HazeConstants)
+static bool  g_hazeFresh = false;      // drawn with haze since atmosphere.cpp last took them
 static DWORD g_bandsSeen[kBandCount], g_bandsOrig[kBandCount];
 static bool  g_bandsHave = false;
 static int   g_lastNightLog = -1;
@@ -463,6 +465,11 @@ static bool RenderSky(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDirect3D
 {
     float c[19][4], replace = 0, haze = 0;
     BuildConstants(in, dd.Width, dd.Height, c, replace, haze);
+    g_hazeFresh = false;
+    if (haze > 0.001f) {               // handed to atmosphere.cpp for the transparent draws
+        memcpy(g_hazeC, c, sizeof(g_hazeC));
+        g_hazeFresh = true;
+    }
     if (replace <= 0.001f && haze <= 0.001f && c[13][3] <= 0.001f)
         return false;
     if (!EnsureObjects(dev))
@@ -623,6 +630,14 @@ static void __cdecl LightDerive_Hook()
         }
     }
     ((void (__cdecl*)())kLightDerive)();
+}
+
+bool Sky_HazeConstants(float out[19][4])
+{
+    if (!g_hazeFresh) return false;
+    g_hazeFresh = false;
+    memcpy(out, g_hazeC, sizeof(g_hazeC));
+    return true;
 }
 
 float Sky_NightDarkness()
