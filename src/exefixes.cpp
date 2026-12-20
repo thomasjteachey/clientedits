@@ -36,6 +36,17 @@
 //   `mov edi, 64`) say SIZE, and the round alpha mask builder 0x6176A0 (size
 //   in eax, returns a {flags, count, bytes} block) answers SIZE with our own
 //   mask. Start-up only: textures made at 64 must not meet a 256 mask.
+//
+// HDFonts (Lexara, github.com/Stormhand-dev/Lexara---HD-Font-Renderer-for-WoW-3.3.5,
+// GPL-3.0; built from its 1.0.3 source with the static runtime)
+//   A separate DLL that draws the game's text with multi-channel signed
+//   distance fields. client-tweaks.zip carries it in Lexara\ (lexara.dll,
+//   skia.dll, its licence and where its source is); this only LoadLibrary's
+//   it, as St0ny's "Lexara loader" patch does. It hooks the game's font code
+//   (0x6C3FC0..0x6C8CC0), the client's FreeType (0x991050..0x993370) and the
+//   device creation 0x682CB0, none of which this DLL touches. Not loaded when
+//   the font renderer is already hooked (a Lexara installed as dsound.dll or
+//   version.dll). Start-up only.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -68,6 +79,7 @@ static const BYTE  kSiteReadSig[]    = { 0xB8, 0x40, 0x00, 0x00, 0x00 };
 static const BYTE  kSiteMaskSig[]    = { 0xBF, 0x40, 0x00, 0x00, 0x00 };
 static const DWORD kMaskFn           = 0x006176A0;   // mask builder, size in eax
 static const BYTE  kMaskFnSig[]      = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x05, 0x00, 0x00 };
+static const DWORD kFontRenderBatch  = 0x006C53A0;   // CGxuFont render batch: Lexara's first detour
 
 // ------------------------------------------------------------------ settings
 static int  g_lightsStay  = 1;
@@ -75,6 +87,7 @@ static int  g_solidZoom   = 1;
 static int  g_iconSnap    = 1;
 static int  g_hdPortraits = 1;
 static int  g_portraitSize = 256;
+static int  g_hdFonts     = 0;        // off until tried in a real client (it loads during start-up)
 static char g_dir[MAX_PATH];
 static char g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -166,6 +179,7 @@ void ExeFixes_LoadSettings(const char* dir)
     g_hdPortraits = GetPrivateProfileIntA("ExeFixes", "HDPortraits", 1, g_ini) != 0;
     int size = GetPrivateProfileIntA("ExeFixes", "PortraitSize", 256, g_ini);
     g_portraitSize = size < 64 ? 64 : size > 512 ? 512 : size;
+    g_hdFonts = GetPrivateProfileIntA("ExeFixes", "HDFonts", 0, g_ini) != 0;
     IniTime(g_iniTime);
 }
 
@@ -320,6 +334,24 @@ static bool InstallHdPortraits(int size)
     return ok;
 }
 
+// ------------------------------------------------------------------ HD fonts
+static const char* LoadLexara()
+{
+    if (!g_hdFonts) return "off";
+    if (Readable((const void*)kFontRenderBatch, 1) && *(const BYTE*)kFontRenderBatch == 0xE9)
+        return "already hooked (another Lexara?), ours not loaded";
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%sLexara\\lexara.dll", g_dir);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return "Lexara\\lexara.dll missing";
+    // Its own folder first for skia.dll.
+    HMODULE h = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!h) {
+        Log("HD fonts: LoadLibrary(%s) failed, error %lu", path, GetLastError());
+        return "failed to load";
+    }
+    return *(const BYTE*)kFontRenderBatch == 0xE9 ? "on" : "loaded, but the font code is not hooked";
+}
+
 // ------------------------------------------------------------------ install
 void ExeFixes_Install()
 {
@@ -334,6 +366,7 @@ void ExeFixes_Install()
     ApplyLive();
     g_snapOk = InstallIconSnap();
     bool hd = g_hdPortraits && InstallHdPortraits(g_portraitSize);
+    Log("HD fonts (Lexara): %s", LoadLexara());
     Log("installed: LightsStay %d%s, SolidZoom %d%s, IconSnap %d%s, HDPortraits %d (%s)",
         g_lightsStay, g_lightOk ? "" : " (unavailable)", g_solidZoom, g_zoomOk ? "" : " (unavailable)",
         g_iconSnap, g_snapOk ? "" : " (unavailable)", g_hdPortraits,

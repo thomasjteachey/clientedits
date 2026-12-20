@@ -94,6 +94,7 @@ static Option g_opts[] = {
     { "centurionSolidZoom",        "ExeFixes", "SolidZoom",      "1",   0, 0 },
     { "centurionIconSnap",         "ExeFixes", "IconSnap",       "1",   0, 0 },
     { "centurionHDPortraits",      "ExeFixes", "HDPortraits",    "1",   0, 0 },
+    { "centurionHDFonts",          "ExeFixes", "HDFonts",        "0",   0, 0 },
     // 1 once CenturionGraphics.lua has given the game's own view CVars (farclip,
     // grass, object detail) Centurion's defaults, so it happens once per install
     { "centurionViewDefaults",     "View",   "DefaultsApplied",  "0",   0, 0 },

@@ -7,6 +7,7 @@
 //   [ExeFixes] IconSnap     icons in text (|T..|t) land on whole pixels
 //   [ExeFixes] HDPortraits  unit-frame portraits render at 256 px (stock 64);
 //                           read at start-up only (needs a client restart)
+//   [ExeFixes] HDFonts      loads Lexara\lexara.dll (HD text); start-up only
 #pragma once
 
 // Read [ExeFixes] from AnimSpeedFix.ini (dir = folder of this DLL, with the
