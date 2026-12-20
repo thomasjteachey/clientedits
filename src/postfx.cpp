@@ -90,6 +90,7 @@
 #include "gfxoptions.h"
 #include "renderscale.h"
 #include "lighting.h"
+#include "sky.h"
 
 
 // ------------------------------------------------------------------ client ABI
@@ -136,6 +137,16 @@ static float g_shoulder     = 0.8f;    // linear value where the roll-off starts
 static float g_expStrength  = 0.5f;    // (now / adapted)^this
 static float g_expMin       = 0.55f;   // exposure range while adapting
 static float g_expMax       = 1.8f;
+// Auto exposure may brighten a dark frame up to ExposureMax; at night with
+// darker nights on (sky.cpp) the ceiling comes down toward 1, so the eye does
+// not simply adapt the night back to day brightness.
+static float ExposureCeiling()
+{
+    float n = Sky_NightDarkness();
+    if (!(n > 0.0f)) return g_expMax;
+    if (n > 1.0f) n = 1.0f;
+    return g_expMax + (1.0f - g_expMax) * n;
+}
 static float g_expDarkSec   = 1.2f;    // time constant into the dark
 static float g_expBrightSec = 0.5f;    // and into the light
 static char  g_dir[MAX_PATH];
@@ -710,7 +721,7 @@ static bool RunPass(IDirect3DDevice9* dev, bool aa, bool sharpen)
             amb[0], amb[1], amb[2], 0,
             dir[0], dir[1], dir[2], 0,
             g_contrast, g_shoulder, g_expStrength, log2f(g_expMin),
-            log2f(g_expMax), (g_brightness - 50.0f) * 0.005f, 1.0f + (g_userContrast - 50.0f) * 0.01f, 0,
+            log2f(ExposureCeiling()), (g_brightness - 50.0f) * 0.005f, 1.0f + (g_userContrast - 50.0f) * 0.01f, 0,
         };
         dev->SetPixelShader(g_psGrade);
         dev->SetPixelShaderConstantF(0, c, 5);

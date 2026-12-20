@@ -116,7 +116,8 @@ function CenturionGraphics_NewPage(frameName, name, parent, titleText, subtitleT
 		local on = Get(MASTER) == "1";
 		for _, check in ipairs(self.checks) do
 			check:SetChecked(Get(check.cvar) == "1");
-			if ( check.cvar ~= MASTER ) then
+			-- a box with .always set (a fix to the game itself) works without Centurion graphics
+			if ( check.cvar ~= MASTER and not check.always ) then
 				if ( on ) then
 					BlizzardOptionsPanel_CheckButton_Enable(check, true);
 				else
@@ -329,7 +330,7 @@ local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "2.00", centurionGI = "0", centurionMaterials = "0",
 	  centurionPointLights = "0", centurionPointLightStrength = "2.00",
-	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45" });
+	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45", centurionLightsStay = "1" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -379,6 +380,26 @@ if ( HAS_GI or HAS_POINT ) then
 			"How brightly torches, fires and spells light what is around them.", 0, 2, 0.05, point, 4, -18);
 		lightLastIsSlider = true;
 	end
+end
+
+-- Right column, under the lights: lights that stay on while their torch is
+-- off-screen (exefixes.cpp, from St0ny's patcher), on a DLL that has it. A fix
+-- to the game itself, so it works with Centurion graphics off too.
+if ( Get("centurionLightsStay") ) then
+	local tip = "A torch, brazier or spell keeps lighting the people and things beside it when you turn "..
+		"the camera away from it, instead of switching off the moment it leaves the screen.";
+	local stay;
+	if ( lightLast ) then
+		stay = lighting:Check("LightsStay", "centurionLightsStay", "Lights stay on", tip, lightLast,
+			lightLastIsSlider and -4 or 0, lightLastIsSlider and -20 or -2);
+	else
+		local light = lighting:Header("Light", shadows, 200, 0);
+		light:ClearAllPoints();
+		light:SetPoint("TOPLEFT", shadows, "TOPLEFT", 200, 0);
+		stay = lighting:Check("LightsStay", "centurionLightsStay", "Lights stay on", tip, light, -2, -6);
+	end
+	stay.always = true;
+	lightLast, lightLastIsSlider = stay, false;
 end
 
 -- Right column, below it: surface detail and sheen (materials.cpp), on a DLL

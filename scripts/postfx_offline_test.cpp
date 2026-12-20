@@ -30,6 +30,7 @@ void FrameCheck_Enter(IDirect3DDevice9*, int, bool) {}       // framecheck.inl (
 void FrameCheck_Leave(IDirect3DDevice9*, int) {}
 bool Lighting_InShadowScene() { return false; }   // lighting.cpp
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
+float Sky_NightDarkness() { return 0.0f; }  // sky.cpp: darker nights (no client here)
 #include <math.h>
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")

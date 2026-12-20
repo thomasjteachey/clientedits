@@ -13,3 +13,9 @@ void Sky_LoadSettings(const char* dir);
 // before Atmosphere_Install, so a frame runs lighting, then the sky, then the
 // height fog and sun shafts. Fails safe on any mismatch.
 void Sky_Install();
+
+// Darker nights: how far into the night the world is darkened right now, 0..1
+// (time of day x the player being outdoors on an open-world map; 0 when off).
+// postfx.cpp lowers auto exposure's ceiling by it, so the eye does not just
+// adapt the night back to day brightness.
+float Sky_NightDarkness();

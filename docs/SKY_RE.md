@@ -80,3 +80,22 @@ under ~60 yd: under water) the pass does nothing.
   suns; `Discs = 0` fixes that until it is confirmed).
 - Zones that draw no sky (some instances): the pass relies on the outdoors flag;
   a void painted blue somewhere would need a check on the bands.
+
+## Darker nights (sky.cpp, 2026-12-20)
+
+Every path of the per-frame band fill (`0x7F3920`, from the light update
+`0x7816F0`) ends at `0x7F333B call 0x7EE750`, which derives the world's draw
+colours (0xD38C70..0xD38CB8) from the bands; the fog colour 0xD38B8C is band 8
+(`0x7F171A mov eax, [0xD38BF4]`), read afterwards by `0x7F16F0`. sky.cpp takes
+that call: it scales the bands for the night, then runs the stock derive.
+
+- Time of day: `0xD38B04`, a float 0..1 (`* 2880.0` at 0x7F3314 = half-minutes).
+- Current map: `0xADFBC4` (0x781726 compares it with 530).
+- Night share: dusk 20:00 -> 23:00, full to 03:00, gone by 06:00; times the
+  eased player-outdoors flag; only on `[Sky] NightMaps` (0, 1, 530, 571).
+- Ambient and direct x (1 - 0.7 d), sky / fog / cloud / water bands
+  x (1 - 0.55 d), sun and halo (9, 10) untouched; d = share x NightDarkness.
+- If the bands were not refilled since our last write, the saved originals are
+  used, so nothing compounds.
+- postfx.cpp lowers auto exposure's ceiling toward 1 by the same share
+  (Sky_NightDarkness), or the eye would adapt the night away.

@@ -47,9 +47,39 @@ note:SetJustifyH("LEFT");
 note:SetJustifyV("TOP");
 note:SetHeight(24); -- a FontString only wraps when it has a height
 
+-- Fixes to the game itself (src/exefixes.cpp, from St0ny's AIO patcher), one
+-- box each, between the name markers and the outline (Combo points anchors
+-- under the outline, so it stays last). Each CVar is the DLL's; without it the
+-- box is greyed out.
+local FIXES = {
+	{ "centurionSolidZoom", "CenturionSolidZoomCheck", "Keep your character solid when the camera is close",
+	  "Your character no longer fades away when you bring the camera right up to it." },
+	{ "centurionHDPortraits", "CenturionHDPortraitsCheck", "HD portraits",
+	  "The faces in the unit frames (yours, your target's, your party's) are drawn four times sharper.\n\n"..
+	  "Takes effect the next time you start the game." },
+	{ "centurionIconSnap", "CenturionIconSnapCheck", "Sharp icons in text",
+	  "Icons inside text (raid markers, coins, quest marks) sit on whole pixels, so they stay crisp "..
+	  "instead of blurring at some interface scales." },
+};
+local fixAnchor, fixY = check, -36;
+for _, fix in ipairs(FIXES) do
+	local box = CreateFrame("CheckButton", fix[2], panel, "InterfaceOptionsCheckButtonTemplate");
+	box:SetPoint("TOPLEFT", fixAnchor, "BOTTOMLEFT", 0, fixY);
+	_G[fix[2].."Text"]:SetText(fix[3]);
+	box.tooltipText = fix[4];
+	box.cvar = fix[1];
+	box:SetScript("OnClick", function(self)
+		local on = self:GetChecked() and "1" or "0";
+		SetCVar(self.cvar, on);
+		PlaySound(on == "1" and "igMainMenuOptionCheckBoxOn" or "igMainMenuOptionCheckBoxOff");
+	end);
+	fix.box = box;
+	fixAnchor, fixY = box, -2;
+end
+
 local OUTLINE = "centurionOutline";
 local outline = CreateFrame("CheckButton", "CenturionOutlineCheck", panel, "InterfaceOptionsCheckButtonTemplate");
-outline:SetPoint("TOPLEFT", check, "BOTTOMLEFT", 0, -36);
+outline:SetPoint("TOPLEFT", fixAnchor, "BOTTOMLEFT", 0, -8);
 CenturionOutlineCheckText:SetText("Outline your target and the unit under the cursor");
 
 local outlineNote = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
@@ -87,6 +117,19 @@ panel:SetScript("OnShow", function()
 		CenturionNameTagsCheckText:SetFontObject("GameFontHighlight");
 		check:SetChecked(value ~= "0");
 		note:SetText("Which kind of character each player is. Takes effect at once and is remembered.");
+	end
+	for _, fix in ipairs(FIXES) do
+		local ok, v = pcall(GetCVar, fix[1]);
+		local text = _G[fix[2].."Text"];
+		if ( not ok or v == nil ) then
+			fix.box:SetChecked(false);
+			fix.box:Disable();
+			text:SetFontObject("GameFontDisable");
+		else
+			fix.box:Enable();
+			text:SetFontObject("GameFontHighlight");
+			fix.box:SetChecked(v ~= "0");
+		end
 	end
 	local ok, value = pcall(GetCVar, OUTLINE);
 	if ( not ok or value == nil ) then

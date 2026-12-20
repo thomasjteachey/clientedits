@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gfxoptions.h"
+#include "exefixes.h"
 
 static const DWORD kCVarRegister      = 0x00767FC0;   // cdecl, 9 args (nametag.cpp)
 static const BYTE  kCVarRegisterSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53 };
@@ -86,6 +87,13 @@ static Option g_opts[] = {
     { "centurionSkyCloudCover",    "Sky",    "CloudCover",       "0.40", 0.0f, 1.0f },
     { "centurionSkyHaze",          "Sky",    "Haze",             "1",   0, 0 },
     { "centurionSkyHazeStrength",  "Sky",    "HazeMax",          "0.40", 0.0f, 1.0f },
+    { "centurionDarkNights",       "Sky",    "DarkNights",       "1",   0, 0 },
+    { "centurionNightDarkness",    "Sky",    "NightDarkness",    "0.50", 0.0f, 1.0f },
+    // exefixes.cpp (St0ny's patcher fixes); they work with Centurion graphics off
+    { "centurionLightsStay",       "ExeFixes", "LightsStay",     "1",   0, 0 },
+    { "centurionSolidZoom",        "ExeFixes", "SolidZoom",      "1",   0, 0 },
+    { "centurionIconSnap",         "ExeFixes", "IconSnap",       "1",   0, 0 },
+    { "centurionHDPortraits",      "ExeFixes", "HDPortraits",    "1",   0, 0 },
     // 1 once CenturionGraphics.lua has given the game's own view CVars (farclip,
     // grass, object detail) Centurion's defaults, so it happens once per install
     { "centurionViewDefaults",     "View",   "DefaultsApplied",  "0",   0, 0 },
@@ -295,6 +303,7 @@ void GfxOptions_WorldLuaReady()
 
 void GfxOptions_Poll()
 {
+    ExeFixes_Poll();                   // rate-limited itself; also follows hand edits of the ini
     if (!g_ok || !g_registered) return;
     DWORD now = GetTickCount();
     if ((int)(now - g_nextPoll) < 0) return;

@@ -77,6 +77,19 @@ static const BYTE  kLightBlockSig[]  = { 0xB8, 0x00, 0x8B, 0xD3, 0x00, 0xC3 };
 static const int kBandAmbient = 0, kBandDirect = 1, kBandTop = 2, kBandMiddle = 3, kBand1 = 4,
                  kBand2 = 5, kBandSmog = 6, kBandSun = 9, kBandHalo = 10, kBandCount = 18;
 
+// Darker nights: the per-frame light update fills the 18 band colours, every
+// path ending at 0x7F333B `call 0x7EE750`, which derives the world's draw
+// colours from them (0xD38C70..0xD38CB8); the fog colour 0xD38B8C is band 8,
+// read later in the same update (0x7F16F0). So the call is ours: scale the
+// bands by the night, then the stock derive. 0xD38B04 = time of day, 0..1
+// (x 2880 = half-minutes); 0xADFBC4 = the current map id.
+static const DWORD kSiteLightDerive  = 0x007F333B;
+static const DWORD kLightDerive      = 0x007EE750;
+static const BYTE  kLightDeriveSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x28, 0x8B, 0x15, 0xD8, 0x8B, 0xD3, 0x00 };
+#define kDayTime       (*(const float*)0x00D38B04)
+#define kCurrentMapId  (*(const int*)0x00ADFBC4)
+#define kBandsRW       ((DWORD*)0x00D38BD4)
+
 static const DWORD kGetActiveGuid      = 0x004D3790;
 static const BYTE  kGetActiveGuidSig[] = { 0x64, 0x8B, 0x0D, 0x2C, 0x00, 0x00, 0x00, 0xA1 };
 static const DWORD kObjectPtr          = 0x004D4DB0;
@@ -124,6 +137,10 @@ static float g_hazeMax    = 0.5f;      // [Sky] HazeMax
 static float g_hazeDist   = 1200.0f;   // [Sky] HazeDistance: yards for the haze to reach 63% of HazeMax
 static float g_glow       = 1.0f;      // [Sky] Glow: the sun glow's gain
 static float g_skyboxKeep = 1.0f;      // [Sky] SkyboxKeep: 1 = a skybox stays untouched
+static int   g_darkNights = 1;         // [Sky] DarkNights (centurionDarkNights)
+static float g_nightDark  = 0.5f;      // [Sky] NightDarkness 0..1 (centurionNightDarkness)
+static int   g_nightMaps[16] = { 0, 1, 530, 571 };   // [Sky] NightMaps: open-world maps only
+static int   g_nightMapN  = 4;
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -142,6 +159,12 @@ static float g_outdoor = 1.0f;
 static DWORD g_lastSkybox = 0xFFFFFFFF;
 static double g_time = 0.0;
 static DWORD g_lastTick = 0;
+static bool  g_nightHooked = false;
+static float g_nightOutdoor = 1.0f;    // eased player-outdoors for the night
+static float g_nightNow = 0.0f;        // the night's share this frame, 0..1 (Sky_NightDarkness)
+static DWORD g_bandsSeen[kBandCount], g_bandsOrig[kBandCount];
+static bool  g_bandsHave = false;
+static int   g_lastNightLog = -1;
 
 static IDirect3DDevice9*            g_dev   = NULL;
 static IDirect3DVertexDeclaration9* g_decl  = NULL;
@@ -248,6 +271,17 @@ static void ReadSettings()
     g_hazeDist   = IniFloat("HazeDistance", 1200.0f, 50.0f, 20000.0f);
     g_glow       = IniFloat("Glow", 1.0f, 0.0f, 3.0f);
     g_skyboxKeep = IniFloat("SkyboxKeep", 1.0f, 0.0f, 1.0f);
+    g_darkNights = GetPrivateProfileIntA("Sky", "DarkNights", 1, g_ini) != 0;
+    g_nightDark  = IniFloat("NightDarkness", 0.5f, 0.0f, 1.0f);
+    char maps[128];
+    GetPrivateProfileStringA("Sky", "NightMaps", "0,1,530,571", maps, sizeof(maps), g_ini);
+    g_nightMapN = 0;
+    for (char* tok = maps; *tok && g_nightMapN < 16;) {
+        while (*tok == ' ' || *tok == ',') ++tok;
+        if (!*tok) break;
+        g_nightMaps[g_nightMapN++] = atoi(tok);
+        while (*tok && *tok != ',') ++tok;
+    }
 }
 
 void Sky_LoadSettings(const char* dir)
@@ -508,6 +542,94 @@ static bool BodyDir(const float* body, float* out)
     return true;
 }
 
+// ------------------------------------------------------------------ darker nights
+static float SmoothStep(float a, float b, float x)
+{
+    float t = Clamp01((x - a) / (b - a));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// How far into the night it is, 0..1: dusk from 20:00, darkest 23:00 to 03:00,
+// light again by 06:00 (game time).
+static float NightShare()
+{
+    float t = kDayTime;
+    if (!_finite(t)) return 0.0f;
+    t -= floorf(t);
+    float h = t * 24.0f;
+    return h >= 12.0f ? SmoothStep(20.0f, 23.0f, h) : 1.0f - SmoothStep(3.0f, 6.0f, h);
+}
+
+static bool NightMap()
+{
+    int map = kCurrentMapId;
+    for (int i = 0; i < g_nightMapN; ++i)
+        if (g_nightMaps[i] == map) return true;
+    return false;
+}
+
+static DWORD ScaleColor(DWORD c, float k)
+{
+    DWORD out = c & 0xFF000000;
+    for (int sh = 0; sh < 24; sh += 8) {
+        float v = (float)((c >> sh) & 0xFF) * k + 0.5f;
+        out |= (DWORD)(v > 255.0f ? 255.0f : v) << sh;
+    }
+    return out;
+}
+
+static void DarkenBands()
+{
+    DWORD* b = kBandsRW;
+    // The update refills the bands every frame; if it ever did not, our own
+    // last write is still there: start again from what the game gave.
+    if (g_bandsHave && memcmp(b, g_bandsSeen, sizeof(g_bandsSeen)) == 0)
+        memcpy(b, g_bandsOrig, sizeof(g_bandsOrig));
+    else
+        memcpy(g_bandsOrig, b, sizeof(g_bandsOrig));
+
+    float night = 0.0f;
+    if (g_active && g_darkNights && g_nightDark > 0.0f && NightMap())
+        night = NightShare() * g_nightOutdoor;
+    g_nightNow = night;
+    float d = night * g_nightDark;
+    if (d > 0.001f) {
+        float world = 1.0f - 0.7f * d;   // ambient and direct light
+        float air = 1.0f - 0.55f * d;    // sky, fog, clouds, water
+        for (int i = 0; i < kBandCount; ++i) {
+            if (i == kBandSun || i == kBandHalo) continue;   // the moon keeps its glow
+            b[i] = ScaleColor(b[i], i <= kBandDirect ? world : air);
+        }
+    }
+    memcpy(g_bandsSeen, b, sizeof(g_bandsSeen));
+    g_bandsHave = true;
+
+    int bucket = (int)(night * 10.0f + 0.5f);
+    if (bucket != g_lastNightLog && (bucket == 0 || bucket == 10 || g_lastNightLog < 0)) {
+        g_lastNightLog = bucket;
+        Log("darker nights: map %d, time %.3f, night %.2f, darkness %.2f (ambient %08lX -> %08lX)", kCurrentMapId,
+            kDayTime, night, g_nightDark, g_bandsOrig[0], b[0]);
+    }
+}
+
+static void __cdecl LightDerive_Hook()
+{
+    if (!g_failed) {
+        __try {
+            DarkenBands();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_failed = true;
+            Log("fault 0x%08lX darkening the night: the sky is stock for this session", GetExceptionCode());
+        }
+    }
+    ((void (__cdecl*)())kLightDerive)();
+}
+
+float Sky_NightDarkness()
+{
+    return g_nightHooked ? g_nightNow : 0.0f;
+}
+
 static void Poll()
 {
     DWORD now = GetTickCount();
@@ -644,6 +766,11 @@ static void __cdecl Sky_Frame()
     if (g_failed) return;
     __try {
         Poll();
+        if (g_nightHooked && g_darkNights && g_nightDark > 0.0f) {
+            bool outdoors = true;
+            PlayerOutdoors(outdoors);
+            g_nightOutdoor += ((outdoors ? 1.0f : 0.0f) - g_nightOutdoor) * 0.05f;
+        }
         if (!g_active || !g_sky)
             return;
         BYTE* gx = kGxDevice;
@@ -701,4 +828,15 @@ void Sky_Install()
     }
     Log("installed (follows %s, now %s; Enabled %d, Clouds %d, Haze %d; chained after 0x%08lX)",
         kCVarName, g_active ? "on" : "off", g_sky, g_clouds, g_haze, next);
+
+    if (CallTarget(kSiteLightDerive) == kLightDerive && Sig(kLightDerive, kLightDeriveSig, sizeof(kLightDeriveSig),
+                                                            "light derive 0x7EE750")) {
+        g_nightHooked = WriteCall(kSiteLightDerive, (void*)&LightDerive_Hook);
+        Log(g_nightHooked ? "darker nights: hooked 0x%08X (DarkNights %d, darkness %.2f, %d maps)"
+                          : "darker nights: could not patch 0x%08X", kSiteLightDerive, g_darkNights, g_nightDark,
+            g_nightMapN);
+    } else {
+        Log("darker nights: 0x%08X does not call 0x%08X (another mod?); nights stay stock", kSiteLightDerive,
+            kLightDerive);
+    }
 }

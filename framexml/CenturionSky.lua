@@ -26,7 +26,8 @@ local sky = CenturionGraphics_NewPage("VideoOptionsCenturionSkyPanel", "Sky",
 	VideoOptionsCenturionGraphicsPanel.name, "Sky",
 	"The sky above and the air between you and the horizon. Needs Centurion graphics on.",
 	{ centurionSky = "1", centurionSkyClouds = "1", centurionSkyCloudCover = "0.40",
-	  centurionSkyHaze = "1", centurionSkyHazeStrength = "0.40" });
+	  centurionSkyHaze = "1", centurionSkyHazeStrength = "0.40",
+	  centurionDarkNights = "1", centurionNightDarkness = "0.50" });
 
 -- Left column: the sky and its clouds
 local above = sky:Header("Sky", sky.subtitle, 0, -14);
@@ -38,8 +39,20 @@ local skyBox = sky:Check("Sky", "centurionSky", "Realistic sky",
 local clouds = sky:Check("SkyClouds", "centurionSkyClouds", "Clouds",
 	"Soft, drifting clouds lit from the sun's side, with thin high streaks above them, in place of "..
 	"the game's flat cloud layer.", skyBox, 0, -2);
-sky:Slider("SkyCloudCover", "centurionSkyCloudCover", "Cloud amount",
+local cover = sky:Slider("SkyCloudCover", "centurionSkyCloudCover", "Cloud amount",
 	"How much of the sky the clouds cover.", 0, 1, 0.05, clouds, 4, -18);
+
+-- Below: darker nights (sky.cpp), on a DLL that has it. Not tied to Realistic sky.
+local nightSlider;
+if ( Get("centurionDarkNights") ) then
+	local night = sky:Header("Night", cover, -4, -26);
+	local dark = sky:Check("DarkNights", "centurionDarkNights", "Darker nights",
+		"Out in the open world, night falls for real: it darkens after sunset, is darkest from 11 PM to "..
+		"3 AM and lightens toward sunrise, so torches, fires and spells stand out.\n\n"..
+		"Inside buildings, dungeons, raids and battlegrounds nothing changes.", night, -2, -6);
+	nightSlider = sky:Slider("NightDarkness", "centurionNightDarkness", "Night darkness",
+		"How dark the darkest hours get.", 0, 1, 0.05, dark, 4, -18);
+end
 
 -- Right column: the air
 local air = sky:Header("Distance", above, 0, 0);
@@ -62,7 +75,7 @@ function sky:extraRefresh()
 		end
 	end
 	for _, slider in ipairs(self.sliders) do
-		if ( not (on and self.owners[slider]:GetChecked()) ) then
+		if ( slider ~= nightSlider and not (on and self.owners[slider]:GetChecked()) ) then
 			BlizzardOptionsPanel_Slider_Disable(slider);
 		end
 	end

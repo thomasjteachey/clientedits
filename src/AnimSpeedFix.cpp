@@ -55,6 +55,7 @@
 #include "reactive.h"
 #include "skillshot.h"
 #include "portrait.h"
+#include "exefixes.h"
 #include "gamepad.h"
 #include "lighting.h"
 #include "postfx.h"
@@ -582,6 +583,13 @@ static void Install(HMODULE self)
     // its unit-frame portrait, as in WC3. Other models are untouched. [Portrait], ON.
     Portrait_LoadSettings(g_dir);
     Portrait_Install();
+
+    // Small Wow.exe fixes from St0ny's AIO patcher (exefixes.cpp): lights stay
+    // on off-screen, no character fade when zoomed in, sharp icons in text, HD
+    // unit-frame portraits. [ExeFixes], all ON; the Centurion Graphics pages
+    // switch them (gfxoptions.cpp), HD portraits after a restart.
+    ExeFixes_LoadSettings(g_dir);
+    ExeFixes_Install();
 
     // Controller support (XInput): left stick = the movement keys (backpedal
     // included), right stick = the client's own joystick camera, buttons = key
