@@ -5,6 +5,8 @@
 // Checks (on a real D3D9 device, no game):
 //   names     a fake CGxTex whose owner holds "World\Foo\Bar.blp" tags its texture.
 //   blp       BLP2 A8R8G8B8 without alpha loads with gloss 0.5; DXT1 is re-blocked as DXT5.
+//   trailer   a pack map's trailer (made for a 64x64 DXT1 diffuse, CRC of its
+//             16x16 level) matches that texture, not a changed or bigger one.
 //   generate  a texture whose brightness rises along u gets a map tilting toward -u.
 //   patch     a ps_3_0 world shader (texld from s0 off v0) gets both variants; a
 //             ps_2_0 one and one without a texture only the zero variant.
@@ -123,6 +125,50 @@ static void TestBlp(CheckFn check)
     check("blp: DXT1 loads re-blocked as DXT5 (gloss 0.5)", t && d.Format == D3DFMT_DXT5, (double)d.Format);
     if (t) t->Release();
     check("blp: a truncated file is refused", LoadBlp(g_dev, blp, 1000) == NULL, 0);
+}
+
+static void TestTrailer(CheckFn check)
+{
+    IDirect3DTexture9* d = NULL;
+    if (FAILED(g_dev->CreateTexture(64, 64, 0, 0, D3DFMT_DXT1, D3DPOOL_MANAGED, &d, NULL))) {
+        check("trailer: a DXT1 test texture", false, 0);
+        return;
+    }
+    for (UINT l = 0; l < d->GetLevelCount(); ++l) {
+        D3DSURFACE_DESC ld;
+        d->GetLevelDesc(l, &ld);
+        D3DLOCKED_RECT lr;
+        d->LockRect(l, &lr, NULL, 0);
+        UINT bw = (ld.Width + 3) / 4, bh = (ld.Height + 3) / 4;
+        for (UINT y = 0; y < bh; ++y)
+            for (UINT x = 0; x < bw * 8; ++x) ((BYTE*)lr.pBits)[y * lr.Pitch + x] = (BYTE)(x * 7 + y * 13 + l);
+        d->UnlockRect(l);
+    }
+    // the 16x16 level (2): 4 rows of 4 blocks, as the pack's CRC covers it
+    BYTE blocks[128];
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 32; ++x) blocks[y * 32 + x] = (BYTE)(x * 7 + y * 13 + 2);
+    DWORD crc = Crc32(0, blocks, sizeof(blocks));
+    static BYTE file[1172 + 24];
+    memset(file, 0, sizeof(file));
+    BYTE* t = file + 1172;
+    memcpy(t, "CNM1", 4);
+    WORD dims[4] = { 64, 64, 16, 16 };
+    memcpy(t + 4, dims, 8);
+    memcpy(t + 12, &crc, 4);
+    check("trailer: a map made for this texture matches it", MatchesDiffuse(d, file, sizeof(file)), crc);
+    DWORD other = crc ^ 1;
+    memcpy(t + 12, &other, 4);
+    check("trailer: one made for other art (another CRC) does not", !MatchesDiffuse(d, file, sizeof(file)), 0);
+    memcpy(t + 16, &crc, 4);
+    check("trailer: ...unless its _s twin's CRC matches", MatchesDiffuse(d, file, sizeof(file)), 0);
+    WORD smaller[2] = { 32, 32 };
+    memcpy(t + 4, smaller, 4);
+    check("trailer: a map made for a smaller texture (an HD swap) does not", !MatchesDiffuse(d, file, sizeof(file)),
+          0);
+    memset(t, 0, 24);
+    check("trailer: no trailer: trusted", MatchesDiffuse(d, file, sizeof(file)), 0);
+    d->Release();
 }
 
 static void TestGenerate(CheckFn check)
@@ -346,6 +392,7 @@ bool NM_Setup(IDirect3DDevice9* dev, CheckFn check)
 
     TestNames(check);
     TestBlp(check);
+    TestTrailer(check);
     TestGenerate(check);
     // the generated map hangs on the stripes now? (MapFor makes it on the first draw)
     TestPatch(check);

@@ -127,7 +127,7 @@ static bool      g_indepMask = false, g_indepDepth = false;   // D3DPMISCCAPS_IN
 // counters for the log
 static unsigned g_nTagged = 0, g_nLoaded = 0, g_nGenerated = 0, g_nNone = 0, g_nFull = 0, g_nZero = 0,
                 g_nPsFull = 0, g_nPsZero = 0, g_nPsBad = 0, g_nPs2 = 0, g_nPs3 = 0, g_nPsLayered = 0,
-                g_nLayered = 0;
+                g_nLayered = 0, g_nMismatch = 0;
 
 static void Log(const char* fmt, ...)
 {
@@ -358,7 +358,56 @@ static IDirect3DTexture9* LoadBlp(IDirect3DDevice9* dev, const BYTE* d, DWORD n)
     return tex;
 }
 
-static IDirect3DTexture9* LoadMapFile(IDirect3DDevice9* dev, const char* diffuse)
+// The normal-map pack's files (scripts/make_normal_pack.py) end in a 24-byte
+// trailer naming the diffuse each was made from: 'CNM1', the source's width and
+// height, a check level's width and height (u16 each), then the CRC-32 of that
+// level's DXT blocks in Foo.blp and in Foo_s.blp (0: none). An optional art pack
+// (HD Textures, Alt World) swaps the diffuse under the same name: then the map
+// is skipped and one is generated from the texture really drawn.
+static DWORD Crc32(DWORD crc, const BYTE* p, size_t n)
+{
+    static DWORD table[256];
+    if (!table[1])
+        for (DWORD i = 0; i < 256; ++i) {
+            DWORD c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    crc = ~crc;
+    while (n--) crc = table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+static bool MatchesDiffuse(IDirect3DBaseTexture9* base, const BYTE* data, DWORD size)
+{
+    if (size < 1172 + 24 || memcmp(data + size - 24, "CNM1", 4) != 0) return true;    // no trailer: trusted
+    const BYTE* t = data + size - 24;
+    UINT sw = *(const WORD*)(t + 4), sh = *(const WORD*)(t + 6), lw = *(const WORD*)(t + 8), lh = *(const WORD*)(t + 10);
+    DWORD c0 = *(const DWORD*)(t + 12), c1 = *(const DWORD*)(t + 16);
+    if (!base || base->GetType() != D3DRTYPE_TEXTURE || !sw || !sh) return true;
+    IDirect3DTexture9* tex = (IDirect3DTexture9*)base;
+    D3DSURFACE_DESC d0;
+    if (FAILED(tex->GetLevelDesc(0, &d0))) return true;
+    if ((UINT64)d0.Width * sh != (UINT64)d0.Height * sw || d0.Width > sw)
+        return false;                     // another shape, or bigger: not the texture it was made from
+    if (!c0 && !c1) return true;
+    UINT bb = d0.Format == D3DFMT_DXT1 ? 8 : (d0.Format == D3DFMT_DXT3 || d0.Format == D3DFMT_DXT5) ? 16 : 0;
+    if (!bb) return true;                 // only DXT data is compared
+    for (UINT l = 0; l < tex->GetLevelCount(); ++l) {
+        D3DSURFACE_DESC d;
+        if (FAILED(tex->GetLevelDesc(l, &d)) || d.Width != lw || d.Height != lh) continue;
+        D3DLOCKED_RECT lr;
+        if (FAILED(tex->LockRect(l, &lr, NULL, D3DLOCK_READONLY))) return true;
+        UINT bw = (lw + 3) / 4, bh = (lh + 3) / 4;
+        DWORD crc = 0;
+        for (UINT y = 0; y < bh; ++y) crc = Crc32(crc, (const BYTE*)lr.pBits + y * lr.Pitch, bw * bb);
+        tex->UnlockRect(l);
+        return crc == c0 || crc == c1;
+    }
+    return true;
+}
+
+static IDirect3DTexture9* LoadMapFile(IDirect3DDevice9* dev, const char* diffuse, IDirect3DBaseTexture9* base)
 {
     char name[MAX_PATH + 8];
     size_t n = strlen(diffuse);
@@ -373,6 +422,11 @@ static IDirect3DTexture9* LoadMapFile(IDirect3DDevice9* dev, const char* diffuse
         data = ReadGameFile(name, size);
     }
     if (!data) return NULL;
+    if (!MatchesDiffuse(base, data, size)) {
+        if (g_nMismatch++ < 20) Log("%s was made for another %s (an art pack swaps it): generated instead", name, diffuse);
+        free(data);
+        return NULL;
+    }
     IDirect3DTexture9* t = LoadBlp(dev, data, size);
     free(data);
     if (!t) Log("%s: not a BLP2 this loader reads (palette, DXT1/3/5 or A8R8G8B8): skipped", name);
@@ -536,7 +590,7 @@ static IDirect3DTexture9* MapFor(IDirect3DDevice9* dev, IDirect3DBaseTexture9* b
     IDirect3DTexture9* map = NULL;
     if (g_set.loadFiles && named) {
         name[ns < sizeof(name) ? ns : sizeof(name) - 1] = 0;
-        map = LoadMapFile(dev, name);
+        map = LoadMapFile(dev, name, base);
         if (map) ++g_nLoaded;
     }
     if (!map && g_set.generate) {
