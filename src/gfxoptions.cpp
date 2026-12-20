@@ -61,7 +61,7 @@ static Option g_opts[] = {
     { "centurionRenderScale",    "PostFX",   "RenderScale",      "100", 50.0f, 100.0f },
     { "centurionHeightFog",      "Atmosphere", "HeightFog",      "1",   0, 0 },
     { "centurionSoftParticles",  "Atmosphere", "SoftParticles",  "1",   0, 0 },
-    { "centurionVolumetrics",    "Atmosphere", "Volumetrics",    "0",   0, 0 },
+    { "centurionVolumetrics",    "Atmosphere", "Volumetrics",    "1",   0, 0 },
     { "centurionVolumetricStrength", "Atmosphere", "VolumetricStrength", "2.0", 0.0f, 2.0f },
     { "centurionWeather",        "Weather",    "Precipitation",  "1",   0, 0 },
     { "centurionWeatherDensity", "Weather",    "Density",        "1.0", 0.0f, 2.0f },
