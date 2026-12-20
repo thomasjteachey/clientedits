@@ -175,6 +175,53 @@ int main(int argc, char** argv)
     g_logLeft = 0;
     BuildCamera();
 
+    // spell and fire light: particles (format 8: position, colour, uv) -> one light
+    {
+        struct PV { float p[3]; DWORD c; float uv[2]; };
+        PV q[8];
+        for (int i = 0; i < 8; ++i) {          // two green-gold quads 1 yd apart around (10, 20, 5)
+            q[i].p[0] = 10.0f + ((i & 1) ? 0.5f : -0.5f) + (i >= 4 ? 1.0f : 0.0f);
+            q[i].p[1] = 20.0f + ((i & 2) ? 0.5f : -0.5f);
+            q[i].p[2] = 5.0f;
+            q[i].c = 0xFF80FF40;              // a = 1, r 0.5, g 1, b 0.25
+            q[i].uv[0] = q[i].uv[1] = 0;
+        }
+        float off[3] = { 100.0f, 0.0f, 0.0f };
+        SpLight L = {};
+        bool ok = SpLightFrom((const BYTE*)q, sizeof(PV), 12, 8, 1.0f, off, 1.0f, L);
+        Check("spell light: made from glowing particles", ok, ok ? 1.0f : 0.0f);
+        Check("spell light: at their centre, camera offset added",
+              fabsf(L.w[0] - 110.5f) < 0.01f && fabsf(L.w[1] - 20.0f) < 0.01f && fabsf(L.w[2] - 5.0f) < 0.01f, L.w[0]);
+        Check("spell light: their hue (green strongest, then red, then blue)",
+              L.col[1] > L.col[0] && L.col[0] > L.col[2] && L.col[2] > 0, L.col[1]);
+        Check("spell light: reaches past them, within 3..14 yd", L.r >= 3.0f && L.r <= 14.0f, L.r);
+        for (int i = 0; i < 8; ++i) q[i].c = 0x00FFFFFF;     // fully transparent, SRCALPHA blend
+        Check("spell light: invisible particles light nothing",
+              !SpLightFrom((const BYTE*)q, sizeof(PV), 12, 8, 1.0f, off, 1.0f, L), 0.0f);
+
+        // into a view: the world-fixed frame round a camera at the origin looking down +y
+        FrameInputs fi = {};
+        fi.proj[0] = fi.proj[5] = 1.0f; fi.proj[11] = 1.0f;
+        float rows[16] = { 1, 0, 0, 0,   0, 0, 1, 0,   0, 1, 0, 0,   100, 0, 0, 1 };   // view x = world x, view z = world y
+        memcpy(fi.viewToWorld, rows, sizeof(rows));
+        fi.farLimit = 1000.0f;
+        int cur = g_spCur ^ 1;
+        g_spN[cur] = 1;
+        g_sp[cur][0].w[0] = 110.0f; g_sp[cur][0].w[1] = 20.0f; g_sp[cur][0].w[2] = 5.0f;
+        g_sp[cur][0].col[0] = g_sp[cur][0].col[1] = g_sp[cur][0].col[2] = 1.0f; g_sp[cur][0].r = 6.0f;
+        bool spOk = g_spOk; g_spOk = true;
+        PlUse use[4];
+        int n = SpPrepare(fi, use, 0, 4);
+        Check("spell light: placed in the view (10 right, 20 ahead, 5 up)",
+              n == 1 && fabsf(use[0].v[0] - 10.0f) < 0.01f && fabsf(use[0].v[2] - 20.0f) < 0.01f &&
+              fabsf(use[0].v[1] - 5.0f) < 0.01f, n ? use[0].v[2] : -1.0f);
+        float fall = n ? 1.0f / (use[0].att[0] + use[0].att[2] * 36.0f) : 0;
+        Check("spell light: falls to 2% at its radius", n && fabsf(fall - 0.02f) < 0.002f, fall);
+        g_sp[cur][0].w[1] = -20.0f;                          // behind the camera
+        Check("spell light: behind the camera is left out", SpPrepare(fi, use, 0, 4) == 0, 0.0f);
+        g_spN[cur] = 0; g_spOk = spOk;
+    }
+
     HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
     Compile_t compile = dc ? (Compile_t)GetProcAddress(dc, "D3DCompile") : NULL;
     if (!compile) { printf("d3dcompiler_47.dll not found\n"); return 2; }

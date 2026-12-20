@@ -108,9 +108,7 @@ vertex get the light again per pixel on top (the strength slider covers it).
   happens to read as text, not a source path.
 * `Light.dbc` (`DBFilesClient\Light.dbc` 0x00A5D2B8) is the zone sky/ambient
   light table (areas, not point lights): not a point-light source.
-* Particle and ribbon emitter colours: not used in v1. A fire whose model has
-  no light block lights nothing; a follow-up could add a light per additive
-  emitter (colour from the emitter's colour track, radius from its size).
+* Particle emitters: see "Spell and fire light" below (2026-12-20).
 
 ## Not covered in v1 / to check in a client
 
@@ -120,3 +118,34 @@ vertex get the light again per pixel on top (the strength slider covers it).
   them, so there is nothing to collect.
 * vs_1_1 shader permutations (very old cards) carry no instruction lengths;
   they are not classified, so no lights are collected there.
+
+## Spell and fire light: glowing particles (2026-12-20)
+
+A projectile (Wrath, Fireball) or a fire whose model has no light block gives
+the engine nothing to upload, so the harvest above misses it. Verified
+statically:
+
+* `0x0097A580` CParticleEmitter2 draw (thiscall; stack: vertices, format,
+  vertex count, index count; `ret 0x10`). It sets an identity world matrix
+  (gx vtable +0xA4), hands gx the CPU vertex array through `0x00681B00`
+  (pointer, format index), then draws (gx vtable +0xA8). So particle vertices
+  are plain CPU memory in the game's camera-relative world frame.
+* Callers: `0x008210EB` (the M2 scene's particle-batch pass, 0x821100) and
+  `0x0097E8A8` (the emitter's own draw). Both are re-pointed to
+  `EmitterDrawHook` in lighting.cpp.
+* `0x00A2DA18` vertex format table, 16 bytes each: {elements, element count,
+  stride, flags}. Flags 0x1 position (12), 0x8 normal (12), 0x10 colour
+  (D3DCOLOR), 0x40 / 0x80 texcoord sets (8 each), laid out in that order.
+  Format 8 = position, colour, uv (24 bytes); 7 = position, colour (16).
+
+Each emitter call whose D3D draw blends additively (DESTBLEND ONE, SRC ONE or
+SRCALPHA) becomes one light: brightness-weighted centre of its vertices (+ the
+camera position when the view has no translation, as ReadCamNow), the
+particles' hue, brightness 1 - exp(-glow) (x1.4, x SpellLightStrength),
+radius 1.5 x spread + 3 yd (3..14), falloff 1 / (1 + q d^2) reaching 2% at the
+radius. Emitters within 1.5 yd merge. Only the world camera (projection equal
+to our last pass's) counts. Particles draw after our pass, so a frame uses the
+previous frame's list, kept in the world-fixed frame. The same lights feed the
+volumetric fog glow. Ini: [Lighting] SpellLights, SpellLightStrength; it
+follows PointLights (the page's "Point lights" box already promises spells).
+Not covered: ribbons (0x980B70) and alpha-blended (non-additive) effects.

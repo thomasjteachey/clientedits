@@ -211,6 +211,8 @@ static float g_plStrength    = 1.0f;
 static int   g_plMax         = 32;      // lights drawn per frame, nearest first (8 per draw)
 static float g_plRadius      = 40.0f;   // no light reaches further (yards)
 static int   g_plDebug       = 0;       // 1 = the light gain as grey
+static int   g_spOn          = 1;       // spell and fire light from glowing particles
+static float g_spStrength    = 1.0f;
 // Sun shadow quality (centurionShadowQuality, ShadowQuality): 1 = Low, the two
 // cascades with their fixed 3x3 filter, sized by the ShadowMapSize / ShadowSplit /
 // ShadowDistance keys as before; 2 = High and 3 = Ultra set those themselves and
@@ -451,6 +453,8 @@ static void ReadSettings()
     g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
     g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
     g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);
+    g_spOn          = IniInt  ("SpellLights",     1,     0, 1);
+    g_spStrength    = IniFloat("SpellLightStrength", 1.0f, 0.0f, 3.0f);
     g_giOn          = IniInt  ("GI",              1,     0, 1);
     g_giStrength    = IniFloat("GIStrength",      1.0f,  0.0f, 4.0f);
     g_giRadius      = IniFloat("GIRadius",        5.0f,  0.5f, 30.0f);
@@ -1383,6 +1387,164 @@ static void PlHarvest()
     }
 }
 
+// --- spell and fire light: glowing particles as point lights
+// A Wrath bolt, a fireball or a campfire whose model has no light block gives
+// the game nothing to upload, so the harvest above never sees it. Their glow is
+// particles: CParticleEmitter2's draw 0x97A580 (thiscall: vertices, format,
+// vertex count, index count; ret 0x10) hands gx a plain CPU vertex array
+// (0x681B00) in the world (identity world matrix, the game's camera-relative
+// frame), the format an index into the table at 0xA2DA18 ({elements, count,
+// stride, flags}; flags 0x1 position, 0x8 normal, 0x10 colour, 0x40 / 0x80
+// texcoords, in that order: format 8 = position, colour, uv, 24 bytes). It is
+// called from the M2 scene's batch pass (0x8210EB) and the emitter's own draw
+// (0x97E8A8). Each call is one emitter: when the game draws it additively (its
+// D3D draw inside the call, DESTBLEND ONE), its particles become one light at
+// their brightness-weighted centre, in their colour, reaching past their
+// spread. Particles draw after our pass, so a frame lights with the previous
+// frame's emitters (kept in the world-fixed frame, so a turning camera does not
+// drag them). [Lighting] SpellLights / SpellLightStrength; follows PointLights.
+struct SpLight { float w[3], col[3], r; };
+enum { kSpCap = 48 };
+static SpLight   g_sp[2][kSpCap];      // [frame & 1]: the frame being drawn, and the one before
+static int       g_spN[2] = { 0, 0 };
+static int       g_spCur = 0;
+static bool      g_spOk = false;       // the call sites are ours
+static int       g_spIn = 0;           // inside an emitter draw
+static bool      g_spAdd = false;      // its D3D draw blended additively
+static float     g_spAlphaW = 1.0f;    // 1 = SRCALPHA source (colour x alpha), 0 = ONE
+static float     g_spRefP0 = 0, g_spRefP5 = 0;   // the world camera's projection at our last pass
+static unsigned  g_spEmitters = 0, g_spLit = 0, g_spOtherCam = 0, g_spBadFmt = 0;
+
+static const DWORD kEmitterDraw   = 0x0097A580;
+static const BYTE  kEmitterDrawSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x50, 0x83, 0x3D, 0x30, 0xD5, 0xB2, 0x00, 0x00 };
+static const DWORD kSiteEmitBatch = 0x008210EB;
+static const DWORD kSiteEmitOwn   = 0x0097E8A8;
+static const DWORD kVertexFormats = 0x00A2DA18;   // 16 bytes each: elements, count, stride, flags
+
+typedef void (__thiscall* EmitterDraw_t)(void*, const void*, int, int, int);
+static bool ReadMatrices(BYTE* gx, float* view, float* proj);
+
+// Called from the draw hooks while inside an emitter draw: how it blends.
+static void SpNoteBlend(IDirect3DDevice9* d)
+{
+    DWORD on = FALSE, src = 0, dst = 0;
+    d->GetRenderState(D3DRS_ALPHABLENDENABLE, &on);
+    d->GetRenderState(D3DRS_SRCBLEND, &src);
+    d->GetRenderState(D3DRS_DESTBLEND, &dst);
+    if (on && dst == D3DBLEND_ONE && (src == D3DBLEND_ONE || src == D3DBLEND_SRCALPHA)) {
+        g_spAdd = true;
+        g_spAlphaW = src == D3DBLEND_SRCALPHA ? 1.0f : 0.0f;
+    }
+}
+
+// Particles -> one light (world-fixed position = vertex + off). false = too faint
+// or too spread out to be a lamp. Pure: the offline test calls it.
+static bool SpLightFrom(const BYTE* v, DWORD stride, DWORD colOff, int count, float alphaW,
+                        const float* off, float strength, SpLight& L)
+{
+    double sw = 0, sx = 0, sy = 0, sz = 0, sr = 0, sg = 0, sb = 0;
+    for (int i = 0; i < count; ++i) {
+        const BYTE* p = v + i * stride;
+        const float* pos = (const float*)p;
+        DWORD c = *(const DWORD*)(p + colOff);     // D3DCOLOR (BGRA in memory)
+        float a = ((c >> 24) & 0xFF) / 255.0f;
+        float k = alphaW > 0 ? a : 1.0f;
+        float r = ((c >> 16) & 0xFF) / 255.0f * k, g = ((c >> 8) & 0xFF) / 255.0f * k, b = (c & 0xFF) / 255.0f * k;
+        float lum = 0.3f * r + 0.59f * g + 0.11f * b;
+        if (!(lum > 0.002f) || !_finite(pos[0] + pos[1] + pos[2])) continue;
+        sw += lum; sx += lum * pos[0]; sy += lum * pos[1]; sz += lum * pos[2];
+        sr += r; sg += g; sb += b;
+    }
+    if (!(sw > 0.01)) return false;
+    float c3[3] = { (float)(sx / sw), (float)(sy / sw), (float)(sz / sw) };
+    double spread = 0;
+    for (int i = 0; i < count; ++i) {
+        const float* pos = (const float*)(v + i * stride);
+        if (!_finite(pos[0] + pos[1] + pos[2])) continue;
+        float dx = pos[0] - c3[0], dy = pos[1] - c3[1], dz = pos[2] - c3[2];
+        spread += dx * dx + dy * dy + dz * dz;
+    }
+    spread = sqrt(spread / count);
+    if (!(spread < 60.0)) return false;                  // a sky-wide emitter (weather) is no lamp
+
+    // colour: the particles' hue; brightness grows with how much glows (four
+    // vertices a particle, the texture's mean about a quarter of full), easing
+    // toward 1 so a big fire is bright but never blinding
+    double total = (sr + sg + sb) / 3.0 / 4.0 * 0.25;
+    float bright = (float)(1.0 - exp(-total * 1.5)) * 1.4f * strength;
+    double m = sr > sg ? sr : sg; if (sb > m) m = sb;
+    if (!(m > 0) || !(bright > 0.02f)) return false;
+    for (int k = 0; k < 3; ++k) L.w[k] = c3[k] + off[k];
+    L.col[0] = (float)(sr / m) * bright; L.col[1] = (float)(sg / m) * bright; L.col[2] = (float)(sb / m) * bright;
+    float r = (float)spread * 1.5f + 3.0f;
+    L.r = r < 3.0f ? 3.0f : r > 14.0f ? 14.0f : r;
+
+    return true;
+}
+
+// One emitter's particles -> one light in this frame's list.
+static void SpCollect(const BYTE* v, int fmt, int count)
+{
+    if (!v || fmt < 0 || fmt >= 14 || count < 1) return;
+    const DWORD* f = (const DWORD*)(kVertexFormats + 16 * fmt);
+    DWORD stride = f[2], flags = f[3];
+    if (!(flags & 0x1) || !(flags & 0x10) || (flags & ~0xD9u)) { ++g_spBadFmt; return; }
+    DWORD colOff = 12 + ((flags & 0x8) ? 12 : 0);
+    DWORD need = colOff + 4 + ((flags & 0x40) ? 8 : 0) + ((flags & 0x80) ? 8 : 0);
+    if (stride != need || stride > 64) { ++g_spBadFmt; return; }
+    if (count > 4096) count = 4096;
+
+    // the world camera only (not a portrait or the character preview)
+    BYTE* gx = kGxDevice;
+    float view[16], proj[16];
+    if (!gx || !ReadMatrices(gx, view, proj)) return;
+    float p0 = g_spRefP0, p5 = g_spRefP5;
+    if (!(fabsf(p0) > 1e-4f) || fabsf(proj[0] - p0) > 0.02f * fabsf(p0) || fabsf(proj[5] - p5) > 0.02f * fabsf(p5)) {
+        ++g_spOtherCam;
+        return;
+    }
+    // the camera-relative frame -> the world-fixed one (as ReadCamNow)
+    float off[3] = { 0, 0, 0 };
+    if (fabsf(view[12]) + fabsf(view[13]) + fabsf(view[14]) < 1.0f && Finite(kCameraPos, 3))
+        memcpy(off, kCameraPos, 12);
+
+    SpLight L;
+    if (!SpLightFrom(v, stride, colOff, count, g_spAlphaW, off, g_spStrength, L)) return;
+    // emitters of one effect sit together: merge them
+    int cur = g_spCur;
+    for (int j = 0; j < g_spN[cur]; ++j) {
+        SpLight& h = g_sp[cur][j];
+        float dx = h.w[0] - L.w[0], dy = h.w[1] - L.w[1], dz = h.w[2] - L.w[2];
+        if (dx * dx + dy * dy + dz * dz < 1.5f * 1.5f) {
+            for (int k = 0; k < 3; ++k) h.col[k] = h.col[k] + L.col[k] > 1.6f * g_spStrength
+                                                   ? 1.6f * g_spStrength : h.col[k] + L.col[k];
+            if (L.r > h.r) h.r = L.r;
+            ++g_spLit;
+            return;
+        }
+    }
+    if (g_spN[cur] >= kSpCap) return;
+    g_sp[cur][g_spN[cur]++] = L;
+    ++g_spLit;
+}
+
+static void __fastcall EmitterDrawHook(void* self, void* /*edx*/, const void* verts, int fmt, int count, int indices)
+{
+    bool want = g_spOk && g_spOn && g_plOn && g_active && !g_failed && !g_lightSpace && g_spIn == 0;
+    if (want) { ++g_spIn; g_spAdd = false; }
+    ((EmitterDraw_t)kEmitterDraw)(self, verts, fmt, count, indices);
+    if (!want) return;
+    --g_spIn;
+    ++g_spEmitters;
+    if (!g_spAdd) return;
+    __try {
+        SpCollect((const BYTE*)verts, fmt, count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_spOk = false;
+        Log("fault 0x%08lX reading a particle emitter: spell lights off for this session", GetExceptionCode());
+    }
+}
+
 #include "framecheck.inl"
 
 static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
@@ -1390,6 +1552,8 @@ static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const R
     FrameCheck_Present(d);
     HRESULT hr = g_realPresent(d, a, b, w, r);
     g_plCount = 0;                     // point lights: a new frame's list
+    g_spCur ^= 1;                      // spell lights: this frame's become the next pass's
+    g_spN[g_spCur] = 0;
     // a recording the game's shadow scene started this frame (it ran after our
     // pass) is kept: the frame it belongs to is the next one
     __try {
@@ -1504,6 +1668,7 @@ void Lighting_SetWaterHooks(const WaterHooks& h) { g_water = h; }
 
 static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, UINT start, UINT count)
 {
+    if (g_spIn) SpNoteBlend(d);       // inside a particle emitter's draw: additive?
     if (Atmosphere_BeforeDraw(d)) {    // a particle / ribbon draw, softened (atmosphere.cpp)
         HRESULT hr = g_realDrawPrim(d, p, start, count);
         Atmosphere_AfterDraw(d);
@@ -1532,6 +1697,7 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
 static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, INT base, UINT minIndex,
                                      UINT numVerts, UINT start, UINT count)
 {
+    if (g_spIn) SpNoteBlend(d);
     if (Atmosphere_BeforeDraw(d)) {
         HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
         Atmosphere_AfterDraw(d);
@@ -2982,6 +3148,41 @@ static int PlPrepare(const FrameInputs& in, PlUse* use, int cap)
     return n;
 }
 
+// The previous frame's spell lights, in this frame's view, appended to the list.
+static int SpPrepare(const FrameInputs& in, PlUse* use, int n, int cap)
+{
+    if (!g_spOn || !g_spOk) return n;
+    const SpLight* list = g_sp[g_spCur ^ 1];
+    int count = g_spN[g_spCur ^ 1];
+    const float* M = in.viewToWorld;
+    for (int i = 0; i < count; ++i) {
+        const SpLight& s = list[i];
+        float d[3] = { s.w[0] - M[12], s.w[1] - M[13], s.w[2] - M[14] };
+        PlUse u;
+        for (int k = 0; k < 3; ++k)
+            u.v[k] = d[0] * M[k * 4 + 0] + d[1] * M[k * 4 + 1] + d[2] * M[k * 4 + 2];
+        u.r = s.r < g_plRadius ? s.r : g_plRadius;
+        if (u.v[2] + u.r < 0.1f) continue;
+        float dist = sqrtf(u.v[0] * u.v[0] + u.v[1] * u.v[1] + u.v[2] * u.v[2]);
+        if (dist - u.r > in.farLimit) continue;
+        // falloff: 1 / (1 + q d^2), down to 2% of full at the radius
+        float m = s.col[0] > s.col[1] ? s.col[0] : s.col[1];
+        if (s.col[2] > m) m = s.col[2];
+        if (!(m > 0.02f)) continue;
+        memcpy(u.col, s.col, 12);
+        u.att[0] = 1.0f; u.att[1] = 0.0f; u.att[2] = (m / 0.02f - 1.0f) / (u.r * u.r);
+        u.order = dist - u.r;
+        int at = n < cap ? n++ : cap;
+        if (at == cap) {
+            if (u.order >= use[cap - 1].order) continue;
+            at = cap - 1;
+        }
+        while (at > 0 && use[at - 1].order > u.order) { use[at] = use[at - 1]; --at; }
+        use[at] = u;
+    }
+    return n;
+}
+
 // The light's sphere on screen (pixels), or the whole viewport when it reaches
 // the near plane.
 static RECT PlScreenRect(const FrameInputs& in, const PlUse& u)
@@ -3012,15 +3213,19 @@ static RECT PlScreenRect(const FrameInputs& in, const PlUse& u)
 static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, const float* base)
 {
     g_plLastUsed = 0;
-    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f || !g_plCount)
+    g_spRefP0 = in.proj[0]; g_spRefP5 = in.proj[5];   // what spell lights count as the world camera
+    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f || !(g_plCount || g_spN[g_spCur ^ 1]))
         return;
     PlUse use[32];
-    int n = PlPrepare(in, use, g_plMax < 32 ? g_plMax : 32);
+    int cap = g_plMax < 32 ? g_plMax : 32;
+    int n = SpPrepare(in, use, PlPrepare(in, use, cap), cap);
     g_plLastUsed = n;
     if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
-        Log("frame %lu: point lights: %d harvested (%u harvests, %u dropped), %d in another camera, %d drawn%s",
+        Log("frame %lu: point lights: %d harvested (%u harvests, %u dropped), %d in another camera, %d drawn%s; "
+            "spell lights: %d last frame (%u emitters, %u lit, %u other camera, %u odd format%s)",
             g_frameNo, g_plCount, g_plHarvests, g_plDropped, g_plLastOther, n,
-            n ? "" : " (none in reach)");
+            n ? "" : " (none in reach)", g_spN[g_spCur ^ 1], g_spEmitters, g_spLit, g_spOtherCam, g_spBadFmt,
+            g_spOk ? "" : ", not hooked");
     if (!n) return;
     // the frame's colour back to a surface colour: what the sun and sky light it with
     float lit = in.ambL + 0.5f * in.dirL;
@@ -3095,9 +3300,9 @@ static void PublishVolume(const FrameInputs& in, const Cascade* cas, bool map, i
     v.sunCol[0] = ((c >> 16) & 255) / 255.0f; v.sunCol[1] = ((c >> 8) & 255) / 255.0f; v.sunCol[2] = (c & 255) / 255.0f;
     float up = in.sunW[2] * 5.0f;
     v.sunWeight = (up < 0 ? 0 : up > 1 ? 1 : up) * g_outdoor;
-    if (g_plOn && g_plMax > 0 && g_plCount) {
+    if (g_plOn && g_plMax > 0 && (g_plCount || g_spN[g_spCur ^ 1])) {
         PlUse use[16];
-        int n = PlPrepare(in, use, 16);
+        int n = SpPrepare(in, use, PlPrepare(in, use, 16), 16);
         for (int i = 0; i < n; ++i) {
             memcpy(v.light[i].pos, use[i].v, 12);
             v.light[i].radius = use[i].r;
@@ -3777,6 +3982,14 @@ void Lighting_Install()
                  WriteCall(kSiteSunShadows, (void*)&SunShadowsHook);
     if (!g_shOk)
         Log("the game's shadow scene is not hooked: casters come from the camera's own draws");
+    // spell and fire light from glowing particles (both call sites, or neither)
+    g_spOk = Sig(kEmitterDraw, kEmitterDrawSig, sizeof(kEmitterDrawSig), "particle emitter draw") &&
+             CallTargets(kSiteEmitBatch, kEmitterDraw) && CallTargets(kSiteEmitOwn, kEmitterDraw) &&
+             Readable((const void*)kVertexFormats, 16 * 14);
+    if (g_spOk)
+        g_spOk = WriteCall(kSiteEmitBatch, (void*)&EmitterDrawHook) && WriteCall(kSiteEmitOwn, (void*)&EmitterDrawHook);
+    if (!g_spOk)
+        Log("the particle emitter draw is not hooked: no spell or fire light from particles");
     Log("installed (graphics %s): resolution %.2f, AO %.2f x %.2f yd (%d samples), shadow %.2f x %.1f yd "
         "(%d steps, %.1f yd thick), debug %d; switch = %s",
         g_active ? "on" : "off", g_resolution, g_aoStrength, g_aoRadius, g_aoSamples, g_shStrength, g_shLength,
