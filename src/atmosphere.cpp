@@ -1,7 +1,18 @@
-// atmosphere.cpp - height fog, volumetric light and soft particles for the
-// 3.3.5a world: the "Height fog", "Sun shafts and glow" and "Soft particles"
-// controls on Video Options > Centurion Graphics > World. [Atmosphere]; all
-// follow the centurionGraphics master switch.
+// atmosphere.cpp - height fog, ground mist, volumetric light and soft particles
+// for the 3.3.5a world: the "Height fog", "Ground mist", "Sun shafts and glow"
+// and "Soft particles" controls on Video Options > Centurion Graphics > World.
+// [Atmosphere]; all follow the centurionGraphics master switch.
+//
+// GROUND MIST ([Atmosphere] GroundMist, GroundMistStrength)
+//   Right after the height fog: a thin layer of mist lying on the ground round
+//   the player (atmosphere_shaders.hlsl PS_Mist). Its density falls off within
+//   a couple of yards above the player's feet (unit +0x798..+0x7A0, read with
+//   the outdoors test), drifts in slow world-space wisps, and ends some 25-45 yd
+//   from the player; each view ray is marched (12 steps) only through the part
+//   of it inside the layer. In the game's fog colour lit a little by the direct
+//   light. Outdoors only (the player's flag, as the fog), none under water or
+//   in thick close fog. Not the height fog: that one follows the camera and
+//   covers valleys far away; this one stays at your feet.
 //
 // VOLUMETRIC LIGHT (god rays and light in the air)
 //   After the height fog: a half-size march along each view ray
@@ -183,6 +194,12 @@ static float g_fogMax      = 0.6f;     // most it ever covers
 static float g_fogBelow    = 6.0f;     // base height: this far under the camera
 static float g_fogRise     = 3.0f;     // how fast the base climbs after the camera (yd/s)
 static float g_softRange   = 1.2f;     // a particle is fully faded where it meets geometry, opaque this far in front
+static int   g_mist         = 1;       // [Atmosphere] GroundMist
+static float g_mistStrength = 1.0f;    // [Atmosphere] GroundMistStrength (the page's slider)
+static float g_mistDensity  = 0.06f;   // per yard at the player's feet
+static float g_mistHeight   = 1.2f;    // yards for the density to fall to 1/e
+static float g_mistReach    = 45.0f;   // gone this far from the player (yards)
+static float g_mistMax      = 0.5f;    // most it ever covers (at strength 1)
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -206,6 +223,17 @@ static IDirect3DVertexDeclaration9* g_decl    = NULL;
 static IDirect3DVertexShader9*      g_vs      = NULL;
 static IDirect3DPixelShader9*       g_psDepth = NULL;
 static IDirect3DPixelShader9*       g_psFog   = NULL;
+static IDirect3DPixelShader9*       g_psMist  = NULL;
+static bool  g_mistBad = false;        // the shader could not be made on this device
+static float g_lastMistA = 0;          // the mist weight last drawn (for the log)
+static float g_mistAnchor = 0.0f;      // the ground the layer lies on: feet z when last on the ground
+static bool  g_mistAnchorOk = false;
+static float g_mistGround = 1.0f;      // eased: 0 while flying or swimming
+static const DWORD kUnit_Pos       = 0x798;          // x, y, z (playercollide.cpp)
+static const DWORD kUnit_MoveFlags = 0x788 + 0x44;   // CMovement flags (jumpflip.cpp)
+static const DWORD kMoveFalling    = 0x00001000;
+static const DWORD kMoveSwimming   = 0x00200000;
+static const DWORD kMoveFlying     = 0x02000000;
 static IDirect3DTexture9*           g_zTex    = NULL;   // linear view z, R32F (or R16F)
 static IDirect3DSurface9*           g_zSurf   = NULL;
 static IDirect3DStateBlock9*        g_state   = NULL;
@@ -353,6 +381,12 @@ static void ReadSettings()
     g_fogBelow   = IniFloat("FogBelow", 6.0f, -200.0f, 200.0f);
     g_fogRise    = IniFloat("FogRise", 3.0f, 0.0f, 1000.0f);
     g_softRange  = IniFloat("SoftRange", 1.2f, 0.05f, 20.0f);
+    g_mist         = GetPrivateProfileIntA("Atmosphere", "GroundMist", 1, g_ini) != 0;
+    g_mistStrength = IniFloat("GroundMistStrength", 1.0f, 0.0f, 2.0f);
+    g_mistDensity  = IniFloat("MistDensity", 0.06f, 0.0f, 1.0f);
+    g_mistHeight   = IniFloat("MistHeight", 1.2f, 0.2f, 10.0f);
+    g_mistReach    = IniFloat("MistReach", 45.0f, 5.0f, 200.0f);
+    g_mistMax      = IniFloat("MistMax", 0.5f, 0.0f, 1.0f);
     g_volOn       = GetPrivateProfileIntA("Atmosphere", "Volumetrics", 1, g_ini) != 0;
     g_volStrength = IniFloat("VolumetricStrength", 2.0f, 0.0f, 2.0f);
     g_volDensity  = IniFloat("VolumetricDensity", 0.012f, 0.0f, 0.2f);
@@ -893,6 +927,7 @@ static bool EnsureObjects(IDirect3DDevice9* dev, UINT w, UINT h)
     if (dev != g_dev) {
         g_zTex = NULL; g_zSurf = NULL; g_state = NULL; g_decl = NULL; g_vs = NULL;
         g_psDepth = NULL; g_psFog = NULL; g_zW = g_zH = 0; g_zValid = false;
+        g_psMist = NULL; g_mistBad = false;
         g_psWet = NULL; g_vsPrecip = NULL; g_psPrecip = NULL; g_precipDecl = NULL; g_precipVb = NULL;
         g_precipIb = NULL; g_copyTex = NULL; g_copySurf = NULL; g_weatherBad = false;
         g_psVol = NULL; g_psVolComp = NULL; g_volTex = NULL; g_volSurf = NULL; g_volBad = false;
@@ -956,6 +991,8 @@ struct AtmosInputs {
     float v2w[3][4];                   // world.i = dot(row.xyz, view v); w = camera world position
     float light[3];                    // the game's direct light colour
     float wet, rain;                   // how soaked (0..1), rain falling now (0..1)
+    float feet[3];                     // the ground mist's centre: the player's x, y and the ground's z
+    float mistGround;                  // 0..1: 0 while flying or swimming
     const LightingVolume* vol;         // this frame's sun map and lights (NULL: no volumetrics)
 };
 
@@ -1287,6 +1324,68 @@ static void RenderVolume(IDirect3DDevice9* dev, IDirect3DSurface9* rt, const Atm
     ++g_volFrames;
 }
 
+// Where the mist lies: on the ground the player last stood on. A jump keeps it
+// down there, a fall takes it down with the player, a teleport or a long move
+// starts over; flying and swimming fade it out (eased), so it never hangs in
+// the air or lies on the water.
+static void MistAnchor(float* feet, DWORD flags, float camZ)
+{
+    bool air = (flags & (kMoveFlying | kMoveSwimming)) != 0;
+    bool falling = (flags & kMoveFalling) != 0;
+    float z = feet[2];
+    if (!g_mistAnchorOk || !falling || z < g_mistAnchor || g_mistAnchor - z > 60.0f || z - g_mistAnchor > 15.0f ||
+        camZ < g_mistAnchor - 30.0f)
+        g_mistAnchor = z;
+    g_mistAnchorOk = true;
+    feet[2] = g_mistAnchor;
+    g_mistGround += ((air ? 0.0f : 1.0f) - g_mistGround) * 0.05f;
+}
+
+// The ground mist over the frame so far (the depth copy made, the pass states set).
+static void RenderMist(IDirect3DDevice9* dev, IDirect3DSurface9* rt, const AtmosInputs& in, float under)
+{
+    g_lastMistA = 0;
+    float weight = under * in.outdoor * in.mistGround;
+    if (!g_mist || g_mistStrength <= 0.0f || g_mistDensity <= 0.0f || weight <= 0.001f || g_mistBad)
+        return;
+    if (!g_psMist && FAILED(dev->CreatePixelShader((const DWORD*)kAtmosMistPS, &g_psMist))) {
+        g_psMist = NULL;
+        g_mistBad = true;
+        Log("the ground mist shader could not be created: no ground mist");
+        return;
+    }
+    g_lastMistA = weight;
+    float most = g_mistMax * g_mistStrength;
+    float c[11][4] = {};
+    c[0][0] = (float)in.vp.X; c[0][1] = (float)in.vp.Y; c[0][2] = (float)in.vp.Width; c[0][3] = (float)in.vp.Height;
+    c[1][0] = 1.0f / g_zW; c[1][1] = 1.0f / g_zH;
+    c[2][0] = in.proj[0]; c[2][1] = in.proj[5]; c[2][2] = in.proj[8]; c[2][3] = in.proj[9];
+    memcpy(c[5], in.v2w, sizeof(in.v2w));
+    memcpy(c[8], in.feet, sizeof(in.feet));
+    c[8][3] = (GetTickCount() % 3600000u) / 1000.0f;
+    c[9][0] = g_mistDensity * g_mistStrength; c[9][1] = 1.0f / g_mistHeight; c[9][2] = g_mistReach;
+    c[9][3] = most > 0.9f ? 0.9f : most;
+    for (int i = 0; i < 3; ++i) {
+        float fog = ((in.fogColor >> (16 - 8 * i)) & 0xFF) / 255.0f;
+        float col = fog * 0.6f + in.light[i] * 0.3f + 0.03f;
+        c[10][i] = col > 1 ? 1 : col;
+    }
+    c[10][3] = weight;
+    dev->SetPixelShaderConstantF(0, c[0], 11);
+    dev->SetRenderTarget(0, rt);
+    dev->SetViewport(&in.vp);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    dev->SetTexture(0, g_zTex);
+    dev->SetPixelShader(g_psMist);
+    DrawFullScreen(dev);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+}
+
 // Depth copy (always, for the particles) and the fog (when on). The caller has
 // checked the depth is INTZ. Returns false if the pass objects could not be made.
 static bool RenderAtmosphere(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDirect3DTexture9* depthTex,
@@ -1353,6 +1452,9 @@ static bool RenderAtmosphere(IDirect3DDevice9* dev, IDirect3DSurface9* depth, ID
         }
     }
 
+    // the ground mist, on top of the height fog
+    RenderMist(dev, rt, in, under);
+
     if (in.vol)
         RenderVolume(dev, rt, in, base, under);
 
@@ -1398,9 +1500,13 @@ static bool ReadMatrices(BYTE* gx, float* view, float* proj)
     return Finite(view, 16) && IsPerspective(proj);
 }
 
-static bool PlayerOutdoors(bool& outdoors)
+// The player's outdoors flag, and (when pos is given and the read works) the
+// player's world position (unit +0x798) and movement flags (CMovement +0x44).
+static bool PlayerOutdoors(bool& outdoors, float* pos = NULL, bool* hasPos = NULL, DWORD* moveFlags = NULL)
 {
     outdoors = true;
+    if (hasPos) *hasPos = false;
+    if (moveFlags) *moveFlags = 0;
     if (!g_outdoorOk) return false;
     __try {
         UINT64 guid = ((GetActiveGuid_t)kGetActiveGuid)();
@@ -1409,6 +1515,12 @@ static bool PlayerOutdoors(bool& outdoors)
                                                 __FILE__, __LINE__);
         if (!unit) return false;
         outdoors = ((UnitOutdoors_t)kUnitOutdoors)(unit, NULL);
+        if (pos && hasPos && Readable((BYTE*)unit + kUnit_Pos, 12)) {
+            memcpy(pos, (BYTE*)unit + kUnit_Pos, 12);
+            *hasPos = Finite(pos, 3);
+        }
+        if (moveFlags && Readable((BYTE*)unit + kUnit_MoveFlags, 4))
+            *moveFlags = *(const DWORD*)((BYTE*)unit + kUnit_MoveFlags);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1438,12 +1550,13 @@ static void Poll()
         FILETIME t;
         if (IniTime(t) && CompareFileTime(&t, &g_iniTime) != 0) {
             g_iniTime = t;
-            int fog = g_fog, soft = g_soft, vol = g_volOn, precip = g_precip, wetOn = g_wetOn;
+            int fog = g_fog, soft = g_soft, vol = g_volOn, precip = g_precip, wetOn = g_wetOn, mist = g_mist;
             ReadSettings();
-            if (fog != g_fog || soft != g_soft || vol != g_volOn || precip != g_precip || wetOn != g_wetOn)
-                Log("ini changed: HeightFog %d, SoftParticles %d, Volumetrics %d, Precipitation %d, WetSurfaces %d",
-                    g_fog, g_soft, g_volOn, g_precip, g_wetOn);
-            if (!g_fog && !g_soft && !g_volOn && !g_precip && !g_wetOn) ReleaseFrameObjects();
+            if (fog != g_fog || soft != g_soft || vol != g_volOn || precip != g_precip || wetOn != g_wetOn ||
+                mist != g_mist)
+                Log("ini changed: HeightFog %d, SoftParticles %d, Volumetrics %d, Precipitation %d, WetSurfaces %d, "
+                    "GroundMist %d", g_fog, g_soft, g_volOn, g_precip, g_wetOn, g_mist);
+            if (!g_fog && !g_soft && !g_volOn && !g_precip && !g_wetOn && !g_mist) ReleaseFrameObjects();
         }
     }
 }
@@ -1501,8 +1614,9 @@ static void RunPass(IDirect3DDevice9* dev)
     in.camZ = rel && Finite(kCameraPos, 3) ? kCameraPos[2] + camT : camT;
     in.fogColor = kFogColor;
     in.fogEnd = _finite(kFogEnd) ? kFogEnd : 1000.0f;
-    bool outdoors = true;
-    PlayerOutdoors(outdoors);
+    bool outdoors = true, hasFeet = false;
+    DWORD moveFlags = 0;
+    PlayerOutdoors(outdoors, in.feet, &hasFeet, &moveFlags);
     g_outdoor += ((outdoors ? 1.0f : 0.0f) - g_outdoor) * 0.1f;
     in.outdoor = g_outdoor;
     static LightingVolume vol;
@@ -1529,6 +1643,11 @@ static void RunPass(IDirect3DDevice9* dev)
     g_drop.proj[0] = proj[0]; g_drop.proj[1] = proj[5]; g_drop.proj[2] = proj[8]; g_drop.proj[3] = proj[9];
     memcpy(g_drop.cam, camW, 12);
     memcpy(g_drop.light, in.light, 12);
+    if (!hasFeet) {                    // no player: under the camera
+        in.feet[0] = camW[0]; in.feet[1] = camW[1]; in.feet[2] = in.camZ - 2.0f;
+    }
+    MistAnchor(in.feet, moveFlags, in.camZ);
+    in.mistGround = g_mistGround;
     g_drop.outdoor = g_outdoor;
 
     float base = FogBase(in.camZ, Finite(kCameraPos, 3) ? kCameraPos : NULL);
@@ -1538,8 +1657,10 @@ static void RunPass(IDirect3DDevice9* dev)
         g_saidRun = true;
         Log("first frame: depth copy %ux%u, height fog %d (density %.4f, falloff %.1f, start %.0f, max %.2f; "
             "camera z %.1f, base %.1f, fog colour %08X, fog %.0f..%.0f yd, weight %.2f), soft particles %d "
-            "(range %.2f yd), volumetrics %d", g_zW, g_zH, g_fog, g_fogDensity, g_fogFalloff, g_fogStart, g_fogMax, in.camZ, base,
-            in.fogColor, kFogStart, in.fogEnd, g_lastFogA, g_soft, g_softRange, g_volOn);
+            "(range %.2f yd), volumetrics %d, ground mist %d (strength %.2f, weight %.2f, feet z %.1f%s)", g_zW, g_zH,
+            g_fog, g_fogDensity, g_fogFalloff, g_fogStart, g_fogMax, in.camZ, base, in.fogColor, kFogStart, in.fogEnd,
+            g_lastFogA, g_soft, g_softRange, g_volOn, g_mist, g_mistStrength, g_lastMistA, in.feet[2],
+            hasFeet ? "" : ", no player: under the camera");
     }
     if (g_frame % 3600 == 0)
         Log("frame %lu: particle-pass draws %u, softened %u (no depth copy %u, opaque %u, other blend %u, shaders "
@@ -1597,7 +1718,7 @@ static void __cdecl Atmos_Frame()
     if (g_failed) return;
     __try {
         Poll();
-        if (!g_active || (!g_fog && !g_soft && !g_volOn && !g_precip && !g_wetOn))
+        if (!g_active || (!g_fog && !g_soft && !g_volOn && !g_precip && !g_wetOn && !g_mist))
             return;
         BYTE* gx = kGxDevice;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
@@ -1662,6 +1783,6 @@ void Atmosphere_Install()
                WriteCall(kSiteBatch, (void*)&BatchThunk) && WriteCall(kSiteRibbon, (void*)&RibbonThunk);
     if (!g_partOk)
         Log("the particle passes are not hooked: soft particles off (height fog unaffected)");
-    Log("installed (follows %s, now %s; HeightFog %d, SoftParticles %d, Volumetrics %d; chained after 0x%08lX)",
-        kCVarName, g_active ? "on" : "off", g_fog, g_soft, g_volOn, next);
+    Log("installed (follows %s, now %s; HeightFog %d, GroundMist %d, SoftParticles %d, Volumetrics %d; chained "
+        "after 0x%08lX)", kCVarName, g_active ? "on" : "off", g_fog, g_mist, g_soft, g_volOn, next);
 }

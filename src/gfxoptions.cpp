@@ -64,6 +64,8 @@ static Option g_opts[] = {
     { "centurionSoftParticles",  "Atmosphere", "SoftParticles",  "1",   0, 0 },
     { "centurionVolumetrics",    "Atmosphere", "Volumetrics",    "1",   0, 0 },
     { "centurionVolumetricStrength", "Atmosphere", "VolumetricStrength", "2.0", 0.0f, 2.0f },
+    { "centurionGroundMist",     "Atmosphere", "GroundMist",     "1",   0, 0 },
+    { "centurionGroundMistStrength", "Atmosphere", "GroundMistStrength", "1.0", 0.0f, 2.0f },
     { "centurionWeather",        "Weather",    "Precipitation",  "1",   0, 0 },
     { "centurionWeatherDensity", "Weather",    "Density",        "1.0", 0.0f, 2.0f },
     { "centurionWetSurfaces",    "Weather",    "WetSurfaces",    "1",   0, 0 },

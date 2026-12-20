@@ -1,7 +1,7 @@
 -- CenturionWorld.lua: Video Options > Centurion Graphics > World, the subpage of
 -- Centurion graphics for what the client-tweaks DLL adds to the world itself:
--- water (src/water.cpp), height fog, sun shafts, soft particles and weather
--- (src/atmosphere.cpp). Point lights moved to the Lighting page on 2026-12-20. The first page
+-- water (src/water.cpp), height fog, ground mist, sun shafts, soft particles
+-- and weather (src/atmosphere.cpp). Point lights moved to the Lighting page on 2026-12-20. The first page
 -- (CenturionGraphics.lua) keeps the master switch and the Lighting and Image pages.
 --
 -- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
@@ -31,6 +31,7 @@ local HAS_UNDERWATER = HAS_WATER and Get("centurionUnderwater") ~= nil;
 local HAS_WEATHER = Get("centurionWeather") ~= nil;
 local HAS_AIR = Get("centurionHeightFog") ~= nil;
 local HAS_VOLUMETRICS = HAS_AIR and Get("centurionVolumetrics") ~= nil;
+local HAS_MIST = HAS_AIR and Get("centurionGroundMist") ~= nil;
 
 if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
 	or not (HAS_WATER or HAS_AIR or HAS_WEATHER) ) then
@@ -117,9 +118,20 @@ if ( HAS_AIR ) then
 	local fog = Check("HeightFog", "centurionHeightFog", "Height fog",
 		"Mist gathers low down, in valleys and on the ground below you, and thins out higher up, "..
 		"in the color of the zone's own fog.", air, -2, -6);
+	local above = fog;
+	if ( HAS_MIST ) then
+		local mist = Check("GroundMist", "centurionGroundMist", "Ground mist",
+			"A thin layer of mist drifts along the ground around you, out in the open. It thins out a few "..
+			"yards up and further away, and is gone indoors, under water, while swimming and while flying.",
+			fog, 0, -2);
+		local mistStrength = Slider("GroundMistStrength", "centurionGroundMistStrength", "Mist thickness",
+			"How thick the ground mist is.", 0, 2, 0.05, mist, 4, -18);
+		owners[mistStrength] = mist;
+		above = mistStrength;
+	end
 	local soft = Check("SoftParticles", "centurionSoftParticles", "Soft particles",
 		"Spell effects, fire and smoke fade out where they meet the ground and walls instead of "..
-		"ending in a hard line.", fog, 0, -2);
+		"ending in a hard line.", above, above == fog and 0 or -4, above == fog and -2 or -18);
 	if ( HAS_VOLUMETRICS ) then
 		local shafts = Check("Volumetrics", "centurionVolumetrics", "Sun shafts and glow",
 			"Beams of sunlight through trees and past towers and ridges, and torches and spells glowing "..
@@ -212,6 +224,10 @@ end
 if ( HAS_AIR ) then
 	DEFAULTS.centurionHeightFog = "1";
 	DEFAULTS.centurionSoftParticles = "1";
+end
+if ( HAS_MIST ) then
+	DEFAULTS.centurionGroundMist = "1";
+	DEFAULTS.centurionGroundMistStrength = "1.00";
 end
 if ( HAS_VOLUMETRICS ) then
 	DEFAULTS.centurionVolumetrics = "1";

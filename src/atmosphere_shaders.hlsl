@@ -58,6 +58,84 @@ float4 PS_Fog(float2 vpos : VPOS) : COLOR
     return float4(cFogColor.rgb, saturate(a));
 }
 
+// ------------------------------------------------------------------ ground mist
+// PS_Mist  a thin layer of mist lying on the ground round the player, after the
+//          height fog: its density falls off within a couple of yards above the
+//          player's feet and drifts in slow world-space wisps. Each view ray is
+//          marched only through the part of it inside the layer and within
+//          reach of the player, so the sky (looking down over it) and the far
+//          distance get none. The blend state mixes the colour in by alpha.
+float4 cMistV2W[3] : register(c5);  // world.i = dot(row.xyz, view) + w (w = camera world position)
+float4 cMistAt     : register(c8);  // the player's feet (world xyz), time (s)
+float4 cMist       : register(c9);  // density at the feet (1/yd), 1/falloff (1/yd), reach (yd), most it covers
+float4 cMistColor  : register(c10); // colour (rgb), overall weight (w)
+
+static const int   kMistSteps = 12;
+
+float MistHash(float2 p)
+{
+    p = frac(p * float2(0.1031, 0.1137));
+    p += dot(p, p.yx + 19.19);
+    return frac((p.x + p.y) * p.x);
+}
+
+float MistNoise(float2 p)
+{
+    float2 i = floor(p), f = p - i;
+    f = f * f * (3 - 2 * f);
+    return lerp(lerp(MistHash(i), MistHash(i + float2(1, 0)), f.x),
+                lerp(MistHash(i + float2(0, 1)), MistHash(i + float2(1, 1)), f.x), f.y);
+}
+
+float MistBayer2(float2 p) { p = floor(p); return frac(p.x * 0.5 + p.y * p.y * 0.75); }
+
+float4 PS_Mist(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = vpos + 0.5;
+    float z = min(tex2Dlod(sDepth, float4(pixel * cTarget.xy, 0, 0)).r, 1.0e5);
+    float2 ndc = float2((pixel.x - cViewport.x) / cViewport.z * 2.0 - 1.0,
+                        1.0 - (pixel.y - cViewport.y) / cViewport.w * 2.0);
+    float3 ray = float3((ndc.x - cProj.z) / cProj.x, (ndc.y - cProj.w) / cProj.y, 1);
+    float3 dw = float3(dot(cMistV2W[0].xyz, ray), dot(cMistV2W[1].xyz, ray), dot(cMistV2W[2].xyz, ray));
+    float3 cam = float3(cMistV2W[0].w, cMistV2W[1].w, cMistV2W[2].w);
+    float len = length(dw);
+    // the ray in world space relative to the player's feet, by view z
+    float3 o = cam - cMistAt.xyz;
+    float top = 4.5 / cMist.y;                       // above this the layer is all but gone
+    float reach = cMist.z;
+    // view z where the ray is inside the layer: h(t) = o.z + dw.z * t <= top
+    float t0 = 0, t1 = min(z, (length(o) + reach) / len);
+    if (abs(dw.z) > 1.0e-4) {
+        float tTop = (top - o.z) / dw.z;
+        if (dw.z < 0) t0 = max(t0, tTop); else t1 = min(t1, tTop);
+    } else if (o.z > top) {
+        t1 = 0;
+    }
+    if (t1 <= t0)
+        return float4(0, 0, 0, 0);
+    float ds = (t1 - t0) / kMistSteps;
+    float jitter = MistBayer2(vpos) * 0.5 + 0.25;
+    float od = 0;
+    float2 wind = float2(0.55, 0.3) * cMistAt.w;
+    [loop] for (int i = 0; i < kMistSteps; ++i) {
+        float t = t0 + (i + jitter) * ds;
+        float3 p = o + dw * t;
+        // below the ground the player stands on (a dip, a ditch) it thins out slowly
+        float h = p.z >= 0 ? p.z : -p.z * 0.3;
+        float flat = length(p.xy);
+        float near = saturate((t * len - 2.0) / 6.0);               // not right in the lens
+        float around = 1.0 - smoothstep(reach * 0.45, reach, flat);   // round the player
+        float2 wp = (p.xy + cMistAt.xy) * 0.09 + wind * 0.09;
+        float wisp = MistNoise(wp) * 0.6 + MistNoise(wp * 2.7 + 13.1) * 0.4;
+        // wisps lift the layer's top a little and thin it in between
+        float lift = 0.6 + 0.8 * wisp;
+        float dens = cMist.x * exp(-h * cMist.y / lift) * (0.35 + 0.9 * wisp) * near * around;
+        od += dens * ds * len;
+    }
+    float a = (1.0 - exp(-od)) * cMist.w * cMistColor.w;
+    return float4(cMistColor.rgb, saturate(a));
+}
+
 // ------------------------------------------------------------------ volumetrics
 // PS_Volume     half size: the air along each view ray. Sunlight scattered
 //               toward the eye wherever the sun shadow atlas (lighting.cpp's,

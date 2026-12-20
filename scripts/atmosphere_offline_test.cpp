@@ -17,6 +17,10 @@
 //            "nothing drawn" for the cleared (sky) part.
 //   fog      ground below the camera gets fogged, ground level with the camera
 //            far less, the sky not at all; the colour is the game's fog colour.
+//   mist     ground at the player's feet 20 yd ahead gets the ground mist (more
+//            at a higher strength), the sky above none; nothing with it off,
+//            indoors, while flying, or with the player far away; a jump keeps
+//            the layer on the ground, a fall takes it down.
 //
 // Build + run: scripts\atmosphere_offline_test.bat
 #include "../src/atmosphere.cpp"
@@ -395,6 +399,122 @@ static void DepthAndFog(IDirect3DDevice9* dev, IDirect3D9* d3d)
     rt->Release(); rtTex->Release(); ds->Release(); intz->Release();
 }
 
+// ------------------------------------------------------------ ground mist
+static void MistTests(IDirect3DDevice9* dev)
+{
+    IDirect3DTexture9* intz = NULL; IDirect3DSurface9* ds = NULL;
+    if (FAILED(dev->CreateTexture(W, H, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &intz, NULL))) {
+        Check("INTZ depth texture (needed for the pass)", false, 0);
+        return;
+    }
+    intz->GetSurfaceLevel(0, &ds);
+    IDirect3DTexture9* rtTex = NULL; IDirect3DSurface9* rt = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtTex, NULL);
+    rtTex->GetSurfaceLevel(0, &rt);
+    dev->SetRenderTarget(0, rt);
+    dev->SetDepthStencilSurface(ds);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    dev->SetViewport(&vp);
+    const float n = 0.5f, f = 1000.0f;
+    float proj[16] = {};
+    proj[0] = 1.0f; proj[5] = 2.0f; proj[10] = (f + n) / (f - n); proj[11] = 1; proj[14] = -2 * f * n / (f - n);
+    AtmosInputs in = {};
+    in.vp = vp;
+    memcpy(in.proj, proj, sizeof(proj));
+    in.depthA = (1 + proj[10]) * 0.5f;
+    in.depthB = proj[14] * 0.5f;
+    in.farLimit = 1e5f;
+    // camera 2 yd above the player's feet, looking along world +x: view z = world x,
+    // view x = world y, view y = world z
+    in.worldZ[0] = 0; in.worldZ[1] = 1; in.worldZ[2] = 0;
+    in.camZ = 102;
+    in.fogColor = 0xFF4080C0;
+    in.fogEnd = 800;
+    in.outdoor = 1;
+    in.mistGround = 1;
+    float v2w[3][4] = { { 0, 0, 1, 500 }, { 1, 0, 0, 700 }, { 0, 1, 0, 102 } };
+    memcpy(in.v2w, v2w, sizeof(v2w));
+    in.feet[0] = 500; in.feet[1] = 700; in.feet[2] = 100;
+
+    // bottom half: a wall of ground 20 yd ahead; row 38 meets it at the feet's height
+    auto win = [&](float vz) { return in.depthA + in.depthB / vz; };
+    dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
+    dev->SetVertexShader(NULL); dev->SetPixelShader(NULL);
+    dev->SetFVF(D3DFVF_XYZRHW);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->BeginScene();
+    float zb = win(20.0f);
+    QVtx q[4] = { { 0, H / 2.0f, zb, 1 }, { (float)W, H / 2.0f, zb, 1 }, { 0, (float)H, zb, 1 }, { (float)W, (float)H, zb, 1 } };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(QVtx));
+    dev->EndScene();
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    D3DSURFACE_DESC dd;
+    ds->GetDesc(&dd);
+    const float base = 0x20 / 255.0f;
+    auto run = [&](float strength) {
+        g_mistStrength = strength;
+        dev->BeginScene();
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF202020, 1.0f, 0);
+        bool ok = RenderAtmosphere(dev, ds, intz, dd, rt, in, false, in.camZ - 6.0f);
+        dev->EndScene();
+        return ok;
+    };
+    g_failed = false; g_fog = 0; g_volOn = 0; g_wetOn = 0;
+    g_mist = 1; g_mistDensity = 0.06f; g_mistHeight = 1.2f; g_mistReach = 45; g_mistMax = 0.5f;
+    bool ok = run(1.0f);
+    float feet = ReadPixel(dev, rt, W / 2, 38, 0), sky = ReadPixel(dev, rt, W / 2, 2, 0);
+    float feetRed = ReadPixel(dev, rt, W / 2, 38, 2);
+    Check("mist: pass ran", ok && !g_mistBad, ok);
+    Check("mist: ground at the player's feet 20 yd ahead is misted", feet > base + 0.02f, feet);
+    Check("mist: in the fog's colour (blue rises more than red)", feet > feetRed + 0.01f, feetRed);
+    Check("mist: the sky above gets none", fabsf(sky - base) < 0.01f, sky);
+    run(2.0f);
+    float thick = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist: thicker at strength 2", thick > feet + 0.01f, thick);
+    g_mist = 0; run(1.0f);
+    float off = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist off: frame unchanged", fabsf(off - base) < 0.01f, off);
+    g_mist = 1; in.outdoor = 0; run(1.0f);
+    float indoors = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist: none indoors", fabsf(indoors - base) < 0.01f, indoors);
+    in.outdoor = 1; in.mistGround = 0; run(1.0f);
+    float flying = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist: none while flying or swimming", fabsf(flying - base) < 0.01f, flying);
+    in.mistGround = 1; in.fogEnd = 40; run(1.0f);
+    float under = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist: none under water", fabsf(under - base) < 0.01f, under);
+    in.fogEnd = 800; in.feet[0] = 500; in.feet[1] = 1000; run(1.0f);
+    float away = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist: none with the player 300 yd away", fabsf(away - base) < 0.01f, away);
+    in.feet[1] = 700; in.feet[2] = 90; run(1.0f);
+    float above = ReadPixel(dev, rt, W / 2, 38, 0);
+    Check("mist: much less on ground 10 yd above the layer", above < base + (feet - base) * 0.5f, above);
+    g_mistStrength = 1.0f;
+
+    // where the layer lies
+    g_mistAnchorOk = false; g_mistGround = 1.0f;
+    float p[3] = { 0, 0, 50 };
+    MistAnchor(p, 0, 55);
+    Check("mist anchor: the feet on the ground", fabsf(p[2] - 50) < 0.01f, p[2]);
+    p[2] = 52.5f; MistAnchor(p, kMoveFalling, 57);
+    Check("mist anchor: a jump keeps it on the ground", fabsf(p[2] - 50) < 0.01f, p[2]);
+    p[2] = 40; MistAnchor(p, kMoveFalling, 45);
+    Check("mist anchor: a fall takes it down", fabsf(p[2] - 40) < 0.01f, p[2]);
+    for (int i = 0; i < 120; ++i) { p[2] = 40; MistAnchor(p, kMoveFlying, 45); }
+    Check("mist anchor: flying fades it out", g_mistGround < 0.01f, g_mistGround);
+    for (int i = 0; i < 120; ++i) { p[2] = 40; MistAnchor(p, 0, 45); }
+    Check("mist anchor: back on the ground, back again", g_mistGround > 0.99f, g_mistGround);
+
+    dev->SetDepthStencilSurface(NULL);
+    rt->Release(); rtTex->Release(); ds->Release(); intz->Release();
+}
+
 // ------------------------------------------------------------ volumetrics
 // A flat wall at view z `wall` over the whole frame, camera level along world +x.
 static void VolumeTests(IDirect3DDevice9* dev)
@@ -698,6 +818,8 @@ int main(int argc, char** argv)
     SoftTests(dev, dir, 2);
     printf("depth copy + height fog:\n");
     DepthAndFog(dev, d3d);
+    printf("ground mist:\n");
+    MistTests(dev);
     printf("volumetrics:\n");
     VolumeTests(dev);
     WeatherTests(dev);
