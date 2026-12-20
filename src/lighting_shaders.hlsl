@@ -137,18 +137,23 @@ float3 NormalAt(float2 pixel, float3 p, out float slope)
 // silhouette or an object in front stays out; with neither side usable an axis
 // takes the face plane's own step.
 // How much a smoothing tap counts: it must lie near the face's own plane both
-// in angle (within about 20-37 degrees) and in yards (full within 0.3 x the
-// smoothing radius, none past 0.6 x). The angle alone was not enough (owner,
-// 12-20, a "ghost" of an NPC's silhouette in its torchlight): at a grazing view a tap
+// in angle (within about 20-37 degrees) and in yards (full within 0.5 x the
+// smoothing radius, none past 1 x: a tap one radius across a 30-45 degree
+// crease is 0.15-0.2 yd off it), and it must be near in 3D (full within 2
+// radii, none past 3). The angle alone was not enough (owner, 12-20, a
+// "ghost" of an NPC's silhouette in its torchlight): at a grazing view a tap
 // past a character's outline lands on its legs yards further along the floor,
 // a vector almost in the floor's plane, so the floor's normal tilted in a band
-// the shape of the character. A neighbouring face of a low-poly model is
-// centimetres off the plane, a character on the floor is far more.
+// the shape of the character. The distance cut drops those; a cut on the
+// plane distance alone tight enough to do it (0.3..0.6 x) left low-poly
+// creases faceted again (owner, 1.00152).
 float TapWeight(float3 nf, float3 a, float radius)
 {
     float off = abs(dot(nf, a));
-    return saturate((0.6 - off * rsqrt(max(dot(a, a), 1e-8))) * 4) *
-           saturate((0.6 * radius - off) / (0.3 * radius));
+    float len = sqrt(max(dot(a, a), 1e-8));
+    return saturate((0.6 - off / len) * 4) *
+           saturate((radius - off) / (0.5 * radius)) *
+           saturate((3 * radius - len) / radius);
 }
 
 float3 SmoothTangent(float2 pixel, float3 p, float3 nf, float2 o)
