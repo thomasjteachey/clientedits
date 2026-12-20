@@ -634,6 +634,17 @@ float4 PS_ShadowAlpha(float2 uv : TEXCOORD0) : COLOR
     return 0;
 }
 
+// Terrain from the sun's side (lighting.cpp "terrain from the sun's side"): a
+// tile's triangles in tile-local yards, cTerrW = the columns of tile -> the
+// cascade's clip (row vectors), drawn with PS_ShadowSolid.
+float4 cTerrW[4] : register(c0);
+
+float4 VS_ShadowTerrain(float3 p : POSITION) : POSITION
+{
+    float4 v = float4(p, 1);
+    return float4(dot(v, cTerrW[0]), dot(v, cTerrW[1]), dot(v, cTerrW[2]), dot(v, cTerrW[3]));
+}
+
 // ------------------------------------------------------------- point lights
 //
 // Pass 3 (PS_PointLights): the frame's point lights (torches, braziers, lamps,

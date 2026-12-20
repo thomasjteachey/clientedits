@@ -196,6 +196,9 @@ static float g_smBlend       = 0.6f;    // the last part of the near cascade (of
 static float g_smDistance    = 150.0f;  // no map shadow beyond this view depth (yards)
 static int   g_smDynamic     = 0;       // 1 = replay draws that read dynamic buffers too
 static float g_smReach       = 120.0f;  // casters this far towards the sun beyond a cascade (yards)
+static int   g_terrSun       = 1;       // terrain casts from the sun's side, not only what the camera drew
+static float g_terrReach     = 300.0f;  // ... from this far towards the sun (yards along the ground)
+static float g_terrRise      = 400.0f;  // ... and no higher above the cascade than this (yards)
 static float g_smBias        = 0.05f;   // yards along the light
 static float g_smSlopeBias   = 3.0f;    // D3DRS_SLOPESCALEDEPTHBIAS while drawing casters (the filter reaches 2 texels)
 static float g_smNormalOffset = 1.5f;   // texels along the surface normal before the lookup
@@ -444,6 +447,9 @@ static void ReadSettings()
     g_smBlend       = IniFloat("ShadowBlend",     0.6f,  0.0f, 0.95f);
     g_smDistance    = IniFloat("ShadowDistance",  150.0f, 10.0f, 1000.0f);
     g_smReach       = IniFloat("ShadowReach",     120.0f, 0.0f, 1000.0f);
+    g_terrSun       = IniInt  ("SunTerrain",      1,     0, 1);
+    g_terrReach     = IniFloat("SunTerrainReach", 300.0f, 0.0f, 1500.0f);
+    g_terrRise      = IniFloat("SunTerrainRise",  400.0f, 0.0f, 2000.0f);
     g_smBias        = IniFloat("ShadowBias",      0.05f, 0.0f, 2.0f);
     g_smSlopeBias   = IniFloat("ShadowSlopeBias", 3.0f,  0.0f, 16.0f);
     g_smNormalOffset = IniFloat("ShadowNormalOffset", 1.5f, 0.0f, 8.0f);
@@ -2703,7 +2709,9 @@ static bool StockShadowsDrawing()
 // our device hooks while g_lightSpace is set: recorded with their cascade and
 // skipped, so nothing reaches the screen; its clears (0x7BC1AA, 0x7BBC96) are
 // swallowed. The replay draws them with view -> world -> our cascade, where the
-// camera's own model draws went before. Terrain still comes from the camera.
+// camera's own model draws went before. Terrain comes from the client's terrain
+// box query after each cascade ("terrain from the sun's side"), and from the
+// camera's draws as before.
 static const DWORD kSiteSunShadows  = 0x0079AC21;   // call 0x7BB570 (the client's shadow update)
 static const DWORD kSunShadows      = 0x007BB570;
 static const BYTE  kSunShadowsSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24, 0xA1, 0xA8, 0x04, 0xCE };
@@ -2832,6 +2840,291 @@ static void LightSpaceEnd()
     OwnEnd();
 }
 
+// --- terrain from the sun's side
+// The game's shadow scene casts models, doodads and buildings but no terrain,
+// and the camera's terrain draws hold only the chunks the camera sees, so a
+// mesa or hill out of view (or above the top of the screen) cast nothing and
+// terrain shadows came and went as the camera turned. The client's own box
+// query (0x7A6AF0, flags 0x100 = terrain; the ground-target circle draws the
+// terrain under it with it) returns every loaded chunk inside a box, holes left
+// out, whatever the camera sees. A record (0x24 bytes at 0xCD8080, count
+// [0xCB752C], at most 32): +0 the chunk's placement (row vectors, translation
+// at +0x30), +4 the shared vertex grid 0xD25498 (x, y; 145 of 12 bytes), +0xC
+// the chunk's heights (z), +0x10 its triangles (16-bit indices into the 145),
+// +0x18 their count, +0x1C/+0x1E the lowest/highest index, +0x20 the chunk.
+// The ground under each cascade, stretched towards the sun by SunTerrainReach,
+// is asked for in tiles of 4 x 4 chunks (one query each, under the 32 cap),
+// kept as managed buffers in tile-local yards (terrain does not change; the
+// cache goes on a map change) and drawn into the cascade with its W.
+static const DWORD kTerrQuery      = 0x007A6AF0;   // cdecl(box: min xyz, max xyz; out; flags) -> al
+static const BYTE  kTerrQuerySig[] = { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x8B, 0x75, 0x10, 0x32, 0xDB,
+                                       0xF7, 0xC6, 0xF0, 0x00, 0x03, 0x00 };
+static const DWORD kTerrQState     = 0x00CB7528;   // flags (1 = full), records, -, indices used, matrices used
+static const DWORD kTerrQRecords   = 0x00CD8080;
+static const DWORD kTerrQRecSize   = 0x24, kTerrQMax = 32, kTerrQTerrain = 0x100;
+#define kTerrMapId (*(const int*)0x00ADFBC4)
+static const float kTerrTileYards  = 4.0f * 100.0f / 3.0f;   // 4 chunks of 33.33 yd
+static const int   kTerrTiles      = 192;
+static const int   kTerrFillsPerFrame = 6;
+typedef BYTE (__cdecl* TerrQuery_t)(const float* box, void* out, DWORD flags);
+
+struct TerrTile {
+    bool used;
+    int tx, ty;
+    IDirect3DVertexBuffer9* vb;
+    IDirect3DIndexBuffer9* ib;
+    UINT verts, tris;
+    DWORD filled, seen;                // frame numbers
+};
+static TerrTile g_tt[kTerrTiles];
+static bool  g_terrOk = false;           // the query's code checked
+static IDirect3DDevice9* g_ttDev = NULL;
+static int   g_ttMap = -1;
+static IDirect3DVertexShader9* g_vsTerr = NULL;
+static IDirect3DVertexDeclaration9* g_declTerr = NULL;
+static int   g_ttFills = 0;              // queries left this frame
+static unsigned g_ttDrawn[2], g_ttTris[2], g_ttMissing[2], g_ttQueries = 0, g_ttFull = 0, g_ttBad = 0;
+static bool  g_ttSaidFirst = false;
+
+static void TerrRelease(TerrTile& t)
+{
+    RELEASE(t.vb);
+    RELEASE(t.ib);
+    memset(&t, 0, sizeof(t));
+}
+
+static void TerrClear()
+{
+    for (int i = 0; i < kTerrTiles; ++i)
+        TerrRelease(g_tt[i]);
+}
+
+// One tile from the client's query, into managed buffers. false = a fault or
+// no room: the tile stays empty and is asked again later.
+static bool TerrFill(IDirect3DDevice9* dev, TerrTile& t)
+{
+    static float verts[kTerrQMax * 145 * 3];
+    static WORD  idx[kTerrQMax * 256 * 3];
+    RELEASE(t.vb);
+    RELEASE(t.ib);
+    t.verts = t.tris = 0;
+    t.filled = g_frameNo;
+    float x0 = t.tx * kTerrTileYards, y0 = t.ty * kTerrTileYards;
+    // just inside the tile, so the chunks next to it are not touched
+    float box[6] = { x0 + 0.25f, y0 + 0.25f, -30000.0f, x0 + kTerrTileYards - 0.25f, y0 + kTerrTileYards - 0.25f,
+                     30000.0f };
+    UINT nv = 0, ni = 0;
+    DWORD records = 0, full = 0;
+    __try {
+        DWORD* st = (DWORD*)kTerrQState;
+        st[0] = st[1] = st[2] = st[3] = st[4] = 0;
+        BYTE out[256] = {};
+        ((TerrQuery_t)kTerrQuery)(box, out, kTerrQTerrain);
+        records = st[1];
+        full = st[0] & 1;
+        if (records > kTerrQMax) records = kTerrQMax;
+        for (DWORD r = 0; r < records; ++r) {
+            const BYTE* rec = (const BYTE*)(kTerrQRecords + r * kTerrQRecSize);
+            const float* M = *(const float* const*)(rec + 0x00);
+            const float* grid = *(const float* const*)(rec + 0x04);
+            const float* h = *(const float* const*)(rec + 0x0C);
+            const WORD* ix = *(const WORD* const*)(rec + 0x10);
+            UINT count = *(const WORD*)(rec + 0x18);
+            UINT lo = *(const WORD*)(rec + 0x1C), hi = *(const WORD*)(rec + 0x1E);
+            if (!M || !grid || !h || !ix || !count || count % 3 || hi >= 145 || lo > hi) { ++g_ttBad; continue; }
+            UINT n = hi - lo + 1;
+            if (nv + n > kTerrQMax * 145 || ni + count > kTerrQMax * 256 * 3) break;
+            bool ok = true;
+            for (UINT i = 0; i < n && ok; ++i) {
+                float gx = grid[(lo + i) * 3], gy = grid[(lo + i) * 3 + 1], gz = h[lo + i];
+                float* o = verts + (nv + i) * 3;
+                o[0] = gx * M[0] + gy * M[4] + gz * M[8] + M[12] - x0;
+                o[1] = gx * M[1] + gy * M[5] + gz * M[9] + M[13] - y0;
+                o[2] = gx * M[2] + gy * M[6] + gz * M[10] + M[14];
+                ok = _finite(o[0]) && _finite(o[1]) && _finite(o[2]) && fabsf(o[0]) < 1000.0f &&
+                     fabsf(o[1]) < 1000.0f && fabsf(o[2]) < 20000.0f;
+            }
+            for (UINT k = 0; k < count && ok; ++k)
+                ok = ix[k] >= lo && ix[k] <= hi;
+            if (!ok) { ++g_ttBad; continue; }
+            for (UINT k = 0; k < count; ++k)
+                idx[ni + k] = (WORD)(nv + ix[k] - lo);
+            nv += n;
+            ni += count;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_terrOk = false;
+        Log("fault 0x%08lX in the terrain box query: terrain casts from the camera's draws only for this session",
+            GetExceptionCode());
+        return false;
+    }
+    ++g_ttQueries;
+    if (full) ++g_ttFull;
+    if (!g_ttSaidFirst && records) {
+        g_ttSaidFirst = true;
+        const BYTE* rec = (const BYTE*)kTerrQRecords;
+        const float* M = *(const float* const*)rec;
+        Log("terrain from the sun's side: first tile (%d, %d) map %d: %lu chunks, %u triangles%s; chunk 0 at "
+            "%.1f %.1f %.1f, tile vertex 0 at %.1f %.1f %.1f (tile origin %.1f %.1f), camera %.1f %.1f %.1f",
+            t.tx, t.ty, kTerrMapId, records, ni / 3, full ? " (query full)" : "", M ? M[12] : 0.0f,
+            M ? M[13] : 0.0f, M ? M[14] : 0.0f, nv ? verts[0] : 0.0f, nv ? verts[1] : 0.0f, nv ? verts[2] : 0.0f,
+            x0, y0, kCameraPos[0], kCameraPos[1], kCameraPos[2]);
+    }
+    if (!ni)
+        return true;
+    void* p = NULL;
+    if (FAILED(dev->CreateVertexBuffer(nv * 12, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &t.vb, NULL)) ||
+        FAILED(dev->CreateIndexBuffer(ni * 2, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &t.ib, NULL))) {
+        RELEASE(t.vb);
+        RELEASE(t.ib);
+        return false;
+    }
+    if (SUCCEEDED(t.vb->Lock(0, 0, &p, 0))) { memcpy(p, verts, nv * 12); t.vb->Unlock(); }
+    else { RELEASE(t.vb); RELEASE(t.ib); return false; }
+    if (SUCCEEDED(t.ib->Lock(0, 0, &p, 0))) { memcpy(p, idx, ni * 2); t.ib->Unlock(); }
+    else { RELEASE(t.vb); RELEASE(t.ib); return false; }
+    t.verts = nv;
+    t.tris = ni / 3;
+    return true;
+}
+
+static TerrTile* TerrGet(IDirect3DDevice9* dev, int tx, int ty)
+{
+    TerrTile* t = NULL;
+    TerrTile* spare = NULL;   // a free slot, else the one drawn longest ago (never one drawn this frame)
+    for (int i = 0; i < kTerrTiles; ++i) {
+        TerrTile& c = g_tt[i];
+        if (c.used) {
+            if (c.tx == tx && c.ty == ty) { t = &c; break; }
+            if (c.seen != g_frameNo && (!spare || (spare->used && c.seen < spare->seen))) spare = &c;
+        } else if (!spare || spare->used) {
+            spare = &c;
+        }
+    }
+    // asked again now and then: an empty tile may be ground not loaded yet, a
+    // full one may have been asked while its chunks were still coming in
+    bool stale = t && g_frameNo - t->filled > (t->tris ? 600u : 60u);
+    if (t && (!stale || g_ttFills <= 0)) { t->seen = g_frameNo; return t; }
+    if (g_ttFills <= 0 || (!t && !spare)) return NULL;
+    if (!t) {
+        TerrRelease(*spare);
+        t = spare;
+        t->used = true;
+        t->tx = tx;
+        t->ty = ty;
+    }
+    --g_ttFills;
+    t->seen = g_frameNo;
+    TerrFill(dev, *t);
+    return t;
+}
+
+// Cascade c's ground from the sun's side, into its part of the atlas. Inside
+// LightSpaceBegin/End (our depth target and states are set); the game's vertex
+// shader, declaration, stream 0, indices and c0..c3 are put back.
+static void DrawSunTerrain(IDirect3DDevice9* dev, int c)
+{
+    if (c < 0 || c > 1) return;
+    g_ttDrawn[c] = g_ttTris[c] = g_ttMissing[c] = 0;
+    LightSpace& s = g_ls[c];
+    if (!g_terrSun || !g_terrOk || !dev || !g_ownOn || !s.atlas || !s.wOk || s.bad || !g_realSetVS)
+        return;
+    if (dev != g_ttDev || kTerrMapId != g_ttMap) {
+        TerrClear();
+        g_ttDev = dev;
+        g_ttMap = kTerrMapId;
+    }
+    if (!g_vsTerr && FAILED(dev->CreateVertexShader((const DWORD*)kLightingShadowTerrain, &g_vsTerr))) return;
+    if (!g_declTerr) {
+        static const D3DVERTEXELEMENT9 elems[] = {
+            { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+            D3DDECL_END()
+        };
+        if (FAILED(dev->CreateVertexDeclaration(elems, &g_declTerr))) return;
+    }
+    // the ground the cascade's receivers stand on, and the way to the sun
+    double R = s.extent;
+    double d[3] = { g_prevTravel[0], g_prevTravel[1], g_prevTravel[2] };
+    double dl = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!(dl > 1e-6) || !(R > 0) || !_finite(R)) return;
+    for (int k = 0; k < 3; ++k) d[k] /= dl;
+    double dxy = sqrt(d[0] * d[0] + d[1] * d[1]), down = -d[2];
+    double reach = 0, ux = 0, uy = 0;
+    if (dxy > 1e-3) {
+        reach = g_terrReach;
+        if (down > 1e-3 && g_terrRise * dxy / down < reach) reach = g_terrRise * dxy / down;
+        ux = d[0] / dxy;
+        uy = d[1] / dxy;
+    }
+    double cx = s.center[0], cy = s.center[1], sx = cx - ux * reach, sy = cy - uy * reach;
+    int tx0 = (int)floor(((cx < sx ? cx : sx) - R) / kTerrTileYards);
+    int tx1 = (int)floor(((cx > sx ? cx : sx) + R) / kTerrTileYards);
+    int ty0 = (int)floor(((cy < sy ? cy : sy) - R) / kTerrTileYards);
+    int ty1 = (int)floor(((cy > sy ? cy : sy) + R) / kTerrTileYards);
+    if (tx1 - tx0 > 14) { int m = (tx0 + tx1) / 2; tx0 = m - 7; tx1 = m + 7; }
+    if (ty1 - ty0 > 14) { int m = (ty0 + ty1) / 2; ty0 = m - 7; ty1 = m + 7; }
+    // the game's state
+    IDirect3DVertexShader9* vs = NULL;
+    IDirect3DVertexDeclaration9* decl = NULL;
+    IDirect3DVertexBuffer9* vb = NULL;
+    IDirect3DIndexBuffer9* ib = NULL;
+    UINT off = 0, stride = 0;
+    float saved[4][4];
+    dev->GetVertexShader(&vs);
+    dev->GetVertexDeclaration(&decl);
+    dev->GetStreamSource(0, &vb, &off, &stride);
+    dev->GetIndices(&ib);
+    bool constsOk = SUCCEEDED(dev->GetVertexShaderConstantF(0, &saved[0][0], 4));
+    if (constsOk) {
+        D3DVIEWPORT9 vp = { (DWORD)(c * g_smSize), 0, (DWORD)g_smSize, (DWORD)g_smSize, 0.0f, 1.0f };
+        g_realSetVP(dev, &vp);
+        if (g_ownPs != g_psSmSolid) { g_realSetPS(dev, g_psSmSolid); g_ownPs = g_psSmSolid; }
+        g_realSetVS(dev, g_vsTerr);
+        dev->SetVertexDeclaration(g_declTerr);
+        for (int ty = ty0; ty <= ty1; ++ty)
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                // whole tiles the receivers' circle and its run towards the sun miss are left out
+                double qx = (tx + 0.5) * kTerrTileYards, qy = (ty + 0.5) * kTerrTileYards;
+                double px = qx - cx, py = qy - cy;
+                double along = px * -ux + py * -uy;
+                if (along < 0) along = 0;
+                if (along > reach) along = reach;
+                double ex = px + ux * along, ey = py + uy * along;
+                double lim = R + kTerrTileYards * 0.7072;
+                if (ex * ex + ey * ey > lim * lim) continue;
+                TerrTile* t = TerrGet(dev, tx, ty);
+                if (!t) { ++g_ttMissing[c]; continue; }
+                if (!t->tris) continue;
+                // tile-local -> world -> clip: W with the tile origin folded into its last row
+                double o[3] = { tx * (double)kTerrTileYards, ty * (double)kTerrTileYards, 0.0 };
+                float cols[4][4];
+                for (int k = 0; k < 4; ++k) {
+                    double last = s.W[12 + k];
+                    for (int j = 0; j < 3; ++j) last += o[j] * s.W[j * 4 + k];
+                    cols[k][0] = (float)s.W[0 * 4 + k];
+                    cols[k][1] = (float)s.W[1 * 4 + k];
+                    cols[k][2] = (float)s.W[2 * 4 + k];
+                    cols[k][3] = (float)last;
+                }
+                g_realSetConstF(dev, 0, &cols[0][0], 4);
+                dev->SetStreamSource(0, t->vb, 0, 12);
+                dev->SetIndices(t->ib);
+                g_realDrawIdx(dev, D3DPT_TRIANGLELIST, 0, 0, t->verts, 0, t->tris);
+                ++g_ttDrawn[c];
+                g_ttTris[c] += t->tris;
+            }
+        g_realSetConstF(dev, 0, &saved[0][0], 4);
+    }
+    g_realSetVS(dev, vs);
+    dev->SetVertexDeclaration(decl);
+    dev->SetStreamSource(0, vb, off, stride);
+    dev->SetIndices(ib);
+    RELEASE(vs);
+    RELEASE(decl);
+    RELEASE(vb);
+    RELEASE(ib);
+}
+
 bool Lighting_InShadowScene() { return g_lightSpace != 0 || g_ownHold; }
 
 static bool ReadGxNow(float* view, float* proj)
@@ -2882,6 +3175,7 @@ static void LightWindow()
         g_lsOwnArm = true;
     }
     g_lsDone = false;
+    g_ttFills = kTerrFillsPerFrame;
     FrameCheck_Enter(dev, kFcScene);
     float saved[3];
     memcpy(saved, kShLightDir, sizeof(saved));
@@ -2946,10 +3240,16 @@ static void LightWindow()
             g_shUp[0] = 1; g_shUp[1] = 0; g_shUp[2] = 0;
             LightSpaceBegin(i, center[i], extent[i], cam);
             ((ShRender_t)kShRenderFn)(ctx, i, target, NULL, g_shUp);
+            DrawSunTerrain(dev, i);
             LightSpaceEnd();
         }
         g_lsDone = true;
         LightSkip("ran");
+        if (g_terrSun && g_terrOk && (g_logLeft > 0 || (g_frameNo % 3600) == 0))
+            Log("frame %lu: terrain from the sun's side: cascade 0 %u tiles (%u triangles, %u not asked yet), "
+                "cascade 1 %u tiles (%u, %u); %u tile queries so far (%u full, %u bad records), reach %.0f yd",
+                g_frameNo, g_ttDrawn[0], g_ttTris[0], g_ttMissing[0], g_ttDrawn[1], g_ttTris[1], g_ttMissing[1],
+                g_ttQueries, g_ttFull, g_ttBad, g_terrReach);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         LightSpaceEnd();
         g_lsDone = false;
@@ -4694,6 +4994,8 @@ void Lighting_Install()
                  WriteCall(kSiteSunShadows, (void*)&SunShadowsHook);
     if (!g_shOk)
         Log("the game's shadow scene is not hooked: casters come from the camera's own draws");
+    // terrain from the sun's side (the client's terrain box query)
+    g_terrOk = g_shOk && Sig(kTerrQuery, kTerrQuerySig, sizeof(kTerrQuerySig), "terrain box query");
     // spell and fire light from glowing particles (both call sites, or neither)
     g_spOk = Sig(kEmitterDraw, kEmitterDrawSig, sizeof(kEmitterDrawSig), "particle emitter draw") &&
              CallTargets(kSiteEmitBatch, kEmitterDraw) && CallTargets(kSiteEmitOwn, kEmitterDraw) &&
