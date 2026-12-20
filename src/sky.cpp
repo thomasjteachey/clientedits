@@ -263,7 +263,7 @@ static bool IniTime(FILETIME& out)
 
 static void ReadSettings()
 {
-    g_sky        = GetPrivateProfileIntA("Sky", "Enabled", 1, g_ini) != 0;
+    g_sky        = GetPrivateProfileIntA("Sky", "Enabled", 0, g_ini) != 0;
     g_clouds     = GetPrivateProfileIntA("Sky", "Clouds", 1, g_ini) != 0;
     g_haze       = GetPrivateProfileIntA("Sky", "Haze", 1, g_ini) != 0;
     g_discs      = GetPrivateProfileIntA("Sky", "Discs", 1, g_ini) != 0;

@@ -25,7 +25,7 @@ end
 local sky = CenturionGraphics_NewPage("VideoOptionsCenturionSkyPanel", "Sky",
 	VideoOptionsCenturionGraphicsPanel.name, "Sky",
 	"The sky above and the air between you and the horizon. Needs Centurion graphics on.",
-	{ centurionSky = "1", centurionSkyClouds = "1", centurionSkyCloudCover = "0.20",
+	{ centurionSky = "0", centurionSkyClouds = "1", centurionSkyCloudCover = "0.20",
 	  centurionSkyHaze = "1", centurionSkyHazeStrength = "0.35",
 	  centurionDarkNights = "1", centurionNightDarkness = "0.50" });
 
