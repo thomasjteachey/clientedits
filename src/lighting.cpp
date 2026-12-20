@@ -522,7 +522,8 @@ struct FrameInputs {
     float shadowW, ambL, dirL;
 };
 
-enum { kVtPresent = 17, kVtSetRenderTarget = 37, kVtSetDepthStencil = 39, kVtSetViewport = 47,
+enum { kVtPresent = 17, kVtSetRenderTarget = 37, kVtGetRenderTarget = 38, kVtSetDepthStencil = 39,
+       kVtGetDepthStencil = 40, kVtSetViewport = 47,
        kVtSetRenderState = 57, kVtDrawPrimitive = 81, kVtDrawIndexed = 82, kVtCreateVS = 91, kVtSetVS = 92,
        kVtSetVSConstF = 94, kVtSetVSConstI = 96, kVtSetVSConstB = 98, kVtSetPixelShader = 107 };
 enum { kLayoutNone = 0, kLayoutT = 1, kLayoutR = 2 };   // projection: transposed at c2 / rows at c4
@@ -530,6 +531,8 @@ static const UINT kLayoutBase[3] = { 0, 2, 4 };
 
 typedef HRESULT (__stdcall* Present_t)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
 typedef HRESULT (__stdcall* SetDS_t)(IDirect3DDevice9*, IDirect3DSurface9*);
+typedef HRESULT (__stdcall* GetDS_t)(IDirect3DDevice9*, IDirect3DSurface9**);
+typedef HRESULT (__stdcall* GetRT_t)(IDirect3DDevice9*, DWORD, IDirect3DSurface9**);
 typedef HRESULT (__stdcall* DrawPrim_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 typedef HRESULT (__stdcall* DrawIdx_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 typedef HRESULT (__stdcall* CreateVS_t)(IDirect3DDevice9*, const DWORD*, IDirect3DVertexShader9**);
@@ -544,6 +547,8 @@ typedef HRESULT (__stdcall* SetPS_t)(IDirect3DDevice9*, IDirect3DPixelShader9*);
 
 static Present_t   g_realPresent   = NULL;
 static SetDS_t     g_realSetDS     = NULL;
+static GetDS_t     g_realGetDS     = NULL;
+static GetRT_t     g_realGetRT     = NULL;
 static DrawPrim_t  g_realDrawPrim  = NULL;
 static DrawIdx_t   g_realDrawIdx   = NULL;
 static CreateVS_t  g_realCreateVS  = NULL;
@@ -577,6 +582,9 @@ struct GameState {
 };
 static GameState g_game = {};
 static bool g_ownOn = false;           // our state is set (g_game holds the game's)
+static bool g_saidAtlasAsDepth = false;
+static void* g_saidWorldDepth = (void*)1;   // the last other depth the world drew with (logged on change)
+static bool g_saidLsDevice = false;
 static bool g_ownHold = false;         // and the game's own sets are held (its shadow scene)
 static IDirect3DDevice9* g_ownDev = NULL;
 static IDirect3DPixelShader9* g_ownPs = NULL;
@@ -920,6 +928,14 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
                         UINT numVerts, UINT start, UINT count)
 {
     BYTE layout = g_curLayout;
+    if (layout && g_curDepth != g_depthSurf && g_curDepth != (IDirect3DSurface9*)g_saidWorldDepth) {
+        // the world drawing with a depth buffer that is not ours: none of its
+        // draws reach the shadow map (and its depth is not what the pass reads)
+        g_saidWorldDepth = g_curDepth;
+        Log("frame %lu: the world draws with %s as its depth buffer (ours is %p); the shadow map skips its draws",
+            g_frameNo, !g_curDepth ? "no surface" : g_curDepth == g_smSurf ? "the shadow atlas" : "another surface",
+            (void*)g_depthSurf);
+    }
     if (!layout || g_layoutBad[layout] || !g_curDepth || g_curDepth != g_depthSurf || !count)
         return;
     if (prim != D3DPT_TRIANGLELIST && prim != D3DPT_TRIANGLESTRIP && prim != D3DPT_TRIANGLEFAN)
@@ -1131,7 +1147,21 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
         memcpy(s.upload, proj, sizeof(s.upload));
         s.seen = true;
         s.ok = ValidateLightSpace(s);
-        if (!s.ok) { s.bad = true; return; }
+        if (!s.ok) {
+            s.bad = true;
+            float dev4[4][4];
+            if (!g_saidLsDevice && SUCCEEDED(d->GetVertexShaderConstantF(kLayoutBase[kLayoutT], &dev4[0][0], 4))) {
+                // the projection we tracked against the one the device holds: a
+                // difference means the game's uploads got past our hooks
+                g_saidLsDevice = true;
+                Log("game shadow scene refused: tracked c2..c5 %s the device's (device %.5f %.5f %.5f %.5f / %.5f "
+                    "%.5f %.5f %.5f / %.5f %.5f %.5f %.5f / %.5f %.5f %.5f %.5f)",
+                    memcmp(dev4, s.upload, sizeof(dev4)) == 0 ? "match" : "DIFFER FROM", dev4[0][0], dev4[0][1],
+                    dev4[0][2], dev4[0][3], dev4[1][0], dev4[1][1], dev4[1][2], dev4[1][3], dev4[2][0], dev4[2][1],
+                    dev4[2][2], dev4[2][3], dev4[3][0], dev4[3][1], dev4[3][2], dev4[3][3]);
+            }
+            return;
+        }
     } else if (memcmp(s.upload, proj, sizeof(s.upload)) != 0) {
         // the same projection re-uploaded with rounding noise is the same space
         bool close = true;
@@ -1167,6 +1197,14 @@ static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const R
 static HRESULT __stdcall SetDSHook(IDirect3DDevice9* d, IDirect3DSurface9* s)
 {
     if (g_ownHold && s == g_smSurf) return D3D_OK;
+    if (!g_ownOn && !g_inPass && s && s == g_smSurf && g_depthSurf) {
+        // the game binding our shadow atlas as its depth: it read it back while
+        // one of our sections had it bound (gx keeps a saved depth pointer, 0x68E510)
+        if (!g_saidAtlasAsDepth)
+            Log("the game bound the shadow atlas as its depth buffer: the world's depth is put back instead");
+        g_saidAtlasAsDepth = true;
+        s = g_depthSurf;
+    }
     g_curDepth = s;
     if (g_ownHold && s != g_smSurf) {       // ours read back and set again is not the game's
         if (s) s->AddRef();
@@ -1175,6 +1213,31 @@ static HRESULT __stdcall SetDSHook(IDirect3DDevice9* d, IDirect3DSurface9* s)
         return D3D_OK;
     }
     return g_realSetDS(d, s);
+}
+
+// While one of our sections has the atlas bound, the game reading the device
+// back gets its own target and depth, never ours: gx keeps what it reads (the
+// saved depth at 0x68E510, put back by 0x68E540) and would bind our atlas, or
+// after a Reset a freed one, as the world's depth buffer.
+static HRESULT __stdcall GetDSHook(IDirect3DDevice9* d, IDirect3DSurface9** out)
+{
+    if (g_ownOn && out) {
+        *out = g_game.ds;
+        if (!g_game.ds) return D3DERR_NOTFOUND;
+        g_game.ds->AddRef();
+        return D3D_OK;
+    }
+    return g_realGetDS(d, out);
+}
+
+static HRESULT __stdcall GetRTHook(IDirect3DDevice9* d, DWORD index, IDirect3DSurface9** out)
+{
+    if (g_ownOn && index == 0 && out && g_game.rt) {
+        *out = g_game.rt;
+        g_game.rt->AddRef();
+        return D3D_OK;
+    }
+    return g_realGetRT(d, index, out);
 }
 
 static HRESULT __stdcall SetRTHook(IDirect3DDevice9* d, DWORD index, IDirect3DSurface9* s)
@@ -1318,7 +1381,9 @@ static void HookShadowDevice(IDirect3DDevice9* dev)
         HookSlot(vt, kVtSetRenderTarget, (void*)&SetRTHook, (void**)&g_realSetRT) &&
         HookSlot(vt, kVtSetViewport, (void*)&SetVPHook, (void**)&g_realSetVP) &&
         HookSlot(vt, kVtSetRenderState, (void*)&SetRSHook, (void**)&g_realSetRS) &&
-        HookSlot(vt, kVtSetPixelShader, (void*)&SetPSHook, (void**)&g_realSetPS);
+        HookSlot(vt, kVtSetPixelShader, (void*)&SetPSHook, (void**)&g_realSetPS) &&
+        HookSlot(vt, kVtGetDepthStencil, (void*)&GetDSHook, (void**)&g_realGetDS) &&
+        HookSlot(vt, kVtGetRenderTarget, (void*)&GetRTHook, (void**)&g_realGetRT);
     if (!g_smHooked)
         Log("could not hook the device for the shadow map: the client's own shadows stay");
 }
@@ -1945,9 +2010,23 @@ static void __cdecl SunShadowsHook()
     g_colSunSeen = true;
 }
 
+// A projection judged wrong once (a loading screen, the character screen, a
+// device Reset) used to switch that path off for the rest of the session:
+// judged again after a Reset or a fresh world.
+static void ForgetBadProjections()
+{
+    memset(g_layoutBad, 0, sizeof(g_layoutBad));
+    memset(g_saidLayoutBad, 0, sizeof(g_saidLayoutBad));
+    memset(g_saidLsBad, 0, sizeof(g_saidLsBad));
+    memset(g_saidLsOk, 0, sizeof(g_saidLsOk));
+    g_saidLsDevice = false;
+    g_saidWorldDepth = (void*)1;
+}
+
 static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
     ReleaseFrameObjects();
+    ForgetBadProjections();
     bool own = g_ownDepth && pp && pp->EnableAutoDepthStencil &&
                pp->MultiSampleType == D3DMULTISAMPLE_NONE;
     D3DFORMAT format = pp ? pp->AutoDepthStencilFormat : D3DFMT_D24S8;
@@ -2257,6 +2336,7 @@ static bool PlayerOutdoors(bool& outdoors)
 // Register centurionGraphics once the world Lua exists (nametag.cpp's hook).
 void Lighting_WorldLuaReady()
 {
+    ForgetBadProjections();
     if (!g_cvarOk) return;
     __try {
         ((CVarRegister_t)kCVarRegister)(kCVarName, 0, 0x10, g_enabled ? "1" : "0", NULL, 4, 0, 1, 0);

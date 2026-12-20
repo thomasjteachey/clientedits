@@ -306,6 +306,7 @@ int main()
     dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &clearTex, NULL);
     { D3DLOCKED_RECT lr; clearTex->LockRect(0, &lr, NULL, 0); *(DWORD*)lr.pBits = 0x00FFFFFF; clearTex->UnlockRect(0); }
     bool sceneStateOk = false;
+    bool readBackOk = false;                 // what the game reads back during the scene is its own
     int floatMode = 0;                       // 0 solid, 1 blended + transparent texture, 2 additive,
                                              // 3 solid from a dynamic buffer the game rewrites after drawing
     // the floating box in a dynamic buffer, as the client streams most of its geometry
@@ -385,12 +386,22 @@ int main()
                 dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
                 dev->SetTexture(0, NULL);
             }
+            IDirect3DSurface9 *savedDs = NULL, *savedRt = NULL;
             if (i == g_prevCasCount - 1) {
                 // the game sets state while its scene draws: held, then applied at the end
                 dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
                 dev->SetPixelShader(geoPs);
+                // and reads the device back, as gx saves its depth (0x68E510) to put back later
+                dev->GetDepthStencilSurface(&savedDs);
+                dev->GetRenderTarget(0, &savedRt);
             }
             LightSpaceEnd();
+            if (savedDs || savedRt) {
+                readBackOk = savedDs == depth && savedRt == scene;
+                dev->SetDepthStencilSurface(savedDs);          // gx's restore (0x68E540)
+                if (savedDs) savedDs->Release();
+                if (savedRt) savedRt->Release();
+            }
         }
         g_lsDone = true;
         IDirect3DSurface9 *rt0 = NULL, *ds0 = NULL;
@@ -400,7 +411,7 @@ int main()
         dev->GetDepthStencilSurface(&ds0);
         dev->GetPixelShader(&ps0);
         dev->GetRenderState(D3DRS_CULLMODE, &cull);
-        sceneStateOk = rt0 == scene && ds0 == depth && ps0 == geoPs && cull == D3DCULL_CW;
+        sceneStateOk = rt0 == scene && ds0 == depth && ps0 == geoPs && cull == D3DCULL_CW && readBackOk;
         if (rt0) rt0->Release();
         if (ds0) ds0->Release();
         if (ps0) ps0->Release();
