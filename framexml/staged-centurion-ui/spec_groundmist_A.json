@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "groundmist",
+  "stage": "/tmp/groundmist/stage",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionWorld.lua": "6953cb8a86732c19960730959689a7e0"
+  }
+}
