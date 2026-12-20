@@ -728,6 +728,24 @@ int main(int argc, char** argv)
               nearOn[1] - nearOff[1]);
         Check("bounce light: open ground unchanged", fabsf(farOn[0] - farOff[0]) < 0.02f &&
               fabsf(farOn[1] - farOff[1]) < 0.02f, farOn[0] - farOff[0]);
+        // a sample brighter than GIClamp allows (the red box at 0.1) is held to it:
+        // a glowing pixel lights its surroundings far less
+        float keepClamp = g_giClamp, capped[3];
+        g_giOn = 1;
+        g_giClamp = 0.1f;
+        giScene = 1;
+        frame(25.0f, 0, true);
+        giScene = 0;
+        {
+            int px, py;
+            ToPixel(Vec{ 8.4f, 0.0f, 0 }, px, py);
+            for (int k = 0; k < 3; ++k) capped[k] = Channel(out, px, py, 16 - 8 * k);
+        }
+        g_giClamp = keepClamp;
+        g_giOn = keep;
+        printf("  bounce: GIClamp 0.1 at the box's foot %.3f %.3f %.3f%s", capped[0], capped[1], capped[2], "\n");
+        Check("bounce light: a sample over GIClamp is held to it",
+              capped[0] - nearOff[0] < 0.35f * (nearOn[0] - nearOff[0]), capped[0] - nearOff[0]);
     }
 
     // the far map: cascades end at 12 yd, the floating box's shadow is at 14

@@ -227,6 +227,7 @@ static int   g_giOn          = 1;
 static float g_giStrength    = 1.0f;
 static float g_giRadius      = 5.0f;    // yards light is gathered from
 static int   g_giSamples     = 16;
+static float g_giClamp       = 0.6f;    // brightest sample: this x (ambient + direct light)
 static int   g_giDebug       = 0;       // 1 = the gathered light alone
 #define SM_ON (g_smEnabled && g_optSun)
 static char  g_dir[MAX_PATH];
@@ -454,6 +455,7 @@ static void ReadSettings()
     g_giStrength    = IniFloat("GIStrength",      1.0f,  0.0f, 4.0f);
     g_giRadius      = IniFloat("GIRadius",        5.0f,  0.5f, 30.0f);
     g_giSamples     = IniInt  ("GISamples",       16,    4, 32);
+    g_giClamp       = IniFloat("GIClamp",         0.6f,  0.05f, 10.0f);
     g_giDebug       = IniInt  ("GIDebug",         0,     0, 1);
     g_smQuality     = IniInt  ("ShadowQuality",   2,     1, 3);
     g_softSun       = IniFloat("ShadowSoftness",  0.045f, 0.0f, 0.5f);
@@ -3153,6 +3155,9 @@ static void RenderBounceLight(IDirect3DDevice9* dev, const FrameInputs& in, IDir
     float lit = in.ambL + 0.5f * in.dirL;
     const float cgi[4] = { g_giRadius, (float)g_giSamples, g_giStrength / (lit > 0.35f ? lit : 0.35f),
                            (float)g_giDebug };
+    // what a surface of albedo GIClamp shows in full sun: brighter samples glow
+    float full = in.ambL + in.dirL;
+    const float cgiCap[4] = { g_giClamp * (full > 0.35f ? full : 0.35f), 0, 0, 0 };
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     dev->SetRenderTarget(0, g_giSurf);
@@ -3163,6 +3168,7 @@ static void RenderBounceLight(IDirect3DDevice9* dev, const FrameInputs& in, IDir
     dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
     dev->SetPixelShader(g_psGI);
     dev->SetPixelShaderConstantF(52, cgi, 1);
+    dev->SetPixelShaderConstantF(54, cgiCap, 1);
     DrawFullScreen(dev);
 
     dev->SetRenderTarget(0, rt);

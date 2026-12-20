@@ -585,6 +585,7 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
 // turns the gathered light into light on this surface (the frame's colour over
 // ambient + half the direct light is the surface's own colour).
 float4 cGI : register(c52);     // radius (yards), samples, strength / (ambient + half direct), debug (1 = grey view)
+float4 cGICap : register(c54);  // x: brightest a sample may be, in frame colour (glowing pixels: see PS_GI)
 
 float4 PS_GI(float2 vpos : VPOS) : COLOR
 {
@@ -619,7 +620,13 @@ float4 PS_GI(float2 vpos : VPOS) : COLOR
         float dist2 = dot(v, v);
         float facing = dot(n, v) / sqrt(max(dist2, 1e-4));
         float w = saturate(facing - 0.1) * saturate(1 - dist2 / (radius * radius));
-        sum += tex2Dlod(sTerms, float4(q * cDepthSize.zw, 0, 0)).rgb * w;
+        // A sample brighter than a lit surface can be is glowing (a soul well's
+        // top, fel fire, runes): it is held to that level, so a glow does not
+        // light its surroundings only while it is on screen. Its own point
+        // light, if it has one, does that from every angle.
+        float3 c = tex2Dlod(sTerms, float4(q * cDepthSize.zw, 0, 0)).rgb;
+        float top = max(c.r, max(c.g, c.b));
+        sum += c * (min(1, cGICap.x / max(top, 1e-4)) * w);
     }
     float fade = 1 - smoothstep(cFades.x, cFades.y, p.z);
     return float4(saturate(sum / count * 2.0 * fade), 1);    // x 2: a half-filled hemisphere reads as 1
