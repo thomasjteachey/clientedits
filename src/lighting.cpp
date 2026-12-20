@@ -600,6 +600,10 @@ static LightSpace g_ls[2];
 static int  g_lightSpace = 0;         // the game's shadow scene is drawing cascade g_lightSpace - 1
 static bool g_lsDone     = false;     // it ran this frame for every cascade, no fault
 static unsigned g_lsClears = 0;       // its clears, swallowed
+static bool g_lsOwnArm   = false;     // the scene's run started the recording (it ran after our pass)
+static const char* g_lsSkip = "not run yet";   // why it did not run, for the log
+static const char* g_lsSkipSaid = NULL;
+static unsigned g_lsSkipLogs = 0;
 static bool g_saidLsBad[2];
 static bool g_saidLsOk[2];
 
@@ -855,7 +859,12 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
 static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
     HRESULT hr = g_realPresent(d, a, b, w, r);
-    __try { ArmCapture(d); } __except (EXCEPTION_EXECUTE_HANDLER) { g_capturing = false; }
+    // a recording the game's shadow scene started this frame (it ran after our
+    // pass) is kept: the frame it belongs to is the next one
+    __try {
+        if (!(g_lsOwnArm && g_capturing)) ArmCapture(d);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_capturing = false; }
+    g_lsOwnArm = false;
     return hr;
 }
 
@@ -1376,28 +1385,49 @@ static bool ReadGxNow(float* view, float* proj)
     return Finite(view, 16) && Finite(proj, 16);
 }
 
+static void LightSkip(const char* why)
+{
+    g_lsSkip = why;
+    if (why != g_lsSkipSaid && g_lsSkipLogs < 40) {
+        ++g_lsSkipLogs;
+        Log("frame %lu: casters from the sun's side: %s", g_frameNo, why);
+    }
+    g_lsSkipSaid = why;
+}
+
 static void LightWindow()
 {
-    g_lsDone = false;
-    if (!g_shOk || !g_capturing || g_inPass || !g_prevCasOk || !g_active || !g_smEnabled || g_failed)
-        return;
+    if (!g_shOk) { LightSkip("the game's shadow scene is not hooked"); return; }
+    if (g_failed || !g_active || !g_smEnabled) { LightSkip("lighting or the shadow map is off"); return; }
+    if (g_inPass) { LightSkip("inside our own pass"); return; }
+    if (!g_prevCasOk) { LightSkip("no cascades fitted yet (no sun, or the first frame)"); return; }
     if (kShSetupFn != kShSetupExpect || kShCullFn != kShCullExpect || kShRenderFn != kShRenderExpect) {
         if (!g_saidShCallbacks)
             Log("game shadow scene: its callbacks are 0x%08lX 0x%08lX 0x%08lX, not the stock ones; casters come "
                 "from the camera only", kShSetupFn, kShCullFn, kShRenderFn);
         g_saidShCallbacks = true;
+        LightSkip("the scene's callbacks are not the stock ones");
         return;
     }
     BYTE* gx = kGxDevice;
-    if (!gx || !Finite(kCameraPos, 3))
-        return;
+    if (!gx || !Finite(kCameraPos, 3)) { LightSkip("no CGxDevice or camera"); return; }
+    IDirect3DDevice9* dev = *(IDirect3DDevice9**)(gx + kGx_D3DDevice);
+    if (!dev || dev != g_dev || !g_smHooked) { LightSkip("not our hooked device"); return; }
+    // The recording runs from Present to our pass. If the client updates its
+    // shadows after our pass (before Present), nothing is recording: start it
+    // here and let Present keep it. A previous run nobody used is dropped.
+    if (!g_capturing || g_lsDone) {
+        __try { ArmCapture(dev); } __except (EXCEPTION_EXECUTE_HANDLER) { g_capturing = false; }
+        if (!g_capturing) { LightSkip("the recording could not start"); return; }
+        g_lsOwnArm = true;
+    }
+    g_lsDone = false;
     float saved[3];
     memcpy(saved, kShLightDir, sizeof(saved));
     __try {
+        // NULL is the default back buffer: 0x7BBC50 saves and restores it the same way
         void* target = NULL;
         ((GxGetTarget_t)kGxGetTarget)(gx, NULL, 0, &target);
-        if (!target)
-            return;
         BYTE* ctx = g_shCtx;
         memset(ctx, 0, sizeof(g_shCtx));
         ((ShCtxInit_t)kShCtxInit)(ctx, NULL);
@@ -1433,6 +1463,7 @@ static void LightWindow()
             LightSpaceEnd();
         }
         g_lsDone = true;
+        LightSkip("ran");
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         LightSpaceEnd();
         g_lsDone = false;
@@ -1773,7 +1804,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
             g_vsClassified[0], g_vsClassified[1], g_vsClassified[2]);
         Log("frame %lu: casters from the sun's side %s: cascade 0 %u of %u draws (%u alpha-tested, %u other "
             "shader, %u other projection)%s, cascade 1 %u of %u (%u, %u, %u)%s; %u clears swallowed",
-            g_frameNo, !g_shOk ? "unavailable" : LightCastersCover() ? "in use" : "not this frame (camera's own)",
+            g_frameNo, !g_shOk ? "unavailable" : LightCastersCover() ? "in use" : g_lsSkip,
             g_ls[0].draws, g_ls[0].calls, g_ls[0].alpha, g_ls[0].otherLayout, g_ls[0].otherProj,
             g_ls[0].bad ? " REFUSED" : "", g_ls[1].draws, g_ls[1].calls, g_ls[1].alpha, g_ls[1].otherLayout,
             g_ls[1].otherProj, g_ls[1].bad ? " REFUSED" : "", g_lsClears);
