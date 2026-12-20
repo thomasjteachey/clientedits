@@ -79,7 +79,7 @@ static Option g_opts[] = {
     { "centurionUnderwater",       "Water",  "Underwater",       "1",   0, 0 },
     // materials.cpp: surface detail (bumps) and the specular sheen
     { "centurionMaterials",        "Materials", "Enabled",       "1",   0, 0 },
-    { "centurionMaterialBumps",    "Materials", "Bumps",         "0.6", 0.0f, 2.0f },
+    { "centurionMaterialBumps",    "Materials", "Bumps",         "0.15", 0.0f, 2.0f },
     { "centurionMaterialShine",    "Materials", "Shine",         "2.0", 0.0f, 2.0f },
     // Texture normal maps have no CVar: always on with Surface detail (owner,
     // 2026-12-20), so an old [Materials] NormalMaps = 0 is ignored too.

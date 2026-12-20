@@ -330,7 +330,7 @@ local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "3.00", centurionGI = "1", centurionMaterials = "1",
 	  centurionPointLights = "1", centurionPointLightStrength = "0.90",
-	  centurionMaterialBumps = "0.60", centurionMaterialShine = "2.00", centurionLightsStay = "1" });
+	  centurionMaterialBumps = "0.15", centurionMaterialShine = "2.00", centurionLightsStay = "1" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",

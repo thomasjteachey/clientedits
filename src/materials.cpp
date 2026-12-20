@@ -241,7 +241,7 @@ static bool IniTime(FILETIME& out)
 static void ReadSettings()
 {
     g_on         = GetPrivateProfileIntA("Materials", "Enabled", 1, g_ini) != 0;
-    g_bumps      = IniFloat("Bumps", 0.6f, 0.0f, 2.0f);
+    g_bumps      = IniFloat("Bumps", 0.15f, 0.0f, 2.0f);
     g_shine      = IniFloat("Shine", 2.0f, 0.0f, 2.0f);
     g_bumpScale  = IniFloat("BumpScale", 0.025f, 0.0f, 1.0f);
     g_roughScale = IniFloat("RoughScale", 6.0f, 0.0f, 100.0f);
