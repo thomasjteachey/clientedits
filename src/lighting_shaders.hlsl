@@ -498,6 +498,17 @@ float CascadesVisibility(float3 p, float3 n, float2 pixel)
 // The cascades, handing over to the far map (or to lit) at their far end. The
 // far map's shadows fade out with the game's fog, which the pass would otherwise
 // darken, and towards the far distance.
+// How much of a pixel is the game's fog (0 clear .. 1 all fog), by distance like
+// the client's linear fog (water_shaders.hlsl reads it the same way). Every pass
+// here works on the frame after the game fogged it, so whatever it darkens or
+// adds is held to the surface's share: a shadowed tent 150 yd into Ashenvale's
+// haze keeps the haze's colour instead of going black (the per-channel shade
+// would otherwise multiply the orange fog by a blue ambient's ratio).
+float FogShare(float3 p)
+{
+    return cFarB.z > cFarB.y ? saturate((length(p) - cFarB.y) / (cFarB.z - cFarB.y)) : 0;
+}
+
 float MapVisibility(float3 p, float3 n, float2 pixel)
 {
     bool farOn = cFar.x > 0;
@@ -509,8 +520,7 @@ float MapVisibility(float3 p, float3 n, float2 pixel)
         return vis;
     float beyond = 1;
     if (farOn && p.z < cFar.y) {
-        float clearAir = cFarB.z > cFarB.y ? saturate((cFarB.z - p.z) / (cFarB.z - cFarB.y)) : 1;
-        float keep = clearAir * (1 - smoothstep(cFar.y * 0.85, cFar.y, p.z));
+        float keep = 1 - smoothstep(cFar.y * 0.85, cFar.y, p.z);   // the fog: FogShare in the composite
         beyond = lerp(1, SampleFar(p + n * (cFarB.x * cShadowN.x)), keep);
     }
     return lerp(vis, beyond, w);
@@ -590,6 +600,8 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     float debug = cLight.z;
     float sunGrey = dot(sun, float3(0.2126, 0.7152, 0.0722));
     float3 value = debug == 1 ? terms.r : debug == 2 ? sunGrey : debug == 4 ? mapVis : terms.r * sun;
+    if (debug == 0)
+        value = lerp(value, 1, FogShare(p));     // the fog's share of the pixel stays as the game drew it
     // a pixel left (almost) as it is is not written: the occlusion query around
     // this draw then counts the pixels the pass darkens
     if (debug == 0)
@@ -672,7 +684,7 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
     }
     float mapVis;
     float3 shade = SunFactor(p, n0, vpos, FilteredTerms(pixel, p.z).g, mapVis);
-    float3 gain = min(sum * cPointHead.y * cPointHead.z / max(shade, 0.15), 4);
+    float3 gain = min(sum * cPointHead.y * cPointHead.z / max(shade, 0.15), 4) * (1 - FogShare(p));
     if (cPointHead.w > 0)
         return float4(saturate(gain * 0.25), 1);
     clip(max(gain.r, max(gain.g, gain.b)) - 0.002);
@@ -833,7 +845,7 @@ float4 PS_GIComposite(float2 vpos : VPOS) : COLOR
     float3 gi = weight > 1e-4 ? sum / weight : 0;
     if (cGI.w > 0)
         return float4(gi, 1);
-    float3 gain = min(gi * cGI.z, 1.5);
+    float3 gain = min(gi * cGI.z, 1.5) * (1 - FogShare(ViewAt(pixel, d)));
     clip(max(gain.r, max(gain.g, gain.b)) - 0.003);
     return float4(gain, 1);
 }

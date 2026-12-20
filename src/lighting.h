@@ -12,6 +12,8 @@ void Lighting_LoadSettings(const char* dir);
 // Must run before the client creates its Direct3D device (DllMain does).
 // Fails safe on any mismatch: logs and leaves the stock renderer alone.
 void Lighting_Install();
+// Ground clutter ahead of every pass on 0x4F9138: call after the last module that chains there.
+void Lighting_InstallClutterOrder();
 
 // Register the centurionGraphics CVar (the Video > Effects checkbox). Called from
 // nametag.cpp's world-Lua hook, like the gamepad CVars.

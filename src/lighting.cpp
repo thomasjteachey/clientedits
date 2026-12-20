@@ -2107,6 +2107,22 @@ static HRESULT __stdcall SetPSHook(IDirect3DDevice9* d, IDirect3DPixelShader9* p
 static WaterHooks g_water = {};
 void Lighting_SetWaterHooks(const WaterHooks& h) { g_water = h; }
 
+// Ground clutter drawn ahead of our passes (ClutterThunk below): its draws are
+// not shadow casters or G-buffer draws. The first few say how the client draws it.
+static bool g_inClutter = false;
+static int  g_clutterProbe = 4;
+static void ClutterProbe(IDirect3DDevice9* d)
+{
+    --g_clutterProbe;
+    DWORD z = 0, zw = 0, ab = 0, at = 0, ar = 0;
+    d->GetRenderState(D3DRS_ZENABLE, &z);
+    d->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+    d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+    d->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
+    d->GetRenderState(D3DRS_ALPHAREF, &ar);
+    Log("ground clutter draw: z %lu, z write %lu, alpha blend %lu, alpha test %lu (ref %lu)", z, zw, ab, at, ar);
+}
+
 static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, UINT start, UINT count)
 {
     if (g_spIn) SpNoteBlend(d);       // inside a particle emitter's draw: additive?
@@ -2119,14 +2135,15 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
         CaptureLightDraw(d, false, p, 0, 0, 0, start, count);
         return D3D_OK;
     }
-    if (g_capturing && !g_inPass)
+    if (g_inClutter && g_clutterProbe > 0) ClutterProbe(d);
+    if (g_capturing && !g_inPass && !g_inClutter)
         CaptureDraw(d, false, p, 0, 0, 0, start, count);
     if (g_water.armed && g_water.armed() && g_water.before(d)) {     // a liquid draw (water.cpp)
         HRESULT hr = g_realDrawPrim(d, p, start, count);
         g_water.after(d, false, p, 0, 0, 0, start, count);
         return hr;
     }
-    if (!g_ownOn && !g_inPass && NormalMaps_BeforeDraw(d)) {     // an opaque world draw + G-buffer (normalmaps.cpp)
+    if (!g_ownOn && !g_inPass && !g_inClutter && NormalMaps_BeforeDraw(d)) {     // an opaque world draw + G-buffer (normalmaps.cpp)
         HRESULT hr = g_realDrawPrim(d, p, start, count);
         NormalMaps_AfterDraw(d);
         return hr;
@@ -2147,14 +2164,15 @@ static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, IN
         CaptureLightDraw(d, true, p, base, minIndex, numVerts, start, count);
         return D3D_OK;
     }
-    if (g_capturing && !g_inPass)
+    if (g_inClutter && g_clutterProbe > 0) ClutterProbe(d);
+    if (g_capturing && !g_inPass && !g_inClutter)
         CaptureDraw(d, true, p, base, minIndex, numVerts, start, count);
     if (g_water.armed && g_water.armed() && g_water.before(d)) {
         HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
         g_water.after(d, true, p, base, minIndex, numVerts, start, count);
         return hr;
     }
-    if (!g_ownOn && !g_inPass && NormalMaps_BeforeDraw(d)) {
+    if (!g_ownOn && !g_inPass && !g_inClutter && NormalMaps_BeforeDraw(d)) {
         HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
         NormalMaps_AfterDraw(d);
         return hr;
@@ -4149,10 +4167,15 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
             farC[3][j] = (float)col[2];
         }
         float reach = g_farDistance < in.farLimit ? g_farDistance : in.farLimit;
+        farC[4][0] = 1.0f; farC[4][1] = reach; farC[4][2] = (float)g_farW; farC[4][3] = g_farCas.biasDepth;
+        farC[5][0] = g_farCas.texelYards;
+    }
+    // the game's fog, every frame: what the composite darkens and what point and
+    // bounce light add are held to the surface's share of a fogged pixel (FogShare)
+    {
         float fogStart = 0, fogEnd = 0;
         if (g_readFog) g_readFog(fogStart, fogEnd);
-        farC[4][0] = 1.0f; farC[4][1] = reach; farC[4][2] = (float)g_farW; farC[4][3] = g_farCas.biasDepth;
-        farC[5][0] = g_farCas.texelYards; farC[5][1] = fogStart; farC[5][2] = fogEnd;
+        farC[5][1] = fogStart; farC[5][2] = fogEnd;
     }
     if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
         Log("frame %lu: shadow quality %d: far map %s (%u draws, to %.0f yd, fog %.0f..%.0f)", g_frameNo,
@@ -4557,6 +4580,75 @@ static __declspec(naked) void FrameThunk()
         popad
         jmp dword ptr [g_frameOrig]
     }
+}
+
+// ------------------------------------------------------- ground clutter order
+// The world orchestrator draws the ground clutter (grass, 0x77F010 -> 0x7984A0,
+// called at 0x4F9154) AFTER the frame hook at 0x4F9138, between two render-list
+// calls (0x681BA0 / 0x682960) that do not feed it: so the grass came after every
+// Centurion pass, unshadowed, unlit by lamps and drawn over the sun shafts and
+// the height fog. With the graphics on, ClutterThunk, installed last and so the
+// outermost on the 0x4F9138 chain, draws it first and the stock call at 0x4F9154
+// is skipped for that frame. (The clutter pushes and pops its own render states
+// and reads the camera from 0xCD8F5C, which is already set here.)
+static const DWORD kSiteClutter   = 0x004F9154;   // call 0x77F010
+static const DWORD kClutterDraw   = 0x0077F010;   // jmp 0x7984A0
+static DWORD g_clutterNext = 0;                   // what 0x4F9138 called before us
+static bool  g_clutterDone = false;               // drawn early this frame
+static bool  g_clutterFault = false;
+
+static void __cdecl ClutterEarly()
+{
+    g_clutterDone = false;
+    if (g_clutterFault || !g_active || g_failed)
+        return;
+    g_inClutter = true;
+    __try {
+        ((void(__cdecl*)())kClutterDraw)();
+        g_clutterDone = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_clutterFault = true;
+        Log("fault 0x%08lX drawing the ground clutter early: stock order for this session", GetExceptionCode());
+    }
+    g_inClutter = false;
+}
+
+static __declspec(naked) void ClutterThunk()
+{
+    __asm {
+        pushad
+        pushfd
+        call ClutterEarly
+        popfd
+        popad
+        jmp dword ptr [g_clutterNext]
+    }
+}
+
+// Replaces the stock clutter call at 0x4F9154: nothing when it was drawn early.
+static void __cdecl ClutterLate()
+{
+    if (g_clutterDone) {
+        g_clutterDone = false;
+        return;
+    }
+    ((void(__cdecl*)())kClutterDraw)();
+}
+
+void Lighting_InstallClutterOrder()
+{
+    if (!g_installed)
+        return;
+    if (!CallTargets(kSiteClutter, kClutterDraw) || !Readable((void*)kSiteFrame, 5) || *(BYTE*)kSiteFrame != 0xE8) {
+        Log("ground clutter: 0x%08X is not the stock call; it stays after the passes", kSiteClutter);
+        return;
+    }
+    g_clutterNext = kSiteFrame + 5 + *(LONG*)(kSiteFrame + 1);
+    if (!WriteCall(kSiteClutter, (void*)&ClutterLate) || !WriteCall(kSiteFrame, (void*)&ClutterThunk)) {
+        Log("ground clutter: could not write the call sites");
+        return;
+    }
+    Log("ground clutter drawn ahead of the passes (0x%08X chain next 0x%08lX)", kSiteFrame, g_clutterNext);
 }
 
 // ------------------------------------------------------------------- install

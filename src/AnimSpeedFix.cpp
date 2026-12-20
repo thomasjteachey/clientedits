@@ -643,6 +643,8 @@ static void Install(HMODULE self)
     // ...and its texture normal maps (phase 2): names on the game's textures, maps
     // from <texture>_n.blp or generated, a normal G-buffer from the opaque world draws.
     NormalMaps_Install(g_dir);
+    // ground clutter ahead of all of the above (outermost on 0x4F9138, so last)
+    Lighting_InstallClutterOrder();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
