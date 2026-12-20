@@ -1,0 +1,1 @@
+{"name": "patch-enUS-A", "change": "hdfonts", "stage": "/tmp/hdfonts/stage", "backup_dir": "/home/brokilodeluxe/patch-backups", "files": {"Interface\\FrameXML\\CenturionNameTags.lua": "e4a6087f22b6da8f207f78308a608f7f"}}
