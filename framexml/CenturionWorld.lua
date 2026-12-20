@@ -1,7 +1,7 @@
 -- CenturionWorld.lua: Video Options > Centurion Graphics > World, the subpage of
 -- Centurion graphics for what the client-tweaks DLL adds to the world itself:
--- lights (src/lighting.cpp), water (src/water.cpp), height fog, sun shafts and
--- soft particles (src/atmosphere.cpp), and the sky to come. The first page
+-- water (src/water.cpp), height fog, sun shafts, soft particles and weather
+-- (src/atmosphere.cpp). Point lights moved to the Lighting page on 2026-12-20. The first page
 -- (CenturionGraphics.lua) keeps the master switch and the Lighting and Image pages.
 --
 -- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
@@ -26,7 +26,6 @@ end
 
 -- Each section shows only when the DLL has its CVars, so a DLL that has one
 -- feature and not yet another still gets a page with what it has.
-local HAS_LIGHTS = Get("centurionPointLights") ~= nil;
 local HAS_WATER = Get("centurionWater") ~= nil;
 local HAS_UNDERWATER = HAS_WATER and Get("centurionUnderwater") ~= nil;
 local HAS_WEATHER = Get("centurionWeather") ~= nil;
@@ -34,7 +33,7 @@ local HAS_AIR = Get("centurionHeightFog") ~= nil;
 local HAS_VOLUMETRICS = HAS_AIR and Get("centurionVolumetrics") ~= nil;
 
 if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
-	or not (HAS_LIGHTS or HAS_WATER or HAS_AIR or HAS_WEATHER) ) then
+	or not (HAS_WATER or HAS_AIR or HAS_WEATHER) ) then
 	return;
 end
 
@@ -53,7 +52,7 @@ subtitle:SetPoint("RIGHT", panel, "RIGHT", -24, 0);
 subtitle:SetJustifyH("LEFT");
 subtitle:SetJustifyV("TOP");
 subtitle:SetHeight(24);
-subtitle:SetText("Lights and the world around you. Needs Centurion graphics on (the page above).");
+subtitle:SetText("The world around you: air, water and weather. Needs Centurion graphics on (the page above).");
 
 local checks, sliders = {}, {};
 
@@ -98,25 +97,14 @@ end
 -- Everything follows the master switch; a slider follows its box too.
 local owners = {};
 
--- Left column: lights
+-- The top of both columns: an empty, hidden anchor (it held the point lights
+-- until they moved to the Lighting page).
 local lights = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
 lights:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -14);
-lights:SetText("Lights");
+lights:Hide();
 local leftLast = nil;           -- the left column's last control, for the next section
 
-if ( HAS_LIGHTS ) then
-	local pointLights = Check("PointLights", "centurionPointLights", "Point lights",
-		"Torches, braziers, lamps, fires and spells light the ground, walls and everyone near them, "..
-		"pixel by pixel, in their own colour.", lights, -2, -6);
-	local pointStrength = Slider("PointLightStrength", "centurionPointLightStrength", "Light strength",
-		"How brightly torches, fires and spells light what is around them.", 0, 2, 0.05, pointLights, 4, -18);
-	owners[pointStrength] = pointLights;
-	leftLast = pointStrength;
-else
-	lights:Hide();
-end
-
--- Left column, below the lights: fog and particles (src/atmosphere.cpp)
+-- Left column: fog and particles (src/atmosphere.cpp)
 if ( HAS_AIR ) then
 	local air = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
 	if ( leftLast ) then
@@ -135,7 +123,7 @@ if ( HAS_AIR ) then
 	if ( HAS_VOLUMETRICS ) then
 		local shafts = Check("Volumetrics", "centurionVolumetrics", "Sun shafts and glow",
 			"Beams of sunlight through trees and past towers and ridges, and torches and spells glowing "..
-			"in the air around them.\n\nThe beams need Sun shadows, the glow needs Point lights.", soft, 0, -2);
+			"in the air around them.\n\nThe beams need Sun shadows, the glow needs Point lights (both on the Lighting page).", soft, 0, -2);
 		local strength = Slider("VolumetricStrength", "centurionVolumetricStrength", "Shaft strength",
 			"How bright the beams of sunlight and the glow around lights are.", 0, 2, 0.05, shafts, 4, -18);
 		owners[strength] = shafts;
@@ -213,10 +201,6 @@ local function Refresh(self)
 end
 
 local DEFAULTS = {};
-if ( HAS_LIGHTS ) then
-	DEFAULTS.centurionPointLights = "0";
-	DEFAULTS.centurionPointLightStrength = "2.00";
-end
 if ( HAS_WATER ) then
 	DEFAULTS.centurionWater = "1";
 	DEFAULTS.centurionWaterReflections = "1";

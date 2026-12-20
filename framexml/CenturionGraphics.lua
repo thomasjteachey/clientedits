@@ -3,9 +3,9 @@
 -- its own, listed right below Effects, with subpages:
 --
 --   Centurion Graphics   the master switch, view distance, grass and detail
---     Lighting           ambient occlusion, sun and contact shadows (src/lighting.cpp)
+--     Lighting           ambient occlusion, sun and contact shadows, bounced and point lights (src/lighting.cpp)
 --     Image              edges, render scale, the look of the frame and unit outlines (src/postfx.cpp)
---     World              lights, water, fog, weather (CenturionWorld.lua, loaded after this file)
+--     World              water, fog, weather (CenturionWorld.lua, loaded after this file)
 --     Sky                sky, clouds, distance haze (CenturionSky.lua, loaded after World)
 --
 -- Each control is a CVar the DLL registers (centurionGraphics in lighting.cpp,
@@ -184,9 +184,9 @@ guide:SetPoint("RIGHT", main, "RIGHT", -24, 0);
 guide:SetJustifyH("LEFT");
 guide:SetJustifyV("TOP");
 guide:SetHeight(78);
-guide:SetText("|cffffd100Lighting|r  ambient occlusion, sun and contact shadows\n"..
+guide:SetText("|cffffd100Lighting|r  sun and contact shadows, ambient occlusion, bounced and point lights\n"..
 	"|cffffd100Image|r  anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom\n"..
-	"|cffffd100World|r  lights from torches, fires and spells; realistic water; height fog, soft particles\n"..
+	"|cffffd100World|r  realistic water, height fog, sun shafts, soft particles, rain and snow\n"..
 	"|cffffd100Sky|r  a glowing sky in each zone's colors, clouds, distance haze");
 
 -- View distance: this slider IS the game's farclip (the same setting as
@@ -325,9 +325,10 @@ end
 
 -- ------------------------------------------------------------------- Lighting
 local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel", "Lighting", PARENT, "Lighting",
-	"Shadows, occlusion and surface detail from the sun, the moon and everything nearby.",
+	"Shadows, light and surface detail from the sun, the moon, torches, fires and spells.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "2.00", centurionGI = "0", centurionMaterials = "0",
+	  centurionPointLights = "0", centurionPointLightStrength = "1.00",
 	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
@@ -354,15 +355,30 @@ if ( Get("centurionShadowQuality") ) then
 	end);
 end
 
--- Right column: bounce light (lighting.cpp), on a DLL that has it.
+-- Right column: bounce light and point lights (lighting.cpp), on a DLL that has
+-- them. Point lights lived on the World page until 2026-12-20.
 local lightLast = nil;          -- the right column's last control
-if ( Get("centurionGI") ) then
+local lightLastIsSlider = false;
+local HAS_GI, HAS_POINT = Get("centurionGI") ~= nil, Get("centurionPointLights") ~= nil;
+if ( HAS_GI or HAS_POINT ) then
 	local light = lighting:Header("Light", shadows, 200, 0);
 	light:ClearAllPoints();
 	light:SetPoint("TOPLEFT", shadows, "TOPLEFT", 200, 0);
-	lightLast = lighting:Check("BounceLight", "centurionGI", "Bounced light",
-		"Light bounces: a sunlit wall warms the ground beside it, and colours carry onto what stands near them.\n\n"..
-		"Costs some frame rate.", light, -2, -6);
+	local anchor, x, y = light, -2, -6;
+	if ( HAS_GI ) then
+		lightLast = lighting:Check("BounceLight", "centurionGI", "Bounced light",
+			"Light bounces: a sunlit wall warms the ground beside it, and colours carry onto what stands near them.\n\n"..
+			"Costs some frame rate.", light, -2, -6);
+		anchor, x, y = lightLast, 0, -2;
+	end
+	if ( HAS_POINT ) then
+		local point = lighting:Check("PointLights", "centurionPointLights", "Point lights",
+			"Torches, braziers, lamps, fires and spells light the ground, walls and everyone near them, "..
+			"pixel by pixel, in their own colour.\n\nCosts some frame rate.", anchor, x, y);
+		lightLast = lighting:Slider("PointLightStrength", "centurionPointLightStrength", "Light strength",
+			"How brightly torches, fires and spells light what is around them.", 0, 2, 0.05, point, 4, -18);
+		lightLastIsSlider = true;
+	end
 end
 
 -- Right column, below it: surface detail and sheen (materials.cpp), on a DLL
@@ -370,7 +386,9 @@ end
 if ( Get("centurionMaterials") ) then
 	local surfaces = lighting:Header("Surfaces", shadows, 200, 0);
 	surfaces:ClearAllPoints();
-	if ( lightLast ) then
+	if ( lightLast and lightLastIsSlider ) then
+		surfaces:SetPoint("TOPLEFT", lightLast, "BOTTOMLEFT", -2, -26);
+	elseif ( lightLast ) then
 		surfaces:SetPoint("TOPLEFT", lightLast, "BOTTOMLEFT", 2, -14);
 	else
 		surfaces:SetPoint("TOPLEFT", shadows, "TOPLEFT", 200, 0);
