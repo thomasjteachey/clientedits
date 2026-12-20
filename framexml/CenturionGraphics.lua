@@ -184,7 +184,7 @@ guide:SetJustifyV("TOP");
 guide:SetHeight(64);
 guide:SetText("|cffffd100Lighting|r  ambient occlusion, sun and contact shadows\n"..
 	"|cffffd100Image|r  anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom\n"..
-	"|cffffd100World|r  torches, fires and spells that light their surroundings");
+	"|cffffd100World|r  lights from torches, fires and spells; realistic water");
 
 -- View distance: this slider IS the game's farclip (the same setting as
 -- Effects > View Distance), not a copy. The DLL raises the engine's cap

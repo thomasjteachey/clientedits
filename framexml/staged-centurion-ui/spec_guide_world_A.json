@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "graphics-guide-water",
+  "stage": "/tmp/centmode/guideworld/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "1674d475b23bf7f09c4f3688532f385f"
+  }
+}

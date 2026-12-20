@@ -66,7 +66,7 @@ def page_main(c, on):
     gy = hy + 12 + 6
     for name, what in (('Lighting', 'ambient occlusion, sun and contact shadows'),
                        ('Image', 'anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom'),
-                       ('World', 'torches, fires and spells that light their surroundings')):
+                       ('World', 'lights from torches, fires and spells; realistic water')):
         w = c.text(name, x0 + 16, gy, 9, GOLD)
         c.wrap(what, x0 + 16 + w + 6, gy, 9, WHITE, PW - 56 - w)
         gy += 21
