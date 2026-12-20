@@ -399,7 +399,7 @@ static void ReadSettings()
     g_precip      = GetPrivateProfileIntA("Weather", "Precipitation", 1, g_ini) != 0;
     g_wetOn       = GetPrivateProfileIntA("Weather", "WetSurfaces", 1, g_ini) != 0;
     char density[32];
-    GetPrivateProfileStringA("Weather", "Density", "1.0", density, sizeof(density), g_ini);
+    GetPrivateProfileStringA("Weather", "Density", "2.0", density, sizeof(density), g_ini);
     g_precipDensity = (float)atof(density);
     if (!(g_precipDensity >= 0.0f)) g_precipDensity = 0.0f;
     if (g_precipDensity > 2.0f) g_precipDensity = 2.0f;

@@ -236,7 +236,7 @@ end
 
 if ( HAS_WEATHER ) then
 	DEFAULTS.centurionWeather = "1";
-	DEFAULTS.centurionWeatherDensity = "1.00";
+	DEFAULTS.centurionWeatherDensity = "2.00";
 	DEFAULTS.centurionWetSurfaces = "1";
 end
 

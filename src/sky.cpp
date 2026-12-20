@@ -266,8 +266,8 @@ static void ReadSettings()
     g_haze       = GetPrivateProfileIntA("Sky", "Haze", 1, g_ini) != 0;
     g_discs      = GetPrivateProfileIntA("Sky", "Discs", 1, g_ini) != 0;
     g_stars      = GetPrivateProfileIntA("Sky", "Stars", 1, g_ini) != 0;
-    g_cover      = IniFloat("CloudCover", 0.4f, 0.0f, 1.0f);
-    g_hazeMax    = IniFloat("HazeMax", 0.4f, 0.0f, 1.0f);
+    g_cover      = IniFloat("CloudCover", 0.2f, 0.0f, 1.0f);
+    g_hazeMax    = IniFloat("HazeMax", 0.35f, 0.0f, 1.0f);
     g_hazeDist   = IniFloat("HazeDistance", 1200.0f, 50.0f, 20000.0f);
     g_glow       = IniFloat("Glow", 1.0f, 0.0f, 3.0f);
     g_skyboxKeep = IniFloat("SkyboxKeep", 1.0f, 0.0f, 1.0f);

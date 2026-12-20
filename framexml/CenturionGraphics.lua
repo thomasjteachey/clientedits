@@ -328,9 +328,9 @@ end
 local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel", "Lighting", PARENT, "Lighting",
 	"Shadows, light and surface detail from the sun, the moon, torches, fires and spells.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
-	  centurionShadowQuality = "2.00", centurionGI = "0", centurionMaterials = "0",
-	  centurionPointLights = "0", centurionPointLightStrength = "2.00",
-	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45", centurionLightsStay = "1" });
+	  centurionShadowQuality = "3.00", centurionGI = "1", centurionMaterials = "1",
+	  centurionPointLights = "1", centurionPointLightStrength = "0.90",
+	  centurionMaterialBumps = "0.60", centurionMaterialShine = "2.00", centurionLightsStay = "1" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -429,7 +429,7 @@ end
 -- ---------------------------------------------------------------------- Image
 local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Image", PARENT, "Image",
 	"How the finished frame looks: its edges, its contrast and colour, and its glow.",
-	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.80",
+	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "1.50",
 	  centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
 	  centurionBloom = "1", centurionBloomAmount = "1.50",
 	  centurionBrightness = "51.00", centurionContrast = "50.00",
@@ -507,9 +507,9 @@ login:SetScript("OnEvent", function(self)
 	-- Centurion's defaults for the game's own view settings, once per install
 	-- (the DLL keeps the flag in AnimSpeedFix.ini, [View] DefaultsApplied).
 	if ( Get("centurionViewDefaults") == "0" ) then
-		SetCVar("farclip", "1600");
-		SetCVar("groundEffectDensity", "64");
-		SetCVar("groundEffectDist", "140");
+		SetCVar("farclip", "1571");
+		SetCVar("groundEffectDensity", "256");
+		SetCVar("groundEffectDist", "300");
 		SetCVar("environmentDetail", "3");
 		SetCVar("centurionViewDefaults", "1");
 	end

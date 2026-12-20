@@ -285,7 +285,7 @@ static void ReadSettings()
 {
     g_aa            = GetPrivateProfileIntA("PostFX", "AntiAlias", 1, g_ini) != 0;
     g_sharpen       = GetPrivateProfileIntA("PostFX", "Sharpen", 1, g_ini) != 0;
-    g_sharpenAmount = IniFloat("SharpenAmount", 0.8f, 0.0f, 2.0f);
+    g_sharpenAmount = IniFloat("SharpenAmount", 1.5f, 0.0f, 2.0f);
     g_edgeMin       = IniFloat("EdgeThreshold", 0.05f, 0.01f, 0.5f);
     g_subpix        = IniFloat("SubPixel", 0.75f, 0.0f, 1.0f);
     g_tone          = GetPrivateProfileIntA("PostFX", "ToneMap", 1, g_ini) != 0;
