@@ -451,7 +451,7 @@ static void ReadSettings()
     g_optSun        = IniInt  ("SunShadows",      1,     0, 1);
     g_optContact    = IniInt  ("ContactShadows",  1,     0, 1);
     g_plOn          = IniInt  ("PointLights",     0,     0, 1);
-    g_plStrength    = IniFloat("PointLightStrength", 1.0f, 0.0f, 2.0f);
+    g_plStrength    = IniFloat("PointLightStrength", 2.0f, 0.0f, 2.0f);
     g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
     g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
     g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);

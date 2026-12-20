@@ -328,7 +328,7 @@ local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel",
 	"Shadows, light and surface detail from the sun, the moon, torches, fires and spells.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "2.00", centurionGI = "0", centurionMaterials = "0",
-	  centurionPointLights = "0", centurionPointLightStrength = "1.00",
+	  centurionPointLights = "0", centurionPointLightStrength = "2.00",
 	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);

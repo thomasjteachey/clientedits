@@ -46,7 +46,7 @@ static Option g_opts[] = {
     { "centurionShadowQuality",  "Lighting", "ShadowQuality",    "2",   1.0f, 3.0f },
     { "centurionGI",             "Lighting", "GI",               "0",   0, 0 },
     { "centurionPointLights",    "Lighting", "PointLights",      "0",   0, 0 },
-    { "centurionPointLightStrength", "Lighting", "PointLightStrength", "1.0", 0.0f, 2.0f },
+    { "centurionPointLightStrength", "Lighting", "PointLightStrength", "2.0", 0.0f, 2.0f },
     { "centurionAntiAlias",      "PostFX",   "AntiAlias",        "1",   0, 0 },
     { "centurionSharpen",        "PostFX",   "Sharpen",          "1",   0, 0 },
     { "centurionSharpenAmount",  "PostFX",   "SharpenAmount",    "0.8", 0.0f, 1.5f },
