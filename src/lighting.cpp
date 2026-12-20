@@ -149,7 +149,7 @@ static const DWORD kLight_Dir      = 0x7C;
 #define kAmbientColor  (*(const DWORD*)0x00D38BD4)
 #define kDirectColor   (*(const DWORD*)0x00D38BD8)
 #define kWorldFrame    (*(BYTE**)0x00B7436C)
-#define kSkyCenter     ((const float*)0x00D38B18)   // log only: the visible sun is
+#define kSkyCenter     ((const float*)0x00D38B18)   // the visible sun (volumetric glow, log) is
 #define kSunPosition   ((const float*)0x00D38E28)   // sun position - sky centre
 static const DWORD kWf_FarClip     = 0xB14;
 static const DWORD kTypeMaskPlayer = 0x10;
@@ -607,6 +607,9 @@ struct FrameInputs {
     float sunV[3];              // toward the sun, view
     float shadowW, ambL, dirL;
     float dirRgb[3];            // the direct (sun) light's colour, 0..1 (0, 0, 0: grey at dirL)
+    bool  body;                 // the visible sun's direction is known (bodyV, bodyUp)
+    float bodyV[3];             // toward the visible sun disc, view (not the shadow light)
+    float bodyUp;               // its height: world z of that direction (below 0 = set)
 };
 
 enum { kVtPresent = 17, kVtSetRenderTarget = 37, kVtGetRenderTarget = 38, kVtSetDepthStencil = 39,
@@ -3831,11 +3834,22 @@ static void PublishVolume(const FrameInputs& in, const Cascade* cas, bool map, i
         v.atlasW = (float)g_smW;
         v.atlasH = (float)g_smH;
     }
-    memcpy(v.sunV, in.sunV, 12);
+    // The glow and shafts aim at the sun you see and fade as it sets (full from
+    // z 0.12, gone by z -0.05), not at the shadow light: that one stays high in
+    // the sky all night (night shadows fall from it), so a glow aimed at it put a
+    // second, fake sun in the night sky. Without the visible sun (offline tests),
+    // the shadow light as before.
+    float up;
+    if (in.body) {
+        memcpy(v.sunV, in.bodyV, 12);
+        up = (in.bodyUp + 0.05f) * 6.0f;
+    } else {
+        memcpy(v.sunV, in.sunV, 12);
+        up = in.sunW[2] * 5.0f;
+    }
     // (read guarded: the offline tests run this pass with no client behind it)
     DWORD c = Readable((const void*)&kDirectColor, 4) ? kDirectColor : 0x00FFFFFF;
     v.sunCol[0] = ((c >> 16) & 255) / 255.0f; v.sunCol[1] = ((c >> 8) & 255) / 255.0f; v.sunCol[2] = (c & 255) / 255.0f;
-    float up = in.sunW[2] * 5.0f;
     v.sunWeight = (up < 0 ? 0 : up > 1 ? 1 : up) * g_outdoor;
     if (g_plOn && g_plMax > 0) {
         PlUse use[16];
@@ -4445,6 +4459,24 @@ static void RunPass(IDirect3DDevice9* dev)
     memcpy(in.sunW, sunW, sizeof(in.sunW));
     memcpy(in.sunV, sunV, sizeof(in.sunV));
     in.shadowW = shadowW; in.ambL = ambL; in.dirL = dirL;
+    // the visible sun disc, for the volumetric glow (PublishVolume)
+    if (Readable(kSunPosition, 12) && Readable(kSkyCenter, 12)) {
+        float b[3] = { kSunPosition[0] - kSkyCenter[0], kSunPosition[1] - kSkyCenter[1],
+                       kSunPosition[2] - kSkyCenter[2] };
+        float bl = sqrtf(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        if (_finite(bl) && bl > 1e-3f) {
+            for (int i = 0; i < 3; ++i) b[i] /= bl;
+            float bv[3];
+            for (int j = 0; j < 3; ++j)
+                bv[j] = b[0] * view[0 * 4 + j] + b[1] * view[1 * 4 + j] + b[2] * view[2 * 4 + j];
+            float bvl = sqrtf(bv[0] * bv[0] + bv[1] * bv[1] + bv[2] * bv[2]);
+            if (bvl > 1e-4f) {
+                in.body = true;
+                for (int j = 0; j < 3; ++j) in.bodyV[j] = bv[j] / bvl;
+                in.bodyUp = b[2];
+            }
+        }
+    }
     for (int k = 0; k < 3; ++k) in.dirRgb[k] = (float)((kDirectColor >> (16 - 8 * k)) & 0xFF) / 255.0f;
 
     if (!RenderLighting(dev, depth, depthTex, dd, rt, in)) {
