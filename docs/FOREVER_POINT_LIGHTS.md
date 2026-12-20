@@ -77,11 +77,12 @@ character draws, the per-frame cap), and the 1/(a+bd+cd^2) curve is steep
 close to the light. Forever's way avoids both: lights come from the scene,
 not from draws, and the falloff is flat near the light.
 
-## Porting it (not done)
+## Ported (2026-12-20, client-tweaks)
 
-- Read lights from the scene, not from draw constants: the M2 light blocks of
-  models in view (CM2 light data) and the map's lights, every frame, each with
-  a stable identity.
-- Use the start/end smoothstep falloff from the light block.
-- Cap per screen tile (D3D9 has no compute: tiles on the CPU, or a light-count
-  texture) instead of 32 per frame.
+- Lights come from the scene: the M2 scene's light grid (models' M2 light
+  blocks) plus map lights caught at AddLight, one list a frame, each light
+  identified by its CM2Light (`POINT_LIGHTS_RE.md`, "Scene lights").
+- Falloff: full to the attenuation start, smoothstep to 0 at the end, from the
+  M2 light block's own start / end tracks (which 3.3.5 never used).
+- Cap per screen tile (64 px, 32 lights, CPU-binned; no depth slices), not
+  per frame.

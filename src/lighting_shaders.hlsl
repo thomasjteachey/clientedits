@@ -525,21 +525,20 @@ float4 PS_ShadowAlpha(float2 uv : TEXCOORD0) : COLOR
 // ------------------------------------------------------------- point lights
 //
 // Pass 3 (PS_PointLights): the frame's point lights (torches, braziers, lamps,
-// spell lights: the ones the game itself hands its model and building vertex
-// shaders in c17..c27, harvested by lighting.cpp) lit per pixel over the world
-// viewport. The blend state is DESTCOLOR, ONE: frame += frame x gain, gain =
-// sum of light x N.L x falloff, scaled by cPointHead.z, which turns the frame's
-// colour back into a surface colour (frame / (ambient + half the direct light)),
-// so a torch at night lights the ground as much as it does at noon would.
-// Lights come in groups of 8, one draw per group, scissored to the group's
-// lights on screen. Per light: view position + radius (yards; nothing beyond,
-// 0 = an empty slot), colour, attenuation (constant, linear, quadratic: the
-// game's own 1 / (a + b d + c d^2)). A window (1 - (d/r)^2)^2 takes the light
-// smoothly to 0 at the radius.
+// glowing gear: every point light in the game's scene, one list a frame, read
+// by lighting.cpp from the engine's light grid and map lights) lit per pixel
+// over the world viewport. The blend state is DESTCOLOR, ONE: frame += frame x
+// gain, gain = sum of light x N.L x falloff, scaled by cPointHead.z, which
+// turns the frame's colour back into a surface colour (frame / (ambient + half
+// the direct light)), so a torch at night lights the ground as much as it does
+// at noon would. Lights come per screen tile, 8 a draw, scissored to the tile
+// run and its lights. Falloff as in WoW Forever: full strength out to the
+// light's attenuation start, a smoothstep down to 0 at its end (the radius);
+// flat near the light, so nothing blows up close to it.
 float4 cPointHead     : register(c21);   // 0, strength, colour-to-surface gain, debug (1 = gain as grey)
-float4 cPointPos[8]   : register(c22);   // view position (yards), radius
+float4 cPointPos[8]   : register(c22);   // view position (yards), end (radius; 0 = an empty slot)
 float4 cPointCol[8]   : register(c30);   // colour
-float4 cPointAtt[8]   : register(c38);   // attenuation: constant, linear, quadratic
+float4 cPointAtt[8]   : register(c38);   // attenuation start, end (yards)
 
 float4 PS_PointLights(float2 vpos : VPOS) : COLOR
 {
@@ -557,13 +556,13 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
         float dist2 = dot(l, l);
         if (dist2 < lp.w * lp.w) {
             float dist = sqrt(dist2);
-            float3 att = cPointAtt[i].xyz;
-            float fall = 1 / max(att.x + att.y * dist + att.z * dist2, 0.05);
-            float win = saturate(1 - dist2 / (lp.w * lp.w));
+            float2 att = cPointAtt[i].xy;
+            float t = saturate((dist - att.x) / max(att.y - att.x, 1e-3));
+            float fall = 1 - t * t * (3 - 2 * t);
             // N.L, softened: the normal rebuilt from depth is noisy at edges,
             // and a light right on a surface should still reach it
             float ndl = saturate(dot(n, l / max(dist, 1e-3)) * 0.85 + 0.15);
-            sum += cPointCol[i].rgb * (fall * win * win * ndl);
+            sum += cPointCol[i].rgb * (fall * ndl);
         }
     }
     float3 gain = min(sum * cPointHead.y * cPointHead.z, 4);

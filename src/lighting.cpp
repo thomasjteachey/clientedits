@@ -208,7 +208,7 @@ static int   g_optContact    = 1;
 // point lights (centurionPointLights): see "point lights" below
 static int   g_plOn          = 1;
 static float g_plStrength    = 1.0f;
-static int   g_plMax         = 32;      // lights drawn per frame, nearest first (8 per draw)
+static int   g_plMax         = 32;      // lights per screen tile, nearest first (8 per draw)
 static float g_plRadius      = 40.0f;   // no light reaches further (yards)
 static int   g_plDebug       = 0;       // 1 = the light gain as grey
 static int   g_spOn          = 0;       // spell and fire light from glowing particles (off: authored lights only)
@@ -704,7 +704,7 @@ static bool  g_layoutBad[3];          // its projection did not look like the cl
 static bool  g_saidLayoutBad[3];
 
 // --- vertex shader classification (pointer -> layout), filled at creation
-struct VsSlot { const void* key; BYTE layout; BYTE lights; };   // lights: point lights it reads (c17..c27)
+struct VsSlot { const void* key; BYTE layout; };
 static VsSlot g_vsSlots[8192];
 static unsigned g_vsClassified[3];
 
@@ -1308,98 +1308,281 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
 
 // --- the device hooks
 // ============================================================ point lights
-// The game lights its models and buildings per vertex with up to 4 (models) or
-// 2 (buildings) point lights each, picked by the engine from the M2 light blocks
-// and the map's lights around the object, already animated (flicker, colour
-// tracks). It hands them to the vertex shaders (Diffuse_*, MapObjDiffuse_*) in
-// fixed registers (docs/POINT_LIGHTS_RE.md):
-//   c17..c20 colour, c21..c24 position (the shader's view space, the same space
-//   c2..c5 project), c25 / c26 / c27 attenuation: constant, linear, quadratic,
-//   one light per component: light = colour x N.L / (a + b d + c d^2).
-// Each draw with such a shader adds its lights to the frame's list (duplicates
-// merged; Present starts a new list); the pass after the composite lights every
-// pixel with them (PS_PointLights), so terrain, buildings and models all get
-// them per pixel. Only draws in the world camera's projection count.
+// Like WoW Forever: one list of every point light in the scene, built once a
+// frame from the engine's own light data, each light with a stable identity
+// (its CM2Light), whatever drew before our pass. docs/POINT_LIGHTS_RE.md,
+// "Scene lights":
+//   * the M2 scene (*0xCD754C) keeps every linked point light (models' M2 light
+//     blocks, and others the engine links) in a 64 x 64 grid of lists at
+//     [scene+0x24] (20-yd cells, wrapped; next at light+0x68). The engine's own
+//     pick (0x81E400) takes a light when [light+0] is 0 or its update stamp
+//     [light+4] equals the scene's [scene+0x14]; the same test here.
+//   * map lights (CMapLight: a CM2Light at +0x58) are not in the grid: the map
+//     hands them to each lit object's CM2Lighting through AddLight (0x834F60),
+//     whose call sites are ours: a light added to a world-scene lighting is
+//     copied (it may be a stack temporary).
+//   * falloff: full out to the light's attenuation start, a smoothstep to 0 at
+//     its end (Forever's model/world lights). M2 lights take start/end from
+//     their M2 light block (the file's attenuation tracks, which 3.3.5 itself
+//     never reads: its lights all keep the constructor's 0 + 0.7 d + 0.03 d^2);
+//     other lights get start/end from their coefficients (full strength where
+//     1/(a + b d + c d^2) = 1, 0 where it has fallen to 10%).
+// A light missing from a frame (a model not animated that frame) is held for
+// kPlHold frames with its last values, so nothing blinks.
 struct PlLight {
-    float L[3], col[3], att[3];
-    float c2[4], c3[4], c5[4];     // the draw's projection columns (x, y, w)
+    const void* id;
+    float w[3], col[3], start, end;
+    unsigned seen;                     // the collect that last saw it
+    BYTE src;                          // 1 = scene grid, 2 = map (AddLight)
 };
-enum { kPlCap = 128 };
-static PlLight g_pl[kPlCap];
-static int     g_plCount = 0;
-static float   g_plC[28][4];       // the vertex shader constants c0..c27 as last set
-static bool    g_plDirty = false;  // c17..c27 changed since the last harvest
-static BYTE    g_curPl = 0;        // lights the bound vertex shader reads
-static unsigned g_plHarvests = 0, g_plDropped = 0;
+enum { kPlCap = 512, kPlHold = 3, kPlLooseCap = 128 };
+static PlLight  g_pl[kPlCap];
+static int      g_plCount = 0;
+static unsigned g_plFrame = 0;         // collects so far
+static unsigned g_plCollectedAt = 0xFFFFFFFF;   // g_frameNo of the last collect
+static unsigned g_plGrid = 0, g_plMap = 0, g_plHeld = 0, g_plFromBlock = 0, g_plFaults = 0;
+static bool     g_plSceneOk = false;   // the scene layout checked against this client
+static bool     g_plHookOk = false;    // the AddLight call sites are ours
 static IDirect3DPixelShader9* g_psPl = NULL;
+static PlLight  g_plLoose[kPlLooseCap];   // map lights handed out since the last collect
+static int      g_plLooseN = 0;
 
-// Point lights a vertex shader reads: n when it reads c21..c(20+n) and c25..c27.
-static BYTE PlClassifyVs(const DWORD* code)
+static const DWORD kM2SceneGlobal = 0x00CD754C;
+static const DWORD kAddLight      = 0x00834F60;   // CM2Lighting::AddLight (thiscall, light; ret 4)
+static const BYTE  kAddLightSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x53, 0x8B, 0x5D, 0x08, 0x83, 0x7B, 0x60, 0x00 };
+static const DWORD kSelectLights  = 0x0081E400;   // CM2Scene: lights for a CM2Lighting (list +0x20, grid +0x24)
+static const BYTE  kSelectLightsSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x20, 0x53, 0x8B, 0xD9, 0x56, 0x8B, 0x73, 0x20, 0x85, 0xF6 };
+static const DWORD kModelLights   = 0x00828A90;   // model light update: runtime [m+0x1D0], file [geo+0x10C]
+static const BYTE  kModelLightsSig[] = { 0x8B, 0xB3, 0xD0, 0x01, 0x00, 0x00, 0x8B, 0x87, 0x0C, 0x01, 0x00, 0x00 };
+static const DWORD kPoseAllWalk   = 0x0081C9EA;   // the active model list: [scene+0x28], next at m+0x44
+static const BYTE  kPoseAllWalkSig[] = { 0x8B, 0x4E, 0x28, 0x85, 0xC9, 0x74, 0x0E, 0x8B, 0x79, 0x44 };
+static const DWORD kAddLightSites[] = { 0x004E3B72, 0x004E3BA7, 0x007B172B, 0x007B3F48, 0x007B3FA4, 0x007B7BE5,
+                                        0x007C3DC8, 0x007CFDA5, 0x007D50DE, 0x0081E41B, 0x0081E556, 0x009600C8 };
+typedef void (__thiscall* AddLight_t)(void*, void*);
+static AddLight_t g_plAddReal = (AddLight_t)kAddLight;   // (the offline test stands in)
+
+// CM2Light (0x834A40 constructs it)
+enum { kL_Scene = 0x00, kL_Stamp = 0x04, kL_Type = 0x08, kL_Pos = 0x0C, kL_Diffuse = 0x3C, kL_Att = 0x54,
+       kL_Visible = 0x60, kL_Next = 0x68 };
+// CM2Scene, CM2Model, the in-memory M2 header (offsets fixed up to pointers)
+enum { kS_Stamp = 0x14, kS_Grid = 0x24, kS_Active = 0x28, kM_Next = 0x44, kM_Shared = 0x2C, kM_Lights = 0x1D0,
+       kRd_Flags = 0x08, kRd_Header = 0x150, kH_LightCount = 0x108, kH_Lights = 0x10C,
+       kRtStride = 0xD4, kRtHas = 0x64, kRtLight = 0x68, kFileStride = 0x9C, kFileAttStart = 0x60, kFileAttEnd = 0x74 };
+
+// The world's M2 scene; a pointer so the offline test can stand in. Reads in
+// the collect are guarded by one __try (a light freed under us faults there).
+static BYTE* PlSceneNow() { return *(BYTE**)kM2SceneGlobal; }   // only once the signatures matched
+static BYTE* (*g_plSceneFn)() = PlSceneNow;
+
+static bool PlFinite3(const float* v) { return _finite(v[0]) && _finite(v[1]) && _finite(v[2]); }
+
+// Where 1/(a + b d + c d^2) is 1 (start) and 10% (end).
+static void PlRangeFromAtt(float a, float b, float c, float& start, float& end)
 {
-    DWORD ver = code[0];
-    if (ver != 0xFFFE0200 && ver != 0xFFFE0300) return 0;
-    int top = 0;
-    bool att = false;
-    const DWORD* t = code + 1;
-    for (int guard = 0; *t != 0x0000FFFF && guard < 16384; ++guard) {
-        DWORD tok = *t, op = tok & 0xFFFF;
-        if (op == 0xFFFE) { t += 1 + ((tok >> 16) & 0x7FFF); continue; }
-        DWORD len = (tok >> 24) & 0x0F;
-        if (op != 0x51 && op != 0x52 && op != 0x53 && op != 0x1F)    // def, defi, defb, dcl: no reads
-            for (DWORD i = 1; i <= len; ++i) {
-                DWORD r = t[i];
-                DWORD type = ((r >> 28) & 7) | ((r >> 8) & 0x18), num = r & 0x7FF;
-                if (type != 2) continue;                  // D3DSPR_CONST
-                if (num >= 21 && num <= 24 && (int)num - 20 > top) top = num - 20;
-                if (num >= 25 && num <= 27) att = true;
-            }
-        t += 1 + len;
+    float d[2];
+    for (int k = 0; k < 2; ++k) {
+        float K = k ? 10.0f : 1.0f, r;
+        if (a >= K) r = 0;
+        else if (c > 1e-6f) r = (-b + sqrtf(b * b + 4 * c * (K - a))) / (2 * c);
+        else if (b > 1e-6f) r = (K - a) / b;
+        else r = 0;
+        d[k] = _finite(r) && r > 0 ? r : 0;
     }
-    return att ? (BYTE)top : 0;
+    start = d[0]; end = d[1];
+    if (!(end > 0.5f)) { start = 1.0f; end = 8.0f; }       // no usable falloff: a lamp's size
+    if (start > end * 0.8f) start = end * 0.8f;
 }
 
-static void PlConst(UINT start, const float* p, UINT count)
+// A track's first value (any sequence): attenuation start/end are static in
+// practice. M2Track: values = {count, ptr} at +0x0C/+0x10, one {count, ptr}
+// per sequence, pointers fixed up on load (the engine's own float track read,
+// 0x82B340, goes straight through them). Called under PlCollect's __try.
+static bool PlTrackFirst(const BYTE* track, float& out)
 {
-    if (start >= 28) return;
-    UINT n = start + count > 28 ? 28 - start : count;
-    memcpy(g_plC[start], p, n * 16);
-    if (start + n > 17) g_plDirty = true;
+    DWORD n = *(const DWORD*)(track + 0x0C);
+    const DWORD* seqs = *(const DWORD* const*)(track + 0x10);
+    if (!n || n > 4096 || !seqs) return false;
+    for (DWORD s = 0; s < n; ++s) {
+        const float* v = (const float*)seqs[s * 2 + 1];
+        if (seqs[s * 2] && v && _finite(*v)) { out = *v; return true; }
+    }
+    return false;
 }
 
-static void PlHarvest()
+// start/end from the M2 light blocks of every animated model: CM2Light -> range.
+struct PlRange { const void* id; float start, end; };
+static PlRange g_plRanges[1024];       // open addressing on the light's address
+static unsigned g_plRangeN = 0;
+
+static unsigned PlHash(const void* p) { return ((DWORD)p >> 3) * 2654435761u >> 22; }   // 0..1023
+
+static void PlReadBlocks(BYTE* scene)
 {
-    if (!g_plDirty) return;
-    g_plDirty = false;
-    ++g_plHarvests;
-    for (int i = 0; i < g_curPl && i < 4; ++i) {
-        const float* col = g_plC[17 + i];
-        float m = col[0] > col[1] ? col[0] : col[1];
-        if (col[2] > m) m = col[2];
-        if (!(m > 0.004f) || m > 1000.0f) continue;          // an empty slot (or garbage)
-        float a = g_plC[25][i], b = g_plC[26][i], q = g_plC[27][i];
-        if (!(b > 0.0f || q > 0.0f) || !_finite(a + b + q)) continue;   // no falloff: not a point light
-        const float* L = g_plC[21 + i];
-        if (!_finite(L[0] + L[1] + L[2])) continue;
-        int j = 0;
-        for (; j < g_plCount; ++j) {
-            const PlLight& h = g_pl[j];
-            if (fabsf(h.L[0] - L[0]) < 0.05f && fabsf(h.L[1] - L[1]) < 0.05f && fabsf(h.L[2] - L[2]) < 0.05f &&
-                fabsf(h.col[0] - col[0]) < 0.01f && fabsf(h.col[1] - col[1]) < 0.01f &&
-                fabsf(h.col[2] - col[2]) < 0.01f)
-                break;
+    memset(g_plRanges, 0, sizeof(g_plRanges));
+    g_plRangeN = 0;
+    BYTE* m = *(BYTE**)(scene + kS_Active);
+    for (int guard = 0; m && guard < 8192; ++guard, m = *(BYTE**)(m + kM_Next)) {
+        BYTE* rd = *(BYTE**)(m + kM_Shared);
+        if (!rd || (*(DWORD*)(rd + kRd_Flags) & 3) != 3) continue;
+        BYTE* hdr = *(BYTE**)(rd + kRd_Header);
+        if (!hdr) continue;
+        DWORD n = *(DWORD*)(hdr + kH_LightCount);
+        BYTE* file = *(BYTE**)(hdr + kH_Lights);
+        BYTE* rt = *(BYTE**)(m + kM_Lights);
+        if (!n || n > 64 || !file || !rt) continue;
+        for (DWORD i = 0; i < n; ++i) {
+            float s = 0, e = 0;
+            if (!PlTrackFirst(file + i * kFileStride + kFileAttStart, s) ||
+                !PlTrackFirst(file + i * kFileStride + kFileAttEnd, e))
+                continue;
+            if (!(s >= 0) || !(e > 0.25f) || e > 200.0f) continue;
+            if (s > e * 0.95f) s = e * 0.95f;
+            const void* id = rt + i * kRtStride + kRtLight;
+            unsigned h = PlHash(id);
+            for (int probe = 0; probe < 1024; ++probe, h = (h + 1) & 1023)
+                if (!g_plRanges[h].id || g_plRanges[h].id == id) {
+                    if (!g_plRanges[h].id) ++g_plRangeN;
+                    g_plRanges[h].id = id; g_plRanges[h].start = s; g_plRanges[h].end = e;
+                    break;
+                }
+            if (g_plRangeN >= 900) return;
         }
-        if (j < g_plCount) continue;
-        if (g_plCount >= kPlCap) { ++g_plDropped; continue; }
-        PlLight& h = g_pl[g_plCount++];
-        memcpy(h.L, L, 12); memcpy(h.col, col, 12);
-        h.att[0] = a; h.att[1] = b; h.att[2] = q;
-        memcpy(h.c2, g_plC[2], 16); memcpy(h.c3, g_plC[3], 16); memcpy(h.c5, g_plC[5], 16);
     }
+}
+
+static const PlRange* PlRangeOf(const void* id)
+{
+    unsigned h = PlHash(id);
+    for (int probe = 0; probe < 1024; ++probe, h = (h + 1) & 1023) {
+        if (!g_plRanges[h].id) return NULL;
+        if (g_plRanges[h].id == id) return &g_plRanges[h];
+    }
+    return NULL;
+}
+
+// One light into the frame's list: refreshed if known, added if not.
+static void PlUpsert(const PlLight& l)
+{
+    for (int i = 0; i < g_plCount; ++i)
+        if (g_pl[i].id == l.id) { g_pl[i] = l; return; }
+    if (g_plCount < kPlCap) g_pl[g_plCount++] = l;
+}
+
+// A CM2Light's values, or false when it is no lit point light.
+static bool PlRead(const BYTE* L, BYTE src, PlLight& out)
+{
+    if (*(const DWORD*)(L + kL_Type) != 1 || !*(const DWORD*)(L + kL_Visible)) return false;
+    const float* pos = (const float*)(L + kL_Pos);
+    const float* col = (const float*)(L + kL_Diffuse);
+    if (!PlFinite3(pos) || !PlFinite3(col)) return false;
+    float m = col[0] > col[1] ? col[0] : col[1];
+    if (col[2] > m) m = col[2];
+    if (!(m > 0.004f) || m > 1000.0f) return false;
+    out.id = L;
+    memcpy(out.w, pos, 12);
+    memcpy(out.col, col, 12);
+    const PlRange* r = src == 1 ? PlRangeOf(L) : NULL;
+    if (r) { out.start = r->start; out.end = r->end; ++g_plFromBlock; }
+    else {
+        const float* att = (const float*)(L + kL_Att);
+        PlRangeFromAtt(att[0], att[1], att[2], out.start, out.end);
+    }
+    out.src = src;
+    return true;
+}
+
+// The frame's scene lights, once a frame (the pass and the fog volume share it).
+static void PlCollect()
+{
+    if (g_plCollectedAt == g_frameNo) return;
+    g_plCollectedAt = g_frameNo;
+    ++g_plFrame;
+    g_plGrid = g_plMap = g_plHeld = g_plFromBlock = 0;
+    BYTE* scene = g_plSceneOk ? g_plSceneFn() : NULL;
+    __try {
+        if (scene) {
+            DWORD stamp = *(DWORD*)(scene + kS_Stamp);
+            BYTE** grid = *(BYTE***)(scene + kS_Grid);
+            PlReadBlocks(scene);
+            if (grid && Readable(grid, 4096 * 4)) {
+                int total = 0;
+                for (int c = 0; c < 4096 && total < 4096; ++c)
+                    for (BYTE* L = grid[c]; L && total < 4096; L = *(BYTE**)(L + kL_Next), ++total) {
+                        if (*(BYTE**)(L + kL_Scene) && (*(BYTE**)(L + kL_Scene) != scene ||
+                                                        *(DWORD*)(L + kL_Stamp) != stamp))
+                            continue;                  // the engine's own pick skips it too
+                        PlLight l;
+                        if (!PlRead(L, 1, l)) continue;
+                        l.seen = g_plFrame;
+                        PlUpsert(l);
+                        ++g_plGrid;
+                    }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // a light or model freed under us: this frame keeps what it had (held)
+        if (++g_plFaults == 1 || g_plFaults == 1000) Log("fault 0x%08lX reading the scene's lights (%u so far)%s",
+                                                         GetExceptionCode(), g_plFaults,
+                                                         g_plFaults >= 1000 ? ": off for this session" : "");
+        if (g_plFaults >= 1000) g_plSceneOk = false;
+    }
+    for (int i = 0; i < g_plLooseN; ++i) {
+        PlLight l = g_plLoose[i];
+        l.seen = g_plFrame;
+        PlUpsert(l);
+        ++g_plMap;
+    }
+    g_plLooseN = 0;
+    int k = 0;
+    for (int i = 0; i < g_plCount; ++i) {
+        if (g_plFrame - g_pl[i].seen > kPlHold) continue;
+        if (g_pl[i].seen != g_plFrame) ++g_plHeld;
+        g_pl[k++] = g_pl[i];
+    }
+    g_plCount = k;
+}
+
+// CM2Lighting::AddLight, from every call site: map lights reach no grid, so
+// those handed to a world-scene object are kept here.
+static void __fastcall AddLightHook(void* lighting, void* /*edx*/, void* light)
+{
+    g_plAddReal(lighting, light);
+    if (!g_plHookOk || !g_plOn || !light || !lighting) return;
+    __try {
+        const BYTE* L = (const BYTE*)light;
+        if (*(const void* const*)(L + kL_Scene) || *(const DWORD*)(L + kL_Type) != 1) return;   // grid / sun
+        BYTE* scene = g_plSceneOk ? g_plSceneFn() : NULL;
+        if (!scene || *(BYTE* const*)lighting != scene) return;      // a portrait, the model preview
+        NT_TIB* tib = (NT_TIB*)NtCurrentTeb();
+        if (L >= (const BYTE*)tib->StackLimit && L < (const BYTE*)tib->StackBase) return;   // a temporary
+        for (int i = 0; i < g_plLooseN; ++i)
+            if (g_plLoose[i].id == L) return;
+        PlLight l;
+        if (g_plLooseN < kPlLooseCap && PlRead(L, 2, l)) g_plLoose[g_plLooseN++] = l;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_plHookOk = false;
+    }
+}
+
+static void PlInstall()
+{
+    g_plSceneOk = Sig(kSelectLights, kSelectLightsSig, sizeof(kSelectLightsSig), "scene light pick") &&
+                  Sig(kModelLights, kModelLightsSig, sizeof(kModelLightsSig), "model light update") &&
+                  Sig(kPoseAllWalk, kPoseAllWalkSig, sizeof(kPoseAllWalkSig), "active model list");
+    int hooked = 0;
+    if (g_plSceneOk && Sig(kAddLight, kAddLightSig, sizeof(kAddLightSig), "lighting add light"))
+        for (size_t i = 0; i < sizeof(kAddLightSites) / sizeof(kAddLightSites[0]); ++i)
+            if (CallTargets(kAddLightSites[i], kAddLight) && WriteCall(kAddLightSites[i], (void*)&AddLightHook))
+                ++hooked;
+    g_plHookOk = hooked > 0;
+    Log("point lights: %s; map lights from %d of %u call sites",
+        g_plSceneOk ? "from the scene's light grid" : "no scene (signature mismatch): none",
+        hooked, (unsigned)(sizeof(kAddLightSites) / sizeof(kAddLightSites[0])));
 }
 
 // --- spell and fire light: glowing particles as point lights
 // A Wrath bolt, a fireball or a campfire whose model has no light block gives
-// the game nothing to upload, so the harvest above never sees it. Their glow is
+// the engine no light, so the scene list above never has it. Their glow is
 // particles. CParticleEmitter2 writes them in one place (the call at 0x97E86F
 // to 0x97E580: thiscall, a vertex descriptor, two more args; ret 0xc) into a
 // locked gx buffer, and draws them through 0x97A580 (thiscall: the BUFFER
@@ -1791,7 +1974,6 @@ static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const R
     FrameCheck_Present(d);
     HRESULT hr = g_realPresent(d, a, b, w, r);
     RecheckDeviceHooks(d, "Present");
-    g_plCount = 0;                     // point lights: a new frame's list
     g_spCur ^= 1;                      // spell lights: this frame's become the next pass's
     g_spN[g_spCur] = 0;
     {
@@ -1933,7 +2115,6 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
     }
     if (g_capturing && !g_inPass)
         CaptureDraw(d, false, p, 0, 0, 0, start, count);
-    if (g_curPl && !g_inPass) PlHarvest();
     if (g_water.armed && g_water.armed() && g_water.before(d)) {     // a liquid draw (water.cpp)
         HRESULT hr = g_realDrawPrim(d, p, start, count);
         g_water.after(d, false, p, 0, 0, 0, start, count);
@@ -1962,7 +2143,6 @@ static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, IN
     }
     if (g_capturing && !g_inPass)
         CaptureDraw(d, true, p, base, minIndex, numVerts, start, count);
-    if (g_curPl && !g_inPass) PlHarvest();
     if (g_water.armed && g_water.armed() && g_water.before(d)) {
         HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
         g_water.after(d, true, p, base, minIndex, numVerts, start, count);
@@ -1983,9 +2163,7 @@ static HRESULT __stdcall CreateVSHook(IDirect3DDevice9* d, const DWORD* code, ID
         BYTE layout = kLayoutNone;
         __try { layout = ClassifyVs(code); } __except (EXCEPTION_EXECUTE_HANDLER) { layout = kLayoutNone; }
         VsSlot* s = VsFind(*out, true);
-        BYTE pl = 0;
-        __try { pl = PlClassifyVs(code); } __except (EXCEPTION_EXECUTE_HANDLER) { pl = 0; }
-        if (s) { s->layout = layout; s->lights = pl; }
+        if (s) s->layout = layout;
         ++g_vsClassified[layout];
     }
     return hr;
@@ -1996,13 +2174,11 @@ static HRESULT __stdcall SetVSHook(IDirect3DDevice9* d, IDirect3DVertexShader9* 
     g_curVs = vs;
     VsSlot* s = vs ? VsFind(vs, false) : NULL;
     g_curLayout = s ? s->layout : kLayoutNone;
-    g_curPl = s ? s->lights : 0;
     return g_realSetVS(d, vs);
 }
 
 static HRESULT __stdcall SetConstFHook(IDirect3DDevice9* d, UINT start, const float* p, UINT count)
 {
-    if (p && !g_inPass && start < 28) PlConst(start, p, count);
     if (g_capturing && !g_inPass && p && start < 256) {
         UINT n = start + count > 256 ? 256 - start : count;
         memcpy(g_capRunF[start], p, n * 16);
@@ -3424,96 +3600,18 @@ static void HarvestCounts(int slot)
 // occlusion pass, the composite. depth is the bound depth surface (rebound at the
 // end), rt the world's colour target. Everything else comes back from the state
 // block. false = the pass objects could not be made.
-// The frame's point lights, in this frame's view, nearest first, 8 per draw,
-// each draw scissored to its lights on screen. base = the composite's c0..c3.
-struct PlUse { float v[3], r, col[3], att[3], order; };
-static int g_plLastUsed = 0, g_plLastOther = 0;
-
-static int PlPrepare(const FrameInputs& in, PlUse* use, int cap)
-{
-    const float p0 = in.proj[0], p5 = in.proj[5], p8 = in.proj[8], p9 = in.proj[9];
-    int n = 0, other = 0;
-    if (!(fabsf(p0) > 1e-4f) || !(fabsf(p5) > 1e-4f)) return 0;
-    for (int i = 0; i < g_plCount; ++i) {
-        const PlLight& h = g_pl[i];
-        if (fabsf(h.c2[0] - p0) > 0.02f * fabsf(p0) || fabsf(h.c3[1] - p5) > 0.02f * fabsf(p5)) {
-            ++other;                   // another camera (a portrait, the shadow scene)
-            continue;
-        }
-        // the draw's view space -> ours: clip w is our view z, clip x = p0 x + p8 z
-        float k = sqrtf(h.c5[0] * h.c5[0] + h.c5[1] * h.c5[1] + h.c5[2] * h.c5[2]);
-        if (!(k > 1e-4f)) continue;
-        float w = (h.c5[0] * h.L[0] + h.c5[1] * h.L[1] + h.c5[2] * h.L[2] + h.c5[3]) / k;
-        float x = (h.c2[0] * h.L[0] + h.c2[1] * h.L[1] + h.c2[2] * h.L[2] + h.c2[3]) / k;
-        float y = (h.c3[0] * h.L[0] + h.c3[1] * h.L[1] + h.c3[2] * h.L[2] + h.c3[3]) / k;
-        PlUse u;
-        u.v[0] = (x - p8 * w) / p0;
-        u.v[1] = (y - p9 * w) / p5;
-        u.v[2] = w;
-        // radius: where colour / attenuation falls to 2% of full
-        float m = h.col[0] > h.col[1] ? h.col[0] : h.col[1];
-        if (h.col[2] > m) m = h.col[2];
-        float a = h.att[0], b = h.att[1], q = h.att[2], K = m / 0.02f;
-        if (a >= K) continue;          // too faint anywhere
-        float r = q > 1e-6f ? (-b + sqrtf(b * b + 4 * q * (K - a))) / (2 * q) : (K - a) / b;
-        if (!_finite(r) || r < 0.05f) continue;
-        u.r = r < g_plRadius ? r : g_plRadius;
-        if (u.v[2] + u.r < 0.1f) continue;                    // behind the camera
-        float dist = sqrtf(u.v[0] * u.v[0] + u.v[1] * u.v[1] + u.v[2] * u.v[2]);
-        if (dist - u.r > in.farLimit) continue;
-        u.order = dist - u.r;
-        memcpy(u.col, h.col, 12);
-        memcpy(u.att, h.att, 12);
-        // nearest first; past the cap, the farthest goes
-        int at = n < cap ? n++ : cap;
-        if (at == cap) {
-            if (u.order >= use[cap - 1].order) continue;
-            at = cap - 1;
-        }
-        while (at > 0 && use[at - 1].order > u.order) { use[at] = use[at - 1]; --at; }
-        use[at] = u;
-    }
-    g_plLastOther = other;
-    return n;
-}
-
-// The previous frame's spell lights, in this frame's view, appended to the list.
-static int SpPrepare(const FrameInputs& in, PlUse* use, int n, int cap)
-{
-    if (!g_spOn || !g_spOk) return n;
-    const SpLight* list = g_spSm;
-    int count = g_spSmN;
-    const float* M = in.viewToWorld;
-    for (int i = 0; i < count; ++i) {
-        const SpLight& s = list[i];
-        float d[3] = { s.w[0] - M[12], s.w[1] - M[13], s.w[2] - M[14] };
-        PlUse u;
-        for (int k = 0; k < 3; ++k)
-            u.v[k] = d[0] * M[k * 4 + 0] + d[1] * M[k * 4 + 1] + d[2] * M[k * 4 + 2];
-        u.r = s.r < g_plRadius ? s.r : g_plRadius;
-        if (u.v[2] + u.r < 0.1f) continue;
-        float dist = sqrtf(u.v[0] * u.v[0] + u.v[1] * u.v[1] + u.v[2] * u.v[2]);
-        if (dist - u.r > in.farLimit) continue;
-        // falloff: 1 / (1 + q d^2), down to 2% of full at the radius
-        float m = s.col[0] > s.col[1] ? s.col[0] : s.col[1];
-        if (s.col[2] > m) m = s.col[2];
-        if (!(m > 0.02f)) continue;
-        memcpy(u.col, s.col, 12);
-        u.att[0] = 1.0f; u.att[1] = 0.0f; u.att[2] = (m / 0.02f - 1.0f) / (u.r * u.r);
-        u.order = dist - u.r;
-        int at = n < cap ? n++ : cap;
-        if (at == cap) {
-            if (u.order >= use[cap - 1].order) continue;
-            at = cap - 1;
-        }
-        while (at > 0 && use[at - 1].order > u.order) { use[at] = use[at - 1]; --at; }
-        use[at] = u;
-    }
-    return n;
-}
+// The frame's point lights, in this frame's view, nearest first. Drawn per
+// screen tile (Forever caps lights per cluster, not per frame): each 64-px
+// tile takes the lights whose sphere reaches it on screen, nearest first, at
+// most PointLightMax; tiles in a row with the same lights share draws, 8
+// lights a draw, scissored to the tiles and their lights. base = the
+// composite's c0..c3.
+struct PlUse { float v[3], r, col[3], start, order; };
+enum { kPlUseCap = 128, kPlTile = 64, kPlTilesX = 96, kPlTilesY = 64 };
+static int g_plLastUsed = 0, g_plLastDraws = 0, g_plLastTiles = 0;
 
 // The light's sphere on screen (pixels), or the whole viewport when it reaches
-// the near plane.
+// the near plane; empty (right <= left) when off screen.
 static RECT PlScreenRect(const FrameInputs& in, const PlUse& u)
 {
     const D3DVIEWPORT9& vp = in.vp;
@@ -3539,22 +3637,83 @@ static RECT PlScreenRect(const FrameInputs& in, const PlUse& u)
     return r;
 }
 
+// Into the list, nearest first (ties by the order lights came in); past the
+// cap, the farthest goes.
+static int PlInsert(PlUse* use, int n, int cap, const PlUse& u)
+{
+    int at = n < cap ? n++ : cap;
+    if (at == cap) {
+        if (u.order >= use[cap - 1].order) return n;
+        at = cap - 1;
+    }
+    while (at > 0 && use[at - 1].order > u.order) { use[at] = use[at - 1]; --at; }
+    use[at] = u;
+    return n;
+}
+
+static int PlPrepare(const FrameInputs& in, PlUse* use, int cap)
+{
+    PlCollect();
+    const float* M = in.viewToWorld;
+    int n = 0;
+    for (int i = 0; i < g_plCount; ++i) {
+        const PlLight& h = g_pl[i];
+        float d[3] = { h.w[0] - M[12], h.w[1] - M[13], h.w[2] - M[14] };
+        PlUse u;
+        for (int k = 0; k < 3; ++k)
+            u.v[k] = d[0] * M[k * 4 + 0] + d[1] * M[k * 4 + 1] + d[2] * M[k * 4 + 2];
+        u.r = h.end < g_plRadius ? h.end : g_plRadius;
+        u.start = h.start < u.r * 0.95f ? h.start : u.r * 0.95f;
+        if (!(u.r > 0.05f) || u.v[2] + u.r < 0.1f) continue;      // behind the camera
+        float dist = sqrtf(u.v[0] * u.v[0] + u.v[1] * u.v[1] + u.v[2] * u.v[2]);
+        if (dist - u.r > in.farLimit) continue;
+        RECT rc = PlScreenRect(in, u);
+        if (rc.right <= rc.left || rc.bottom <= rc.top) continue;  // off screen
+        memcpy(u.col, h.col, 12);
+        u.order = dist - u.r;
+        n = PlInsert(use, n, cap, u);
+    }
+    return n;
+}
+
+// The previous frame's spell lights, in this frame's view, appended to the list.
+static int SpPrepare(const FrameInputs& in, PlUse* use, int n, int cap)
+{
+    if (!g_spOn || !g_spOk) return n;
+    const SpLight* list = g_spSm;
+    int count = g_spSmN;
+    const float* M = in.viewToWorld;
+    for (int i = 0; i < count; ++i) {
+        const SpLight& s = list[i];
+        float d[3] = { s.w[0] - M[12], s.w[1] - M[13], s.w[2] - M[14] };
+        PlUse u;
+        for (int k = 0; k < 3; ++k)
+            u.v[k] = d[0] * M[k * 4 + 0] + d[1] * M[k * 4 + 1] + d[2] * M[k * 4 + 2];
+        u.r = s.r < g_plRadius ? s.r : g_plRadius;
+        if (u.v[2] + u.r < 0.1f) continue;
+        float dist = sqrtf(u.v[0] * u.v[0] + u.v[1] * u.v[1] + u.v[2] * u.v[2]);
+        if (dist - u.r > in.farLimit) continue;
+        float m = s.col[0] > s.col[1] ? s.col[0] : s.col[1];
+        if (s.col[2] > m) m = s.col[2];
+        if (!(m > 0.02f)) continue;
+        memcpy(u.col, s.col, 12);
+        u.start = 0.1f * u.r;          // a glow: full in its core, out to 0 at the radius
+        u.order = dist - u.r;
+        n = PlInsert(use, n, cap, u);
+    }
+    return n;
+}
+
 static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, const float* base)
 {
-    g_plLastUsed = 0;
+    g_plLastUsed = g_plLastDraws = g_plLastTiles = 0;
     g_spRefP0 = in.proj[0]; g_spRefP5 = in.proj[5];   // what spell lights count as the world camera
-    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f || !(g_plCount || g_spSmN))
+    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f)
         return;
-    PlUse use[32];
-    int cap = g_plMax < 32 ? g_plMax : 32;
-    int n = SpPrepare(in, use, PlPrepare(in, use, cap), cap);
+    static PlUse use[kPlUseCap];
+    static RECT rects[kPlUseCap];
+    int n = SpPrepare(in, use, PlPrepare(in, use, kPlUseCap), kPlUseCap);
     g_plLastUsed = n;
-    if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
-        Log("frame %lu: point lights: %d harvested (%u harvests, %u dropped), %d in another camera, %d drawn%s; "
-            "spell lights: %d last frame (%u emitters, %u lit, %u other camera, %u fills%s)",
-            g_frameNo, g_plCount, g_plHarvests, g_plDropped, g_plLastOther, n,
-            n ? "" : " (none in reach)", g_spSmN, g_spEmitters, g_spLit, g_spOtherCam, g_spFills,
-            g_spOk ? "" : ", not hooked");
     if (!n) return;
     // the frame's colour back to a surface colour: what the sun and sky light it with
     float lit = in.ambL + 0.5f * in.dirL;
@@ -3573,30 +3732,79 @@ static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, cons
         dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
         dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
     }
-    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, g_plDebug ? FALSE : TRUE);
-    for (int g = 0; g < n; g += 8) {
-        float pos[8][4] = {}, col[8][4] = {}, att[8][4] = {};
-        RECT rc = { 0x7FFFFFFF, 0x7FFFFFFF, -0x7FFFFFFF, -0x7FFFFFFF };
-        for (int i = 0; i < 8 && g + i < n; ++i) {
-            const PlUse& u = use[g + i];
-            pos[i][0] = u.v[0]; pos[i][1] = u.v[1]; pos[i][2] = u.v[2]; pos[i][3] = u.r;
-            col[i][0] = u.col[0]; col[i][1] = u.col[1]; col[i][2] = u.col[2];
-            att[i][0] = u.att[0]; att[i][1] = u.att[1]; att[i][2] = u.att[2];
-            RECT r = PlScreenRect(in, u);
-            if (r.left < rc.left) rc.left = r.left;
-            if (r.top < rc.top) rc.top = r.top;
-            if (r.right > rc.right) rc.right = r.right;
-            if (r.bottom > rc.bottom) rc.bottom = r.bottom;
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    for (int i = 0; i < n; ++i) rects[i] = PlScreenRect(in, use[i]);
+    const D3DVIEWPORT9& vp = in.vp;
+    int tile = kPlTile;
+    while (((int)vp.Width + tile - 1) / tile > kPlTilesX || ((int)vp.Height + tile - 1) / tile > kPlTilesY) tile *= 2;
+    int tx = ((int)vp.Width + tile - 1) / tile, ty = ((int)vp.Height + tile - 1) / tile;
+    int perTile = g_plMax < 32 ? g_plMax : 32;
+    BYTE list[32], runList[32];
+    int runN = 0, runX0 = 0;
+    // one run: tiles runX0..x1 of row y with the same lights, drawn 8 a draw
+    auto flush = [&](int y, int x1) {
+        if (!runN) return;
+        RECT rc = { (LONG)(vp.X + runX0 * tile), (LONG)(vp.Y + y * tile),
+                    (LONG)(vp.X + (x1 + 1) * tile), (LONG)(vp.Y + (y + 1) * tile) };
+        RECT lr = { 0x7FFFFFFF, 0x7FFFFFFF, -0x7FFFFFFF, -0x7FFFFFFF };
+        for (int i = 0; i < runN; ++i) {
+            const RECT& r = rects[runList[i]];
+            if (r.left < lr.left) lr.left = r.left;
+            if (r.top < lr.top) lr.top = r.top;
+            if (r.right > lr.right) lr.right = r.right;
+            if (r.bottom > lr.bottom) lr.bottom = r.bottom;
         }
-        if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+        if (lr.left > rc.left) rc.left = lr.left;
+        if (lr.top > rc.top) rc.top = lr.top;
+        if (lr.right < rc.right) rc.right = lr.right;
+        if (lr.bottom < rc.bottom) rc.bottom = lr.bottom;
+        LONG vr = (LONG)(vp.X + vp.Width), vb = (LONG)(vp.Y + vp.Height);
+        if (rc.right > vr) rc.right = vr;
+        if (rc.bottom > vb) rc.bottom = vb;
+        if (rc.right <= rc.left || rc.bottom <= rc.top) return;
         dev->SetScissorRect(&rc);
-        dev->SetPixelShaderConstantF(22, &pos[0][0], 8);
-        dev->SetPixelShaderConstantF(30, &col[0][0], 8);
-        dev->SetPixelShaderConstantF(38, &att[0][0], 8);
-        DrawFullScreen(dev);
-        if (g_plDebug) break;          // the grey view shows the nearest 8
+        for (int g = 0; g < runN; g += 8) {
+            float pos[8][4] = {}, col[8][4] = {}, att[8][4] = {};
+            for (int i = 0; i < 8 && g + i < runN; ++i) {
+                const PlUse& u = use[runList[g + i]];
+                pos[i][0] = u.v[0]; pos[i][1] = u.v[1]; pos[i][2] = u.v[2]; pos[i][3] = u.r;
+                col[i][0] = u.col[0]; col[i][1] = u.col[1]; col[i][2] = u.col[2];
+                att[i][0] = u.start; att[i][1] = u.r;
+            }
+            dev->SetPixelShaderConstantF(22, &pos[0][0], 8);
+            dev->SetPixelShaderConstantF(30, &col[0][0], 8);
+            dev->SetPixelShaderConstantF(38, &att[0][0], 8);
+            DrawFullScreen(dev);
+            ++g_plLastDraws;
+            if (g_plDebug) break;      // the grey view shows each tile's nearest 8
+        }
+    };
+    for (int y = 0; y < ty; ++y) {
+        runN = 0;
+        LONG t0 = (LONG)(vp.Y + y * tile), t1 = t0 + tile;
+        for (int x = 0; x < tx; ++x) {
+            LONG l0 = (LONG)(vp.X + x * tile), l1 = l0 + tile;
+            int m = 0;
+            for (int i = 0; i < n && m < perTile; ++i) {
+                const RECT& r = rects[i];
+                if (r.left < l1 && r.right > l0 && r.top < t1 && r.bottom > t0) list[m++] = (BYTE)i;
+            }
+            if (m) ++g_plLastTiles;
+            if (m == runN && (m == 0 || memcmp(list, runList, m) == 0)) continue;   // the run goes on
+            flush(y, x - 1);
+            runN = m;
+            memcpy(runList, list, m);
+            runX0 = x;
+        }
+        flush(y, tx - 1);
     }
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
+        Log("frame %lu: point lights: %d in the scene (%u grid, %u map, %u held, %u with a light block range), "
+            "%d in view, %d tiles lit, %d draws; spell lights: %d last frame (%u emitters, %u lit, %u other camera, "
+            "%u fills%s)",
+            g_frameNo, g_plCount, g_plGrid, g_plMap, g_plHeld, g_plFromBlock, n, g_plLastTiles, g_plLastDraws,
+            g_spSmN, g_spEmitters, g_spLit, g_spOtherCam, g_spFills, g_spOk ? "" : ", not hooked");
 }
 
 // ----------------------------------------- what atmosphere.cpp's volumes read
@@ -3629,7 +3837,7 @@ static void PublishVolume(const FrameInputs& in, const Cascade* cas, bool map, i
     v.sunCol[0] = ((c >> 16) & 255) / 255.0f; v.sunCol[1] = ((c >> 8) & 255) / 255.0f; v.sunCol[2] = (c & 255) / 255.0f;
     float up = in.sunW[2] * 5.0f;
     v.sunWeight = (up < 0 ? 0 : up > 1 ? 1 : up) * g_outdoor;
-    if (g_plOn && g_plMax > 0 && (g_plCount || g_spSmN)) {
+    if (g_plOn && g_plMax > 0) {
         PlUse use[16];
         int n = SpPrepare(in, use, PlPrepare(in, use, 16), 16);
         for (int i = 0; i < n; ++i) {
@@ -4079,7 +4287,6 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         g_curVs = vs;
         VsSlot* s = vs ? VsFind(vs, false) : NULL;
         g_curLayout = s ? s->layout : kLayoutNone;
-        g_curPl = s ? s->lights : 0;
         if (vs) vs->Release();
     }
     DropRecording();
@@ -4359,6 +4566,7 @@ void Lighting_Install()
                  WriteCall(kSiteEmitBatch, (void*)&EmitterDrawHook) && WriteCall(kSiteEmitOwn, (void*)&EmitterDrawHook);
     if (!g_spOk)
         Log("the particle emitter draw is not hooked: no spell or fire light from particles");
+    PlInstall();                        // point lights from the scene
     Log("installed (graphics %s): resolution %.2f, AO %.2f x %.2f yd (%d samples), shadow %.2f x %.1f yd "
         "(%d steps, %.1f yd thick), debug %d; switch = %s",
         g_active ? "on" : "off", g_resolution, g_aoStrength, g_aoRadius, g_aoSamples, g_shStrength, g_shLength,

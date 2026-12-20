@@ -246,8 +246,8 @@ int main(int argc, char** argv)
         Check("spell light: placed in the view (10 right, 20 ahead, 5 up)",
               n == 1 && fabsf(use[0].v[0] - 10.0f) < 0.01f && fabsf(use[0].v[2] - 20.0f) < 0.01f &&
               fabsf(use[0].v[1] - 5.0f) < 0.01f, n ? use[0].v[2] : -1.0f);
-        float fall = n ? 1.0f / (use[0].att[0] + use[0].att[2] * 36.0f) : 0;
-        Check("spell light: falls to 2% at its radius", n && fabsf(fall - 0.02f) < 0.002f, fall);
+        Check("spell light: full in its core, down to 0 at its radius (6 yd)",
+              n && use[0].r == 6.0f && use[0].start > 0 && use[0].start < 1.0f, n ? use[0].start : -1.0f);
         g_spSm[0].w[1] = -20.0f;                             // behind the camera
         Check("spell light: behind the camera is left out", SpPrepare(fi, use, 0, 4) == 0, 0.0f);
         g_spSmN = 0; g_spOk = spOk; g_spOn = spOn;

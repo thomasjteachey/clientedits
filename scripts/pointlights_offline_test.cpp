@@ -1,22 +1,26 @@
 // pointlights_offline_test.cpp - runs lighting.cpp's point lights with no game:
-// the real device hooks (shader classification, constant tracking, the harvest
-// at each draw, Present starting a new list), the real conversion into our view
-// space, the real pass and PS_PointLights, on a synthetic ground plane.
+// the real scene-light collect (the engine's light grid, a model's M2 light
+// block, map lights through the AddLight hook), the conversion into our view
+// space, the per-tile pass and PS_PointLights, on a synthetic ground plane.
 //
-// The ground is drawn the way the client draws a model: a vertex shader laid out
-// like Diffuse_T1 (view space from c31..c33, the projection's columns in c2..c5)
-// that reads point lights from c17..c27. One red light 1 yd above the ground,
-// set in c17/c21/c25..c27 and drawn twice (it must be merged), an empty slot,
-// a light under another camera (another projection: left out), and the same
-// light in a view space with z flipped (the conversion must land it on the same
-// spot).
+// The engine's structures are built in memory the way the 3.3.5 client lays
+// them out (docs/POINT_LIGHTS_RE.md, "Scene lights"): a CM2Scene with its
+// 64 x 64 light grid and active model list, a CM2Model whose runtime light
+// array holds the CM2Light linked in the grid, and the M2 header's light block
+// with attenuation start / end tracks.
 //
 // Checks:
-//   shaders: the lit model shader reads 4 lights, a plain one none
-//   harvest: duplicates merged, empty slots skipped, Present clears the list
-//   conversion: the flipped-z view space gives the same light position
+//   scene: the light is listed with no draw at all, in the right place, with
+//          its block's start/end; stale / foreign / directional / hidden
+//          lights are left out; a light missing a frame is held, then dropped
+//   map lights: AddLight hands them over once (not stack temporaries, not
+//          other scenes'), with a range from the engine's coefficients
 //   pass: ground under the light turns redder (green, blue barely move); ground
 //         beyond the radius, and the sky, are untouched; strength 0 = untouched
+//   draw order: whatever drew before the pass (with whatever lights), and
+//         however the grid is linked, the frame is identical
+//   falloff: smoothstep(start, end) x N.L, flat inside the start
+//   tiles: 32 lights a tile at most, tiles with the same lights share draws
 //
 // Build + run: scripts\pointlights_offline_test.bat
 #include "../src/lighting.cpp"
@@ -123,6 +127,47 @@ static void Pixel(IDirect3DDevice9* dev, IDirect3DSurface9* rt, int x, int y, fl
     out[2] = (px & 0xFF) / 255.0f;
 }
 
+// the engine's scene, built by main()
+static BYTE* g_scene = NULL;
+static BYTE* TestScene() { return g_scene; }
+static int g_testAdds = 0;
+static void __fastcall TestAddLightFast(void*, void*, void*) { ++g_testAdds; }
+#define TestAddLight ((AddLight_t)(void*)TestAddLightFast)
+
+// A CM2Light as the engine leaves it: in the world scene, updated this frame
+// (stamp 100), a point light, visible, the constructor's 0 + 0.7 d + 0.03 d^2.
+static void MakeLight(BYTE* L, Vec p, float r, float g, float b)
+{
+    memset(L, 0, 0x6C);
+    *(BYTE**)(L + kL_Scene) = g_scene;
+    *(DWORD*)(L + kL_Stamp) = 100;
+    *(DWORD*)(L + kL_Type) = 1;
+    float* pos = (float*)(L + kL_Pos); pos[0] = p.x; pos[1] = p.y; pos[2] = p.z;
+    float* col = (float*)(L + kL_Diffuse); col[0] = r; col[1] = g; col[2] = b;
+    float* att = (float*)(L + kL_Att); att[0] = 0; att[1] = 0.7f; att[2] = 0.03f;
+    *(DWORD*)(L + kL_Visible) = 1;
+}
+
+static void Link(BYTE** grid, BYTE* L, int cell)
+{
+    *(BYTE**)(L + kL_Next) = grid[cell];
+    grid[cell] = L;
+}
+
+// The ground point (z 0) a pixel's centre shows.
+static Vec PixelToGround(int px, int py)
+{
+    float nx = (px + 0.5f) / W * 2 - 1, ny = 1 - (py + 0.5f) / H * 2;
+    float v[3] = { (nx - g_proj[8]) / g_proj[0], (ny - g_proj[9]) / g_proj[5], 1 };
+    Vec d = { 0, 0, 0 };
+    d.x = v[0] * g_view[0] + v[1] * g_view[1] + v[2] * g_view[2];
+    d.y = v[0] * g_view[4] + v[1] * g_view[5] + v[2] * g_view[6];
+    d.z = v[0] * g_view[8] + v[1] * g_view[9] + v[2] * g_view[10];
+    float t = -g_cam.z / d.z;
+    Vec r = { g_cam.x + t * d.x, g_cam.y + t * d.y, 0 };
+    return r;
+}
+
 int main()
 {
     GetCurrentDirectoryA(MAX_PATH, g_dir);
@@ -178,12 +223,6 @@ int main()
         if (i == 1) dev->CreateVertexShader((const DWORD*)b->GetBufferPointer(), &plainVs);
         if (i == 2) dev->CreatePixelShader((const DWORD*)b->GetBufferPointer(), &geoPs);
     }
-    printf("shaders\n");
-    VsSlot* ls = VsFind(litVs, false);
-    VsSlot* ps = VsFind(plainVs, false);
-    Check("the lit model shader reads 4 point lights", ls && ls->lights == 4, ls ? (float)ls->lights : -1.0f);
-    Check("a shader without lights reads none", ps && ps->lights == 0, ps ? (float)ps->lights : -1.0f);
-
     // ground: 300 x 160 yd at z 0
     float tris[6][4];
     Vec q[6] = { { -50, -80, 0 }, { 250, -80, 0 }, { 250, 80, 0 }, { -50, -80, 0 }, { 250, 80, 0 }, { -50, 80, 0 } };
@@ -208,54 +247,6 @@ int main()
     for (int i = 0; i < 3; ++i)
         for (int r = 0; r < 4; ++r) mvCols[i][r] = g_view[r * 4 + i];
 
-    // lights: slot 0 red, 1 yd over the ground 10 yd ahead; slots 1..3 empty
-    Vec lightW = { 10, 0, 1 };
-    Vec lightV = ToView(lightW);
-    float lights[11][4] = {};
-    lights[0][0] = 1.0f;                                   // c17: colour
-    lights[4][0] = lightV.x; lights[4][1] = lightV.y; lights[4][2] = lightV.z; lights[4][3] = 1;   // c21
-    lights[8][0] = 1.0f;  lights[8][1] = 1; lights[8][2] = 1; lights[8][3] = 1;    // c25 constant
-    lights[9][0] = 0.0f;                                   // c26 linear
-    lights[10][0] = 1.0f;                                  // c27 quadratic -> radius 7 yd
-
-    printf("harvest\n");
-    dev->Present(NULL, NULL, NULL, NULL);                  // a new frame: an empty list
-    dev->SetRenderTarget(0, scene);
-    dev->SetDepthStencilSurface(depth);
-    dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(40, 60, 90), 1.0f, 0);
-    dev->BeginScene();
-    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
-    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
-    dev->SetVertexDeclaration(decl);
-    dev->SetStreamSource(0, vb, 0, 16);
-    dev->SetPixelShader(geoPs);
-    dev->SetVertexShader(litVs);
-    dev->SetVertexShaderConstantF(2, &projCols[0][0], 4);
-    dev->SetVertexShaderConstantF(31, &mvCols[0][0], 3);
-    dev->SetVertexShaderConstantF(17, &lights[0][0], 11);
-    dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-    dev->SetVertexShaderConstantF(17, &lights[0][0], 11);  // the same light for the next model
-    dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-    Check("the same light from two draws is one light", g_plCount == 1, (float)g_plCount);
-    // a portrait-style camera: another projection, another light
-    float otherCols[4][4];
-    memcpy(otherCols, projCols, sizeof(otherCols));
-    otherCols[0][0] *= 2.0f; otherCols[1][1] *= 2.0f;
-    float other[11][4];
-    memcpy(other, lights, sizeof(other));
-    other[0][0] = 0; other[0][2] = 1;                      // blue
-    dev->SetVertexShaderConstantF(2, &otherCols[0][0], 4);
-    dev->SetVertexShaderConstantF(17, &other[0][0], 11);
-    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
-    dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
-    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-    dev->SetVertexShaderConstantF(2, &projCols[0][0], 4);
-    Check("a light under another camera is still collected", g_plCount == 2, (float)g_plCount);
-    dev->EndScene();
-
     // the frame's inputs, as RunPass gathers them
     FrameInputs in = {};
     D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
@@ -265,35 +256,108 @@ int main()
     in.depthB = g_proj[14] * 0.5f;
     in.farLimit = 490.0f;
     in.ambL = 0.4f; in.dirL = 0.6f;
+    for (int k = 0; k < 3; ++k)
+        for (int j = 0; j < 3; ++j) in.viewToWorld[k * 4 + j] = g_view[j * 4 + k];
+    in.viewToWorld[12] = g_cam.x; in.viewToWorld[13] = g_cam.y; in.viewToWorld[14] = g_cam.z;
+    in.viewToWorld[15] = 1;
 
-    printf("conversion\n");
-    PlUse use[32];
-    int n = PlPrepare(in, use, 32);
-    Check("the other camera's light is left out", n == 1 && g_plLastOther == 1, (float)n);
+    // ---- the engine's scene, as lighting.cpp reads it
+    printf("scene\n");
+    g_scene = (BYTE*)calloc(1, 0x100);
+    BYTE** grid = (BYTE**)calloc(4096, sizeof(BYTE*));
+    *(BYTE***)(g_scene + kS_Grid) = grid;
+    *(DWORD*)(g_scene + kS_Stamp) = 100;
+    g_plSceneFn = TestScene;
+    g_plSceneOk = true;
+    // a model with one M2 light block: attenuation start 2, end 6
+    BYTE* model = (BYTE*)calloc(1, 0x300);
+    BYTE* rd = (BYTE*)calloc(1, 0x200);
+    BYTE* hdr = (BYTE*)calloc(1, 0x200);
+    BYTE* file = (BYTE*)calloc(1, kFileStride);
+    BYTE* rt = (BYTE*)calloc(1, kRtStride);
+    static float attStart = 2.0f, attEnd = 6.0f;
+    static DWORD seqStart[2] = { 1, 0 }, seqEnd[2] = { 1, 0 };
+    seqStart[1] = (DWORD)&attStart; seqEnd[1] = (DWORD)&attEnd;
+    *(DWORD*)(file + kFileAttStart + 0x0C) = 1; *(DWORD**)(file + kFileAttStart + 0x10) = seqStart;
+    *(DWORD*)(file + kFileAttEnd + 0x0C) = 1;   *(DWORD**)(file + kFileAttEnd + 0x10) = seqEnd;
+    *(DWORD*)(hdr + kH_LightCount) = 1; *(BYTE**)(hdr + kH_Lights) = file;
+    *(DWORD*)(rd + kRd_Flags) = 3; *(BYTE**)(rd + kRd_Header) = hdr;
+    *(BYTE**)(model + kM_Shared) = rd; *(BYTE**)(model + kM_Lights) = rt;
+    *(DWORD*)(rt + kRtHas) = 1;
+    *(BYTE**)(g_scene + kS_Active) = model;
+    // its light: red, 1 yd over the ground 10 yd ahead
+    Vec lightW = { 10, 0, 1 };
+    Vec lightV = ToView(lightW);
+    BYTE* L = rt + kRtLight;
+    MakeLight(L, lightW, 1, 0, 0);
+    Link(grid, L, 0);
+
+    auto collect = [&]() { ++g_frameNo; PlCollect(); };
+    collect();
+    Check("the model's light is in the list (no draw needed)", g_plCount == 1 && g_plGrid == 1, (float)g_plCount);
+    PlUse use[kPlUseCap];
+    int n = PlPrepare(in, use, kPlUseCap);
     float err = n ? fabsf(use[0].v[0] - lightV.x) + fabsf(use[0].v[1] - lightV.y) + fabsf(use[0].v[2] - lightV.z) : 99;
-    Check("the light lands where it was set (view space)", err < 1e-3f, err);
-    Check("radius from the attenuation (7 yd)", n && fabsf(use[0].r - 7.0f) < 0.01f, n ? use[0].r : 0);
-    // the same light in a view space with z flipped (projection's z column flipped with it)
-    PlLight saved = g_pl[0];
-    for (int i = 0; i < 4; ++i) {
-        g_pl[0].c2[2] = -saved.c2[2]; g_pl[0].c3[2] = -saved.c3[2]; g_pl[0].c5[2] = -saved.c5[2];
-    }
-    g_pl[0].L[2] = -saved.L[2];
-    n = PlPrepare(in, use, 32);
-    err = n ? fabsf(use[0].v[0] - lightV.x) + fabsf(use[0].v[1] - lightV.y) + fabsf(use[0].v[2] - lightV.z) : 99;
-    Check("a flipped-z view space gives the same position", err < 1e-3f, err);
-    g_pl[0] = saved;
+    Check("it lands where it is (world -> view)", n == 1 && err < 1e-3f, err);
+    Check("start / end from its M2 light block (2, 6 yd)", n == 1 && use[0].start == 2.0f && use[0].r == 6.0f,
+          n ? use[0].start * 10 + use[0].r : 0);
+
+    // lights the engine's own pick leaves out are left out too
+    BYTE* stale = (BYTE*)calloc(1, 0x80); MakeLight(stale, Vec{ 12, 2, 1 }, 1, 0, 0);
+    *(DWORD*)(stale + kL_Stamp) = 99; Link(grid, stale, 7);
+    BYTE* other = (BYTE*)calloc(1, 0x80); MakeLight(other, Vec{ 12, -2, 1 }, 1, 0, 0);
+    *(BYTE**)(other + kL_Scene) = (BYTE*)0x1234; Link(grid, other, 7);
+    BYTE* sun = (BYTE*)calloc(1, 0x80); MakeLight(sun, Vec{ 12, 0, 3 }, 1, 1, 1);
+    *(DWORD*)(sun + kL_Type) = 0; Link(grid, sun, 9);
+    BYTE* off = (BYTE*)calloc(1, 0x80); MakeLight(off, Vec{ 14, 0, 1 }, 0, 1, 0);
+    *(DWORD*)(off + kL_Visible) = 0; Link(grid, off, 9);
+    collect();
+    Check("a stale, foreign, directional or hidden light is not taken", g_plCount == 1, (float)g_plCount);
+    grid[7] = grid[9] = NULL;
+
+    // a model not animated for a frame or two: its light is held, then dropped
+    *(DWORD*)(g_scene + kS_Stamp) = 101;          // the light still says 100
+    int held = 0;
+    for (int f = 0; f < kPlHold; ++f) { collect(); held += g_plCount; }
+    Check("a light missing from a frame is held (no blink)", held == kPlHold, (float)held);
+    collect();
+    Check("... and dropped once it stays gone", g_plCount == 0, (float)g_plCount);
+    *(DWORD*)(g_scene + kS_Stamp) = 100;
+    collect();
+
+    // map lights: handed to a world object's lighting through AddLight
+    printf("map lights\n");
+    g_plAddReal = TestAddLight;
+    g_plHookOk = true;
+    BYTE lighting[0x100] = {};
+    *(BYTE**)lighting = g_scene;
+    BYTE* mapLight = (BYTE*)calloc(1, 0x80);
+    MakeLight(mapLight, Vec{ 30, 6, 2 }, 0, 1, 0);
+    *(BYTE**)(mapLight + kL_Scene) = NULL;
+    BYTE stackLight[0x80] = {};
+    MakeLight(stackLight, Vec{ 30, -6, 2 }, 0, 1, 0);
+    *(BYTE**)(stackLight + kL_Scene) = NULL;
+    BYTE portrait[0x100] = {};
+    *(BYTE**)portrait = (BYTE*)0x5678;
+    g_testAdds = 0;
+    AddLightHook(lighting, NULL, mapLight);
+    AddLightHook(lighting, NULL, mapLight);       // a second object near it
+    AddLightHook(lighting, NULL, stackLight);     // a temporary on the stack
+    AddLightHook(portrait, NULL, mapLight);       // another scene's lighting
+    Check("AddLight still runs the engine's own", g_testAdds == 4, (float)g_testAdds);
+    Check("a map light handed out once is kept once", g_plLooseN == 1, (float)g_plLooseN);
+    collect();
+    const PlLight* ml = NULL;
+    for (int i = 0; i < g_plCount; ++i) if (g_pl[i].id == mapLight) ml = &g_pl[i];
+    Check("the map light joins the scene's list", g_plCount == 2 && ml && g_plMap == 1, (float)g_plCount);
+    Check("its range from the engine's 0 + 0.7 d + 0.03 d^2 (1.36 .. 10 yd)",
+          ml && fabsf(ml->start - 1.36f) < 0.02f && fabsf(ml->end - 10.0f) < 0.05f, ml ? ml->end : 0);
+    int keep = g_plCount;
+    for (int f = 0; f <= kPlHold; ++f) collect();
+    Check("a map light no object asks for again goes after the hold", g_plCount == keep - 1, (float)g_plCount);
 
     // the pass, the way RenderLighting runs it after the composite
     printf("pass\n");
-    int ux, uy, fx, fy, sx, sy;
-    ToPixel(Vec{ 10, 0, 0 }, ux, uy);       // under the light
-    ToPixel(Vec{ 40, 12, 0 }, fx, fy);      // 30 yd away
-    sx = W / 2; sy = 5;                     // sky
-    float before[3][3];
-    Pixel(dev, scene, ux, uy, before[0]);
-    Pixel(dev, scene, fx, fy, before[1]);
-    Pixel(dev, scene, sx, sy, before[2]);
     if (!EnsureObjects(dev, W, H)) { printf("EnsureObjects failed\n"); return 2; }
     const float base[4][4] = {
         { (float)W, (float)H, 1.0f / W, 1.0f / H },
@@ -301,7 +365,32 @@ int main()
         { in.proj[0], in.proj[5], in.proj[8], in.proj[9] },
         { in.depthA, in.depthB, in.farLimit, 1 },
     };
+    // a frame: the ground (drawn by a light-reading model shader, with whatever
+    // lights its draw is handed), then the pass
+    auto drawGround = [&](const float (*drawLights)[4]) {
+        dev->SetRenderTarget(0, scene);
+        dev->SetDepthStencilSurface(depth);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(128, 128, 128), 1.0f, 0);
+        dev->BeginScene();
+        dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetVertexDeclaration(decl);
+        dev->SetStreamSource(0, vb, 0, 16);
+        dev->SetPixelShader(geoPs);
+        dev->SetVertexShader(drawLights ? litVs : plainVs);
+        dev->SetVertexShaderConstantF(2, &projCols[0][0], 4);
+        dev->SetVertexShaderConstantF(31, &mvCols[0][0], 3);
+        if (drawLights) dev->SetVertexShaderConstantF(17, &drawLights[0][0], 11);
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
+        dev->EndScene();
+    };
     auto runPass = [&]() {
+        ++g_frameNo;
         dev->BeginScene();
         g_inPass = true;
         dev->SetDepthStencilSurface(NULL);
@@ -315,12 +404,22 @@ int main()
         g_inPass = false;
         dev->EndScene();
     };
+    int ux, uy, fx, fy, sx, sy;
+    ToPixel(Vec{ 10, 0, 0 }, ux, uy);       // under the light
+    ToPixel(Vec{ 40, 12, 0 }, fx, fy);      // 30 yd away
+    sx = W / 2; sy = 5;                     // sky
+    float before[3][3];
+    drawGround(NULL);
+    Pixel(dev, scene, ux, uy, before[0]);
+    Pixel(dev, scene, fx, fy, before[1]);
+    Pixel(dev, scene, sx, sy, before[2]);
     g_plStrength = 0.0f;
     runPass();
     float c0[3];
     Pixel(dev, scene, ux, uy, c0);
     Check("strength 0 leaves the frame as it is", fabsf(c0[0] - before[0][0]) < 0.01f, c0[0] - before[0][0]);
     g_plStrength = 1.0f;
+    drawGround(NULL);
     runPass();
     Check("one light drawn", g_plLastUsed == 1, (float)g_plLastUsed);
     float after[3][3];
@@ -338,6 +437,118 @@ int main()
     float skyD = fabsf(after[2][0] - before[2][0]) + fabsf(after[2][1] - before[2][1]) + fabsf(after[2][2] - before[2][2]);
     Check("the sky is untouched", skyD < 0.01f, skyD);
 
+    // ---- stable across draw order: the frame looks the same whatever drew
+    // before the pass, with which lights, and however the grid is linked
+    printf("draw order\n");
+    {
+        BYTE* second = (BYTE*)calloc(1, 0x80);
+        MakeLight(second, Vec{ 12, 3, 1 }, 0, 0.6f, 0.2f);
+        Link(grid, second, 0);                     // same cell, linked after the model's (walked first)
+        // reference frame: no light-reading draw before the pass
+        Vec probe[3] = { { 10, 0, 0 }, { 12, 3, 0 }, { 11, 1.5f, 0 } };
+        float ref[3][3], got[3][3];
+        drawGround(NULL);
+        runPass();
+        for (int i = 0; i < 3; ++i) { int px, py; ToPixel(probe[i], px, py); Pixel(dev, scene, px, py, ref[i]); }
+        float worst = 0;
+        auto compare = [&]() {
+            for (int i = 0; i < 3; ++i) {
+                int px, py; ToPixel(probe[i], px, py); Pixel(dev, scene, px, py, got[i]);
+                for (int k = 0; k < 3; ++k) worst = fabsf(got[i][k] - ref[i][k]) > worst ? fabsf(got[i][k] - ref[i][k]) : worst;
+            }
+        };
+        // the ground drawn by a model shader handed a different light (blue, elsewhere)
+        float drawn[11][4] = {};
+        Vec bv = ToView(Vec{ 11, 1, 1 });
+        drawn[0][2] = 1; drawn[4][0] = bv.x; drawn[4][1] = bv.y; drawn[4][2] = bv.z;
+        drawn[8][0] = 1; drawn[10][0] = 1;
+        drawGround(drawn);
+        runPass();
+        compare();
+        Check("a model drawing other lights before the pass changes nothing", worst == 0.0f, worst);
+        // the grid linked the other way round
+        worst = 0;
+        grid[0] = NULL;
+        Link(grid, second, 0);
+        Link(grid, L, 0);                          // now the model's is walked first
+        drawGround(NULL);
+        runPass();
+        compare();
+        Check("the same lights linked in another order: the same frame", worst == 0.0f, worst);
+        // many frames, the same scene: steady
+        worst = 0;
+        for (int f = 0; f < 30; ++f) {
+            drawGround((f & 1) ? drawn : NULL);
+            runPass();
+            compare();
+        }
+        Check("30 frames, alternating draws: not a level of flicker", worst == 0.0f, worst);
+        grid[0] = NULL;
+        Link(grid, L, 0);
+    }
+
+    // ---- falloff like Forever: full out to the start, a smoothstep to 0 at
+    // the end; flat near the light (the grey view: gain x 0.25)
+    printf("falloff\n");
+    {
+        MakeLight(L, Vec{ 20, 0, 3 }, 1, 1, 1);    // a white lamp 3 yd up, start 4, end 9 from its block
+        attStart = 4.0f; attEnd = 9.0f;
+        collect();
+        g_plDebug = 1;
+        drawGround(NULL);
+        runPass();
+        float lit = in.ambL + 0.5f * in.dirL;
+        float gainK = 1.0f / (lit > 0.25f ? lit : 0.25f);
+        float worst = 0;
+        float flatNear[2] = { 0, 0 };
+        const float ys[] = { 0.0f, 1.5f, 3.0f, 4.5f, 6.0f, 7.5f, 8.2f, 9.5f, 12.0f };
+        for (int i = 0; i < (int)(sizeof(ys) / sizeof(ys[0])); ++i) {
+            int px, py; ToPixel(Vec{ 20, ys[i], 0 }, px, py);   // across the view, beside the lamp
+            Vec gp = PixelToGround(px, py);                     // where that pixel's centre is
+            float got[3]; Pixel(dev, scene, px, py, got);
+            float dx = gp.x - 20, dy = gp.y;
+            float dist = sqrtf(dx * dx + dy * dy + 9.0f);
+            float t = (dist - 4.0f) / 5.0f; t = t < 0 ? 0 : t > 1 ? 1 : t;
+            float fall = 1 - t * t * (3 - 2 * t);
+            float ndl = 3.0f / dist * 0.85f + 0.15f;
+            float want = fall * ndl * gainK * 0.25f;
+            want = want > 1 ? 1 : want;
+            printf("  %5.2f yd from the light: %.3f, expected %.3f\n", dist, got[0], want);
+            float e = fabsf(got[0] - want);
+            worst = e > worst ? e : worst;
+            if (i < 2) flatNear[i] = got[0] / ndl;
+        }
+        Check("the lit ground follows smoothstep(start, end) x N.L", worst < 0.02f, worst);
+        Check("inside the start the light is flat (no blow-up near it)",
+              fabsf(flatNear[0] - flatNear[1]) < 0.02f, flatNear[0] - flatNear[1]);
+        g_plDebug = 0;
+        MakeLight(L, lightW, 1, 0, 0);
+        attStart = 2.0f; attEnd = 6.0f;
+        collect();
+    }
+
+    // ---- per screen tile: 40 lights over the whole screen, 32 a tile
+    printf("tiles\n");
+    {
+        BYTE* many = (BYTE*)calloc(40, 0x80);
+        for (int i = 0; i < 40; ++i) {
+            BYTE* m = many + i * 0x80;
+            MakeLight(m, Vec{ 0.5f, -1.0f + 0.05f * i, 2.5f }, 0.02f, 0.02f, 0.02f);   // at the camera: all over the screen
+            Link(grid, m, 100 + i);
+        }
+        drawGround(NULL);
+        runPass();
+        int rows = (H + kPlTile - 1) / kPlTile;
+        Check("41 lights in view", g_plLastUsed == 41, (float)g_plLastUsed);
+        Check("each tile takes 32: 4 draws a row of tiles", g_plLastDraws == rows * 4, (float)g_plLastDraws);
+        for (int i = 0; i < 40; ++i) grid[100 + i] = NULL;
+        for (int f = 0; f < kPlHold; ++f) collect();   // past their hold
+        drawGround(NULL);
+        runPass();
+        Check("the lamp alone: one draw for its tiles", g_plLastUsed == 1 && g_plLastDraws >= 1 &&
+              g_plLastDraws <= rows, (float)g_plLastDraws);
+    }
+
     // texture normal maps (normalmaps.cpp's G-buffer at s7, c53): a slope rising
     // toward screen right tilts the ground's normals left, so ground left of the
     // light (screen) turns from it and darkens, ground right of it brightens
@@ -349,6 +560,7 @@ int main()
         g_plDebug = 1;
         const float off[4] = { 0, 0, 0, 0 };
         dev->SetPixelShaderConstantF(53, off, 1);
+        drawGround(NULL);
         runPass();
         float l0[3], r0[3], l1[3], r1[3];
         Pixel(dev, scene, lx, ly, l0);
@@ -367,6 +579,7 @@ int main()
         dev->SetSamplerState(7, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         const float on[4] = { 1, 1, 80, 1.0f / 170 };
         dev->SetPixelShaderConstantF(53, on, 1);
+        drawGround(NULL);
         runPass();
         Pixel(dev, scene, lx, ly, l1);
         Pixel(dev, scene, rx2, ry2, r1);
@@ -378,10 +591,6 @@ int main()
         gb->Release();
         g_plDebug = 0;
     }
-
-    printf("next frame\n");
-    dev->Present(NULL, NULL, NULL, NULL);
-    Check("Present starts an empty list", g_plCount == 0, (float)g_plCount);
 
     printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASS", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;

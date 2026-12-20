@@ -5,7 +5,115 @@ statically with `reversing/peexplore.py` and by disassembling the client's own
 vertex shaders (2026-12-19). Implementation: `src/lighting.cpp` ("point
 lights"), `src/lighting_shaders.hlsl` (`PS_PointLights`).
 
-## The route taken: the lights the game hands its shaders
+## The route taken (since 2026-12-20): the scene's own light list
+
+Like WoW Forever (`FOREVER_POINT_LIGHTS.md`): one list of every point light,
+built once a frame from the engine's light data, each light identified by its
+`CM2Light` address, whatever drew before our pass. Verified statically with
+`reversing/peexplore.py`; offline test `scripts/pointlights_offline_test.bat`
+builds these structures in memory and runs the real code over them.
+
+### Where the engine keeps point lights
+
+* **CM2Light** (ctor `0x00834A40`, at least 0x6C bytes):
+
+  | off | meaning |
+  |---|---|
+  | +0x00 | owning CM2Scene (0 = not linked in any grid: map lights) |
+  | +0x04 | scene frame stamp of its last update |
+  | +0x08 | type: 1 = point (ctor default), else directional |
+  | +0x0C | position, world |
+  | +0x18 | position, view (written per lighting by 0x8350A0: +0x0C x [scene+0x84]) |
+  | +0x24 | direction (directional; normalised by 0x834AE0) |
+  | +0x30 / +0x3C / +0x48 | ambient / diffuse colour (rgb, intensity and model alpha folded in) / more |
+  | +0x54 / +0x58 / +0x5C | attenuation constant / linear / quadratic: **0 / 0.7 / 0.03** from the ctor ([0x9E2EC0], [0x9F23C8]); nothing in the M2 code ever changes them |
+  | +0x60 | visible (dword) |
+  | +0x64 / +0x68 | prev-link (address of the pointer to it) / next |
+
+* **CM2Scene** = the M2 manager `*0x00CD754C` (the map's own lighting code calls
+  `0x81E400` with it at 0x7D50E3). +0x14 frame stamp; +0x20 list of
+  non-point lights; **+0x24 the point-light grid**: 4096 list heads, 64 x 64,
+  cell = floor(x / 20 yd) & 63, floor(y / 20 yd) & 63 (`[0xAF59D4]` = 0.05),
+  allocated 0x4000 bytes on first link; +0x28 the active (posed + animated)
+  model list, next at model+0x44 (PoseAll `0x81C9C0`); +0x84 world -> view.
+* **Link** `0x834C70` (thiscall light): type 1 -> its grid cell's list, else
+  the +0x20 list. **SetVisible** `0x8356F0` (thiscall light, bool): sets +0x60
+  and links / unlinks (only when +0x00 is set). **SetPosition** `0x835690`.
+* **Pick** `CM2Scene::SelectLights` `0x81E400` (thiscall scene, lighting):
+  every +0x20 light, then the grid cells under the lighting's sphere; a light
+  counts when +0x00 is 0 or its stamp equals the scene's, otherwise it is
+  unlinked (SetVisible 0) there and then.
+* **CM2Lighting** (one per lit object): +0x00 scene, +0x04 centre, +0x10
+  radius, +0x54.. ambient, +0x60.. direct colour, +0x78 sun direction,
+  **+0x84 up to 4 point lights, nearest first (+0x94 their distances), +0xA4
+  count**. **AddLight** `0x834F60` (thiscall lighting, light; ret 4):
+  directional lights add to ambient/direct, point lights are insertion-sorted.
+  Call sites: 0x4E3B72, 0x4E3BA7, 0x7B172B, 0x7B3F48, 0x7B3FA4 (map lights of
+  a map object's list), 0x7B7BE5, 0x7C3DC8, 0x7CFDA5, 0x7D50DE, 0x81E41B,
+  0x81E556 (the pick), 0x9600C8.
+* **Upload** `CShaderEffect` `0x873CA0` (lighting, ...): count -> [0xD43018];
+  `0x872900` (out 0xD43098, count, lights, camera or 0) writes colour (+0x3C),
+  position (+0x18, or (+0x0C - camera) x the gx view) and the coefficients
+  into c17..c27, uploaded at 0x873E9B through the gx constant setter (vtable
+  +0x118 = `0x6833E0`, shadow array 0xC5EFE8, 16 bytes a register).
+* **Model lights**: the model light update `0x828A00` (called from the animate
+  pass) walks `[model+0x1D0]`, one 0xD4-byte entry per M2 light block
+  (ctor 0x8249xx: +0x64 = 1 has a light, **+0x68 = the CM2Light**), against
+  the file's blocks `[geo+0x10C]` (count `[geo+0x108]`, geo = `[[model+0x2C]
+  +0x150]`, the in-memory M2 header), positions them from their bones and
+  stamps them (`[entry+0x6C]` = `[scene+0x14]`, 0x828B9C). Colour tracks are
+  evaluated in `0x830401..` (ambient +0x10/+0x24, diffuse +0x38/+0x4C,
+  visibility +0x88 of the 0x9C-byte M2Light). **The attenuation start / end
+  tracks (+0x60 / +0x74) are never read by 3.3.5.**
+* **Map lights**: `CMapLight` (pool 0xAEEDD4, ctor `0x7D9B10`, vtable
+  0xA40650) holds a CM2Light at +0x58 with no scene, so it is in no grid; the
+  map hands it to lit objects through AddLight (0x7B3F30 walks a map object's
+  light list).
+* M2 track in memory: values at +0x0C (count) / +0x10 (pointer to one
+  {count, pointer} per sequence), all fixed up to pointers (the float track
+  read `0x82B340` goes straight through them).
+
+### How lighting.cpp collects them (`PlCollect`, once a frame)
+
+* Walk the 4096 grid lists of `*0xCD754C`; take a light as the engine's pick
+  does (+0x00 0 or the scene's stamp), type 1, visible, finite, not black.
+* Walk the active model list; for every model with M2 light blocks, read each
+  block's attenuation start / end (first key of the tracks) for the CM2Light
+  at `[m+0x1D0] + i x 0xD4 + 0x68`.
+* AddLight's call sites are ours: a light with no scene (a map light) added
+  to a lighting of the world scene is copied (not stack temporaries).
+* A light missing from a frame is held 3 frames with its last values.
+* Range: the block's start / end; otherwise where the coefficients give 1 and
+  10% (0 / 0.7 / 0.03 -> 1.35 .. 10 yd).
+* Signatures checked at load: 0x81E400, 0x828A90, 0x81C9EA, 0x834F60 and
+  each call site's target.
+
+### The pass
+
+`PS_PointLights` rebuilds the view position and normal from the INTZ depth
+(the same helpers as the AO/shadow passes) and sums `colour x N.L x (1 -
+smoothstep(start, end, d))` (N.L softened to 0.15..1, the rebuilt normal being
+noisy at edges): full strength inside the start, nothing past the end, no
+blow-up near the light (Forever's model/world light falloff). Blend
+`DESTCOLOR, ONE`: `frame += frame x gain`. The frame colour stands in for the
+surface colour; it is divided by what the sun and sky light it with (`ambient
++ 0.5 x direct` luminance, at least 0.25), so a torch lights the ground at
+night about as much as an albedo-based renderer would.
+
+Lights in view (128 at most, nearest first) are binned into 64-px screen tiles
+on the CPU (D3D9 has no compute): a tile takes the lights whose sphere reaches
+it on screen, nearest first, `[Lighting] PointLightMax` (32) at most. Tiles in
+a row with the same lights share draws, 8 lights a draw (ps_3_0 cannot index
+constant arrays), scissored to the tiles and their lights. Radius capped by
+`PointLightRadius` (40 yd).
+
+## Before 2026-12-20: the lights the game hands its shaders
+
+v1 harvested the lights from the vertex-shader constants of each draw before
+our pass (below). A light vanished in any frame where its model drew after the
+pass or not at all, and the 1/(a + b d + c d^2) curve is steep near the light:
+glowing shoulders flickered. Kept for reference.
+
 
 The engine already does the hard part: it picks, per model and per building
 batch, the point lights that reach it (from the M2 light blocks of nearby
@@ -100,6 +208,7 @@ vertex get the light again per pixel on top (the strength slider covers it).
 
 * `MaxLights` CVar (`0x00A3F730`, "Max number of hardware lights", 1..4):
   setter at 0x78D6B0 stores `[0xCD7660]`, which nothing in `.text` reads. Dead.
+  (The 4-light cap per object is CM2Lighting's own, +0x84..+0x93.)
 * `mapObjLightLOD` (0x00A3F674, 0..2): registered at 0x78E588; not followed.
 * RTTI names `CGxuLight`, `CLightList`, `CGxuLightLink`, `CMapLight`
   (0xAD98C4..0xAEE0D8): type descriptors only, no complete object locators or
