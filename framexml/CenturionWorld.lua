@@ -1,0 +1,149 @@
+-- CenturionWorld.lua: Video > Effects > Centurion World, the second page of
+-- Centurion graphics, for what the client-tweaks DLL adds to the world itself:
+-- lights (src/lighting.cpp), and the water, sky and fog to come. The first page
+-- (CenturionGraphics.lua) is full; it keeps the master switch.
+--
+-- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
+-- FrameXML loads. The DLL reads them every 250 ms and saves them to
+-- AnimSpeedFix.ini, so every change acts at once: no Okay/Apply, no restart.
+-- On a client without the DLL, GetCVar raises for the unknown names, and the
+-- page is not added at all. Everything here follows the master switch,
+-- centurionGraphics, on the first page.
+--
+-- To add a section: a header under the last control of a column, its
+-- Check()/Slider() calls, its DEFAULTS, and (for a slider) its owner box in
+-- Refresh's owners. The panel area is 413 x 428: two columns 200 apart.
+
+local MASTER = "centurionGraphics";
+
+local function Get(cvar)
+	local ok, value = pcall(GetCVar, cvar);
+	if ok then
+		return value;
+	end
+end
+
+if ( not VideoOptionsFrame or not VideoOptionsEffectsPanel or Get(MASTER) == nil
+	or Get("centurionPointLights") == nil ) then
+	return;
+end
+
+local panel = CreateFrame("Frame", "VideoOptionsCenturionWorldPanel", VideoOptionsFramePanelContainer);
+panel.name = "Centurion World";
+panel.parent = VideoOptionsEffectsPanel.name;
+panel:Hide();
+
+local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge");
+title:SetPoint("TOPLEFT", 16, -16);
+title:SetText("Centurion World");
+
+local subtitle = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
+subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8);
+subtitle:SetPoint("RIGHT", panel, "RIGHT", -24, 0);
+subtitle:SetJustifyH("LEFT");
+subtitle:SetJustifyV("TOP");
+subtitle:SetHeight(24);
+subtitle:SetText("Lights and the world around you. Needs Centurion graphics on (Centurion Graphics page).");
+
+local checks, sliders = {}, {};
+
+local function Check(name, cvar, label, tip, anchor, x, y)
+	local check = CreateFrame("CheckButton", "VideoOptionsCenturionWorld"..name, panel,
+		"OptionsCheckButtonTemplate");
+	check:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", x, y);
+	_G[check:GetName().."Text"]:SetText(label);
+	check.tooltipText = tip;
+	check.cvar = cvar;
+	check:SetScript("OnClick", function(self)
+		local on = self:GetChecked() and true or false;
+		PlaySound(on and "igMainMenuOptionCheckBoxOn" or "igMainMenuOptionCheckBoxOff");
+		SetCVar(cvar, on and "1" or "0");
+		panel.refresh(panel);
+	end);
+	tinsert(checks, check);
+	return check;
+end
+
+local function Slider(name, cvar, label, tip, lo, hi, step, anchor, x, y)
+	local slider = CreateFrame("Slider", "VideoOptionsCenturionWorld"..name, panel, "OptionsSliderTemplate");
+	slider:SetWidth(160);
+	slider:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", x, y);
+	slider:SetMinMaxValues(lo, hi);
+	slider:SetValueStep(step);
+	slider.tooltipText = tip;
+	slider.cvar = cvar;
+	_G[slider:GetName().."Low"]:SetText("Low");
+	_G[slider:GetName().."High"]:SetText("High");
+	_G[slider:GetName().."Text"]:SetText(label);
+	slider:SetScript("OnValueChanged", function(self, value)
+		value = math.floor(value / step + 0.5) * step;
+		if ( not self.loading ) then
+			SetCVar(cvar, format("%.2f", value));
+		end
+	end);
+	tinsert(sliders, slider);
+	return slider;
+end
+
+-- Left column: lights
+local lights = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+lights:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -14);
+lights:SetText("Lights");
+
+local pointLights = Check("PointLights", "centurionPointLights", "Point lights",
+	"Torches, braziers, lamps, fires and spells light the ground, walls and everyone near them, "..
+	"pixel by pixel, in their own colour.", lights, -2, -6);
+local pointStrength = Slider("PointLightStrength", "centurionPointLightStrength", "Light strength",
+	"How brightly torches, fires and spells light what is around them.", 0, 2, 0.05, pointLights, 4, -18);
+
+-- Everything follows the master switch; a slider follows its box too.
+local owners = { [pointStrength] = pointLights };
+
+local function Refresh(self)
+	local on = Get(MASTER) == "1";
+	for _, check in ipairs(checks) do
+		check:SetChecked(Get(check.cvar) == "1");
+		if ( on ) then
+			BlizzardOptionsPanel_CheckButton_Enable(check, true);
+		else
+			BlizzardOptionsPanel_CheckButton_Disable(check);
+		end
+	end
+	for _, slider in ipairs(sliders) do
+		slider.loading = true;
+		slider:SetValue(tonumber(Get(slider.cvar)) or 0);
+		slider.loading = nil;
+		if ( on and owners[slider]:GetChecked() ) then
+			BlizzardOptionsPanel_Slider_Enable(slider);
+		else
+			BlizzardOptionsPanel_Slider_Disable(slider);
+		end
+	end
+end
+
+local DEFAULTS = {
+	centurionPointLights = "1", centurionPointLightStrength = "1.00",
+};
+
+-- Changes apply at once, so Okay and Cancel have nothing to do; Defaults puts
+-- this page back to how it ships.
+panel.okay = function() end;
+panel.cancel = function() end;
+panel.refresh = Refresh;
+panel.default = function(self)
+	for cvar, value in pairs(DEFAULTS) do
+		pcall(SetCVar, cvar, value);
+	end
+	Refresh(self);
+end;
+panel:SetScript("OnShow", Refresh);
+
+OptionsFrame_AddCategory(VideoOptionsFrame, panel);
+
+-- Listed under Effects without the player having to open its [+].
+for _, category in ipairs(VideoOptionsFrame.categoryList) do
+	if ( category.parent == VideoOptionsEffectsPanel.name ) then
+		category.hidden = false;
+	end
+end
+VideoOptionsFrame.categoryFrame:update();

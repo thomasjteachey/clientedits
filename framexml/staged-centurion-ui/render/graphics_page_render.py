@@ -17,7 +17,7 @@ W, H = 648, 520
 gr.W, gr.H = W, H
 
 
-def frame(c):
+def frame(c, selected='Centurion Graphics'):
     bg = art('UI-DialogBox-Background.png')
     for yy in range(0, H, 64):
         for xx in range(0, W, 64):
@@ -29,8 +29,11 @@ def frame(c):
     c.text('Resolution', 30, 50, 10, GOLD)
     c.blit(art('UI-MinusButton-Up.png'), 180, 64.3, 12, 12)
     c.text('Effects', 30, 65.3, 10, GOLD)
-    c.rect(28, 80.6 - 2, 162, 14, (60, 60, 140, 160))
-    c.text('Centurion Graphics', 38, 80.6, 8, WHITE)
+    for i, name in enumerate(('Centurion Graphics', 'Centurion World')):
+        y = 80.6 + i * 15.3
+        if name == selected:
+            c.rect(28, y - 2, 162, 14, (60, 60, 140, 160))
+        c.text(name, 38, y, 8, WHITE)
     c.border(PX, PY, PW, PH, 'UI-Tooltip-Border.png', 16, bg=(10, 10, 10, 200))
 
 
@@ -69,6 +72,32 @@ def page(c, on):
     slider(c, rx + 6, vy + 12 + 18 - 2, 'View distance', '2500 yd', 'Near', 'Far', enabled=True, w=160)
 
 
+def page_world(c, on):
+    """framexml/CenturionWorld.lua: no master switch here (it stays on the first
+    page); the Lights header 14 under the 24-tall subtitle."""
+    x0, y0 = PX, PY
+    c.text('Centurion World', x0 + 16, y0 + 16, 16, GOLD)
+    c.wrap("Lights and the world around you. Needs Centurion graphics on (Centurion Graphics page).",
+           x0 + 16, y0 + 40, 10, WHITE, PW - 40)
+    lx = x0 + 16
+    hy = y0 + 40 + 24 + 14
+    section(c, lx, hy, 'Lights')
+    y = hy + 18
+    checkbox(c, lx - 2, y, 'Point lights', True, enabled=on)
+    y += 28
+    slider(c, lx + 4, y + 16, 'Light strength', '', 'Low', 'High', enabled=on, w=160)
+
+
+def render_world(out, on=True):
+    c = Canvas()
+    frame(c, 'Centurion World')
+    page_world(c, on)
+    chrome_buttons(c)
+    overflow_guard(c)
+    c.im.convert('RGB').save(out)
+    print('wrote', out)
+
+
 def render(out, on=True):
     c = Canvas()
     frame(c)
@@ -82,3 +111,5 @@ def render(out, on=True):
 if __name__ == '__main__':
     render(os.path.join(HERE, 'centurion_graphics_preview.png'), True)
     render(os.path.join(HERE, 'centurion_graphics_off_preview.png'), False)
+    render_world(os.path.join(HERE, 'centurion_world_preview.png'), True)
+    render_world(os.path.join(HERE, 'centurion_world_off_preview.png'), False)

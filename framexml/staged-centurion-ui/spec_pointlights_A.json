@@ -1,0 +1,10 @@
+{
+  "name": "patch-enUS-A",
+  "change": "point-lights",
+  "stage": "/tmp/centmode/pointlights/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\FrameXML.toc": "91278ea7d3b3c14bc6a5e7a2caa7b03f",
+    "Interface\\FrameXML\\CenturionWorld.lua": null
+  }
+}
