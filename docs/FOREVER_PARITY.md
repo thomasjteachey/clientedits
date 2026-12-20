@@ -42,13 +42,13 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Bloom | On, with user multiplier | Dual-filter bloom + strength | LIVE |
 | Tone mapping, grading, exposure | Part of the look | Filmic curve, zone split toning, auto exposure | LIVE |
 | Sharpening | Image-based sharpening | Clamped unsharp mask + strength | LIVE |
-| Brightness / contrast | Sliders | Gamma only (stock) | MISSING |
+| Brightness / contrast | Sliders | Two sliders in the grading draw (client-tweaks 1.00096) | LIVE |
 | Anti-aliasing | FXAA / CMAA2 family, MSAA | Our edge AA (MSAA must be off with our effects) | LIVE |
 | Texture filtering | Up to 16x anisotropic | `textureFilteringMode` | STOCK |
 | View distance | Long | 2500 yd (stock 1583) | LIVE |
-| Ground clutter, object/LOD detail | Much higher density and range | Stock caps (`groundEffectDensity`, `groundEffectDist`, `environmentDetail`) | MISSING |
-| Outline mode | Outlines units/objects | none | MISSING |
-| Render scale, resampling | Percentage, FSR 1.0 (no DLSS) | Native resolution only | MISSING |
+| Ground clutter, object/LOD detail | Much higher density and range | Density 256, grass 300 yd, detail 300 % (1.00095, `docs/GROUND_DETAIL_RE.md`) | LIVE |
+| Outline mode | Outlines units/objects | Target and mouseover, visible parts only (1.00100, `docs/OUTLINE_RE.md`); objects not | LIVE |
+| Render scale, resampling | Percentage, FSR 1.0 (no DLSS) | Native resolution only; plan in `docs/RENDER_SCALE_PLAN.md` | PLANNED |
 | HDR output | Native, off by default, console only | 8-bit D3D9 output | MISSING |
 | Depth of field, motion blur | Not found in any source | none | no gap |
 | HD character models, textures | HD/SD switch | asset conversion, out of scope | excluded |
