@@ -1,8 +1,10 @@
 # Material lighting and normal maps (3.3.5a 12340): RE notes and plan
 
 The WoW Forever parity item "per-pixel material lighting + normal maps". Phase 1 is
-LIVE (client-tweaks 1.00105, patch-enUS-A 1.00424, 2026-12-20). Phase 2 is planned
-below and not built yet.
+LIVE (client-tweaks 1.00105, patch-enUS-A 1.00424, 2026-12-20). Phase 2, texture
+normal maps through a G-buffer, is LIVE too (client-tweaks 1.00109, stealth-glide
+1.00075, patch-enUS-A 1.00426, 2026-12-20, commit b621c2c). Neither is tested in a
+real client yet.
 
 ## Phase 1: what shipped
 
@@ -77,70 +79,93 @@ that loads real normal maps, and the screen-space pass then becomes its fallback
 | `0x00A3FED4` / `0x00A3FE7C` | `MapObjSpecular` / `MapObjUSpecular`: the WMO effect names for the stock specular WMO shaders (shader 1 / unlit in WMO MOMT). |
 | `0x00A2DBA8` | `%s\%s\%s.bls` (pushed at 0x6849AF): the shader loader's path (`Shaders\Vertex|Pixel\<profile>\<name>.bls`). |
 | `0x00A4D638` | `Shaders\Effects\%s` (the .wfx effect files: Particle, Model2, MapObj, ...). |
+| `0x006A2C00` | **CGxDeviceD3d texture create**, thiscall(device, CGxTex*), ret 4; prologue `55 8B EC 83 EC 18 53 56 8B 75 08 57`. Calls IDirect3DDevice9::CreateTexture (vtable +0x5C at 0x6A2C83 / 0x6A2D20) and stores the texture at CGxTex+0x38. 7 call sites: 0x68F7E4, 0x68F92A, 0x68F979, 0x68F9D3, 0x6A309C, 0x6A3101, 0x6A3211 (phase 2 re-points all of them). |
+| CGxTex | +0x24 format, +0x2C flags, +0x30 the upload callback's user argument (the CTexture for a BLP), +0x34 the callback (0x6A2D80 calls `[+0x34]([+0x30], ...)`), +0x38 the IDirect3DBaseTexture9. |
+| CTexture | 0x170 bytes (allocated in 0x4B9604..), its path at **+0x6C** (MAX_PATH). Async load callback 0x4B7AA0. |
+| `0x00424B50` / `0x00422530` / `0x00422910` | SFile open stdcall(archive 0, name, flags, HANDLE*) / read stdcall(h, buf, n, DWORD* read, 0, 0) (overlapped must be 0) / close stdcall(h). |
+| `0x00AD8800` / `0x00AD8838` | The pixel / vertex shader profile name tables (ps_1_1, ps_1_4, ps_2_0, ps_3_0, ...). Which one a given card runs is chosen at run time; phase 2 patches ps_3_0 fully and gives ps_2_0 only the "unmapped" variant, and logs the counts. |
 
 lighting.cpp already hooks CreateVertexShader and classifies the world vertex shaders
 by their byte code (`ClassifyVs`, projection at c2 transposed or c4 rows). atmosphere.cpp
 has a working shader byte-code patcher (`PatchVs` / `PatchPs`) that adds an output to the
 game's own shaders and caches patched copies per original. Phase 2 reuses both.
 
-## Phase 2 plan: real per-asset normal maps
+## Phase 2: what shipped
 
-### Asset convention
-- `<texture>_n.blp` sits next to the diffuse BLP, e.g. `Tileset\Elwynn\ElwynnGrassBase_n.blp`
-  or `Creature\Murloc\MurlocSkin_n.blp`. It is DXT5: RG = tangent-space normal XY
-  (Z rebuilt), A = gloss (1 = mirror), B = height (optional, for parallax later).
-- The maps ship as their own MPQ, `patch-enUS-N`, as an optional launcher pack
-  (bestEffort, like the HD packs). A client without the pack falls back to the
-  generated detail.
+`src/normalmaps.cpp` (with `PS_GenNormal` in materials_shaders.hlsl). It runs only while
+the materials pass runs, and the "Texture normal maps" box under Surface detail
+(`centurionNormalMaps`, `[Materials] NormalMaps`) switches it.
 
-### Loader (texture side)
-1. Detour `TextureCreate` 0x4B9760. For world paths (`World\`, `Tileset\`,
-   `Creature\`, `Character\`, `Item\`; never `Interface\` or `Spells\`), probe the MPQs once for
-   `_n.blp` (SFileOpenFile existence, with a per-name cache including misses), and
-   create the normal map through the same function. Then map the diffuse's
-   IDirect3DTexture9 to the normal map's IDirect3DTexture9. The CGxTex to D3D texture
-   offset still needs reading: CGxTex is created in the D3D backend 0x6A....; read it
-   from the backend's SetTexture path.
-2. **Load-time generation** (the brief's phase-1 ask, done properly here). When no `_n`
-   exists, build one from the diffuse at load: lock mip 0 (DXT decode), take a Sobel
-   gradient of log luma into RG, and set gloss from the local contrast. It goes into a
-   managed A8R8G8B8 texture with mips. Cache it in memory by name. A one-time
-   per-texture cost spread over loading screens.
+1. **Names.** The 7 call sites of the texture create (0x6A2C00) go through a hook that
+   calls the original, then copies the owner CTexture's path (`[CGxTex+0x30]+0x6C`,
+   only a printable path ending in `.blp`) onto the new Direct3D texture as private
+   data. Render targets, fonts and the game's generated textures get no name.
+2. **Maps.** At the first opaque world draw that uses a texture in s0, its map is made
+   once and hung on the texture as IUnknown private data (it dies with the texture; a
+   shared 1x1 sentinel marks "has none"):
+   - `<path minus .blp>_n.blp` through SFile (patch MPQs included), BLP2 palette /
+     DXT1 / DXT3 / DXT5 / A8R8G8B8. RG = the normal's x toward +u and y toward +v
+     (DirectX-style green), A = gloss. DXT1 is re-blocked as DXT5 and an alpha-less
+     map gets gloss 0.5;
+   - else generated on the GPU from the diffuse, one pass per mip level into a 512 px
+     scratch target, read back into a managed A8R8G8B8 texture (it survives a Reset):
+     height = log luma, slope x GenStrength / 2^level, gloss from local contrast.
+   At most GenPerFrame (4) maps a frame; a texture still waiting draws unmapped.
+3. **The G-buffer.** An opaque world draw (no blending, z on, the world target with the
+   INTZ depth of the same size, no multisampling, not lighting.cpp's own shadow work)
+   runs with a patched copy of its pixel shader and RT1 = an A8R8G8B8 target of the
+   world size, cleared at the first world draw after each Present:
+   - *full* (ps_3_0, a plain texld from s0 off an input register, at most 3 samplers,
+     s7 free, 4 temps free): `texld s7` at the diffuse's own coordinates, n.xy rebuilt
+     with nz = sqrt(1 - x^2 - y^2) (at least 0.3), slope = -n.xy / nz turned onto the
+     screen axes with the normalised `dsx` / `dsy` of the UV, `oC1 = (slope * 0.25 + 0.5,
+     gloss, 1)`;
+   - *zero* (everything else, or no map): `oC1 = 0`, so a nearer unmapped surface never
+     shows a mapped one behind it.
+   Constants come from the top free registers (c223 down; c31 down on ps_2_0); dcl/def
+   go right after the version token, the new code right before the end token. Patched
+   copies are cached per original (2048 slots, the original kept alive with a
+   reference). COLORWRITEENABLE1 is set to 0xF where the card has independent write
+   masks; without them, a draw whose mask lacks alpha is left alone.
+4. **The pass.** materials.cpp binds the G-buffer at s2 (c9 = on, Bumps x MapStrength,
+   MapFadeStart, 1/(MapFadeEnd - MapFadeStart)). A mapped pixel takes its bump slopes
+   (in yards per pixel step) and roughness (1 - gloss) from it and fades over 80..250
+   yd; an unmapped one keeps phase 1's screen-space detail. Then the world ends for the
+   G-buffer (`NormalMaps_EndWorld`): liquids and particles never write it.
 
-### Shader side (G-buffer route, recommended)
-1. During world draws, bind a second render target (MRT RT1, A2R10G10B10 or
-   A8R8G8B8 = view-space normal + gloss) next to the frame.
-2. Patch the game's world pixel shaders with the existing byte-code patcher:
-   - the stock M2 / WMO / terrain ps_2_0 / ps_3_0 shaders are listed by ClassifyVs's
-     companions;
-   - append a sample of the normal map at a free sampler (s7), applied with a
-     derivative-based cotangent frame (Schüler, "normal mapping without precomputed
-     tangents": ddx/ddy of view position and UV), so no vertex tangents are needed;
-   - write `oC1 = (N, gloss)`.
-3. Patch the vertex shaders to pass the view-space position and normal in a spare
-   texcoord (as the soft-particle patch already does with oT7). M2 and WMO vertices
-   have normals; terrain has MCNR.
-4. At each world draw, lighting.cpp's DrawIndexedPrimitive hook sets s7 to the normal
-   map of whatever sits in s0 (the map from step 1), or a flat 1x1 normal.
-5. materials.cpp then reads real normals and gloss from RT1 instead of rebuilding them
-   from depth and luma. The diffuse ratio, specular and fade stay as they are. Point
-   lights (lighting.cpp pass 3) and the bounce light can read the same RT1.
+Terrain (not checked in a client): a chunk whose shader uses more than three samplers
+gets the zero variant and keeps the screen-space detail. A chunk with fewer layers would
+take its base layer's map over every layer, which may look wrong where other layers are
+painted; if it does, terrain shaders need excluding (or their own patch).
 
-The alternative, a forward route that swaps every world pixel shader for one that does
-all the lighting itself, was rejected: it duplicates the game's fog, vertex colour and
-texture-combiner permutations, and those break across the .bls variants.
+ini (`[Materials]`): NormalMaps, NormalMapFiles, GenerateMaps, MapStrength 1, GenStrength
+1.5, GenPerFrame 4, GenMaxSize 512, MapFadeStart 80, MapFadeEnd 250; Debug 4 shows the
+G-buffer. Log lines start `[normalmaps`: one at install (names / game files on or OFF) and
+one every 3600 frames with the counts (textures named, maps loaded / generated / none,
+draws with and without a map, ps_3_0 / ps_2_0 shaders, patched full / zero, not
+patchable).
 
-### Risks to check first
-- MRT with the game's own render states: alpha-blended and alpha-tested draws must
-  not write RT1, or must write it masked (D3DRS_COLORWRITEENABLE1 = 0 for blended
-  draws).
-- Render scale (renderscale.cpp) swaps the world targets. RT1 must follow the scaled
-  size.
-- Shader model 2 cards: no MRT for ps_2_0 with oC1 on some drivers. Keep the phase-1
-  path as the fallback, chosen per device caps (NumSimultaneousRTs >= 2).
+Tests: `scripts\materials_offline_test.bat` now also builds
+`scripts\normalmaps_offline_part.cpp`: 27 more checks (names, BLP loading, generation,
+the patch on fxc-compiled ps_3_0 / ps_2_0 shaders, a wall drawn through the hook path
+writing the G-buffer, the pass putting the texture's bumps on a flat grey wall, the zero
+variant, Reset). All 38 pass, and `build.bat test` passes.
 
-### Size
-- Loader and load-time generation: about one session.
-- G-buffer patch and binding: one to two sessions.
-- Authoring real `_n` maps is art work outside the DLL. A batch generator (Python,
-  height from luma plus a hand-tuned strength per tileset) can seed the pack.
+### What to look for in a client
+- The log: `[normalmaps ...] installed: texture names on, game files on`, then the
+  3600-frame counts. "patched full" well above 0 means models and buildings are mapped;
+  if it stays 0 while "ps_2_0" climbs, the card runs the ps_2_0 shaders and only the
+  screen-space detail shows.
+- `[Materials] Debug = 4`: mapped surfaces show red/green slopes, unmapped ones stay
+  black. Toggling the box should change stone walls and tree bark (bumps that hold their
+  direction as the camera turns). Check terrain where layers blend (see above).
+- A few frames of hitching when entering a new area are the map generation (4 a frame);
+  GenPerFrame lower spreads it out.
+- Anything black, missing or flickering on models with the box on and fine with it off
+  is the shader patch: report the zone and the log counts.
+
+### Left for later
+- Terrain: its four-layer shaders need a patch that samples the layer maps itself.
+- Real `_n.blp` art: the loader is in; a pack (`patch-enUS-N`, an optional launcher
+  pack) and a batch generator are art work outside the DLL.
+- Point lights and the bounce light could read the same G-buffer normals.

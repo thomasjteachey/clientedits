@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "normalmaps",
+  "stage": "/tmp/normalmaps-pub/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "0855c50a716c2cd973c4097fac701e2c"
+  }
+}
