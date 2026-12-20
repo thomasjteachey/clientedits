@@ -165,8 +165,18 @@ static void SaveBmp(IDirect3DSurface9* src, UINT w, UINT h, const char* name)
     src->UnlockRect();
 }
 
+// A crash names where it happened (offset in the exe: look it up in the .map).
+static LONG WINAPI TestCrash(EXCEPTION_POINTERS* e)
+{
+    printf("\nCRASH 0x%08lX at %p (exe base %p)\n", e->ExceptionRecord->ExceptionCode,
+           e->ExceptionRecord->ExceptionAddress, (void*)GetModuleHandleA(NULL));
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int main(int argc, char** argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);      // a crash keeps every line printed before it
+    SetUnhandledExceptionFilter(TestCrash);
     bool lowQuality = argc > 1 && !strcmp(argv[1], "low");     // ShadowQuality 1: the fixed filter, no far map
     bool bench = argc > 1 && !strcmp(argv[1], "bench");        // GPU time of the passes at 2560x1440
     if (bench) { W = 2560; H = 1440; }
@@ -1109,6 +1119,46 @@ int main(int argc, char** argv)
         dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
         Check("out of the shadow scene after it", !Lighting_InShadowScene(), 0.0f);
         bb->Release();
+    }
+
+    {
+        printf("\nthe runtime rewrites the constant setter on Reset (12-20 see-through):\n");
+        void** vt = *(void***)dev;
+        DWORD old = 0;
+        VirtualProtect(&vt[kVtSetVSConstF], sizeof(void*), PAGE_EXECUTE_READWRITE, &old);
+        vt[kVtSetVSConstF] = (void*)g_realSetConstF;              // as d3d9's Reset leaves it
+        VirtualProtect(&vt[kVtSetVSConstF], sizeof(void*), old, &old);
+        bool cap = g_capturing, inPass = g_inPass;
+        g_capturing = true; g_inPass = false;
+        float before[4][4], up[4][4] = { { 0.5f, 0, 0, 0 }, { 0, 0.25f, 0, 0 }, { 0, 0, 0.125f, -0.1f }, { 0, 0, 0, 1 } };
+        memcpy(before, g_capRunF[2], sizeof(before));
+        dev->SetVertexShaderConstantF(2, &up[0][0], 4);
+        Check("(with the hook gone the tracker misses the upload)", memcmp(g_capRunF[2], up, sizeof(up)) != 0, 0.0f);
+        Check("the first draw's check takes the device's projection", SyncTrackedConsts(dev, 2, 4) &&
+              memcmp(g_capRunF[2], up, sizeof(up)) == 0, g_capRunF[2][0]);
+        Check("and the setter is hooked again", vt[kVtSetVSConstF] == (void*)&SetConstFHook, 0.0f);
+        up[0][0] = 0.75f;
+        dev->SetVertexShaderConstantF(2, &up[0][0], 4);
+        Check("uploads are tracked again", g_capRunF[2][0] == 0.75f, g_capRunF[2][0]);
+        // a slot another of our modules hooked over ours is left alone
+        void* chained = (void*)&SetConstIHook;
+        VirtualProtect(&vt[kVtSetVSConstF], sizeof(void*), PAGE_EXECUTE_READWRITE, &old);
+        vt[kVtSetVSConstF] = (void*)g_realSetConstF;
+        VirtualProtect(&vt[kVtSetVSConstF], sizeof(void*), old, &old);
+        RecheckDeviceHooks(dev, "test Reset");
+        Check("a Reset's check hooks it again", vt[kVtSetVSConstF] == (void*)&SetConstFHook, 0.0f);
+        void* realI = (void*)g_realSetConstI;
+        VirtualProtect(&vt[kVtSetVSConstB], sizeof(void*), PAGE_EXECUTE_READWRITE, &old);
+        void* savedB = vt[kVtSetVSConstB];
+        vt[kVtSetVSConstB] = chained;                              // stands in for another module's hook
+        VirtualProtect(&vt[kVtSetVSConstB], sizeof(void*), old, &old);
+        RecheckDeviceHooks(dev, "test chain");
+        Check("a chained hook of ours is not replaced", vt[kVtSetVSConstB] == chained && g_realSetConstI == realI, 0.0f);
+        VirtualProtect(&vt[kVtSetVSConstB], sizeof(void*), PAGE_EXECUTE_READWRITE, &old);
+        vt[kVtSetVSConstB] = savedB;
+        VirtualProtect(&vt[kVtSetVSConstB], sizeof(void*), old, &old);
+        dev->SetVertexShaderConstantF(2, &before[0][0], 4);
+        g_capturing = cap; g_inPass = inPass;
     }
 
     printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASS", g_failures, g_failures == 1 ? "" : "s");

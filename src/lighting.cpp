@@ -939,6 +939,8 @@ static void DropRecording()
 static void DrawTerrainNow(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
                            UINT numVerts, UINT start, UINT count);
 static bool OwnBegin(IDirect3DDevice9* dev, bool hold);
+static void RecheckDeviceHooks(IDirect3DDevice9* dev, const char* when);
+static bool SyncTrackedConsts(IDirect3DDevice9* d, UINT reg, UINT count);
 static void OwnEnd();
 static void DrawFarNow(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
                        UINT numVerts, UINT start, UINT count, BYTE layout);
@@ -1064,6 +1066,8 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
         return;
     // one projection per layout per frame: a draw with another (a special pass)
     // is left out rather than replayed with the wrong space
+    if (!g_capProjSeen[layout])
+        SyncTrackedConsts(d, kLayoutBase[layout], 4);  // the first draw: the device's projection, not a stale copy
     const float* proj = g_capRunF[kLayoutBase[layout]];
     if (!g_capProjSeen[layout]) {
         memcpy(g_capProj[layout], proj, sizeof(g_capProj[layout]));
@@ -1261,6 +1265,8 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
         d->GetRenderState(D3DRS_DESTBLEND, &dst);
         if (dst == D3DBLEND_ONE) { ++s.glow; return; }      // additive: light, not matter
     }
+    if (!s.seen)
+        SyncTrackedConsts(d, kLayoutBase[kLayoutT], 4);  // the cascade's first draw: the device's projection
     const float* proj = g_capRunF[kLayoutBase[kLayoutT]];
     if (!s.seen) {
         memcpy(s.upload, proj, sizeof(s.upload));
@@ -1784,6 +1790,7 @@ static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const R
 {
     FrameCheck_Present(d);
     HRESULT hr = g_realPresent(d, a, b, w, r);
+    RecheckDeviceHooks(d, "Present");
     g_plCount = 0;                     // point lights: a new frame's list
     g_spCur ^= 1;                      // spell lights: this frame's become the next pass's
     g_spN[g_spCur] = 0;
@@ -1795,7 +1802,7 @@ static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const R
         float dt = s_last.QuadPart ? (float)((double)(now.QuadPart - s_last.QuadPart) / (double)freq.QuadPart) : 0.0f;
         s_last = now;
         float cam[3] = { 0, 0, 0 };
-        if (Finite(kCameraPos, 3)) memcpy(cam, kCameraPos, 12);
+        if (Readable(kCameraPos, 12) && Finite(kCameraPos, 3)) memcpy(cam, kCameraPos, 12);   // (the offline test has no client)
         if (g_spOn && g_spOk) SpSmooth(g_sp[g_spCur ^ 1], g_spN[g_spCur ^ 1], dt, cam);
         else g_spSmN = 0;
     }
@@ -2032,27 +2039,101 @@ static bool HookSlot(void** vt, int i, void* hook, void** orig)
 
 // The device's methods the recording needs. Before the client creates any
 // shader (CreateDevice), so every one is classified.
+struct DevHook { int slot; void* hook; void** real; const char* name; };
+static const DevHook kDevHooks[] = {
+    { kVtPresent,         (void*)&PresentHook,   (void**)&g_realPresent,   "Present" },
+    { kVtSetDepthStencil, (void*)&SetDSHook,     (void**)&g_realSetDS,     "SetDepthStencilSurface" },
+    { kVtDrawPrimitive,   (void*)&DrawPrimHook,  (void**)&g_realDrawPrim,  "DrawPrimitive" },
+    { kVtDrawIndexed,     (void*)&DrawIdxHook,   (void**)&g_realDrawIdx,   "DrawIndexedPrimitive" },
+    { kVtCreateVS,        (void*)&CreateVSHook,  (void**)&g_realCreateVS,  "CreateVertexShader" },
+    { kVtSetVS,           (void*)&SetVSHook,     (void**)&g_realSetVS,     "SetVertexShader" },
+    { kVtSetVSConstF,     (void*)&SetConstFHook, (void**)&g_realSetConstF, "SetVertexShaderConstantF" },
+    { kVtSetVSConstI,     (void*)&SetConstIHook, (void**)&g_realSetConstI, "SetVertexShaderConstantI" },
+    { kVtSetVSConstB,     (void*)&SetConstBHook, (void**)&g_realSetConstB, "SetVertexShaderConstantB" },
+    { kVtSetRenderTarget, (void*)&SetRTHook,     (void**)&g_realSetRT,     "SetRenderTarget" },
+    { kVtSetViewport,     (void*)&SetVPHook,     (void**)&g_realSetVP,     "SetViewport" },
+    { kVtSetRenderState,  (void*)&SetRSHook,     (void**)&g_realSetRS,     "SetRenderState" },
+    { kVtSetPixelShader,  (void*)&SetPSHook,     (void**)&g_realSetPS,     "SetPixelShader" },
+    { kVtGetDepthStencil, (void*)&GetDSHook,     (void**)&g_realGetDS,     "GetDepthStencilSurface" },
+    { kVtGetRenderTarget, (void*)&GetRTHook,     (void**)&g_realGetRT,     "GetRenderTarget" },
+};
+
 static void HookShadowDevice(IDirect3DDevice9* dev)
 {
     void** vt = *(void***)dev;
-    g_smHooked =
-        HookSlot(vt, kVtPresent, (void*)&PresentHook, (void**)&g_realPresent) &&
-        HookSlot(vt, kVtSetDepthStencil, (void*)&SetDSHook, (void**)&g_realSetDS) &&
-        HookSlot(vt, kVtDrawPrimitive, (void*)&DrawPrimHook, (void**)&g_realDrawPrim) &&
-        HookSlot(vt, kVtDrawIndexed, (void*)&DrawIdxHook, (void**)&g_realDrawIdx) &&
-        HookSlot(vt, kVtCreateVS, (void*)&CreateVSHook, (void**)&g_realCreateVS) &&
-        HookSlot(vt, kVtSetVS, (void*)&SetVSHook, (void**)&g_realSetVS) &&
-        HookSlot(vt, kVtSetVSConstF, (void*)&SetConstFHook, (void**)&g_realSetConstF) &&
-        HookSlot(vt, kVtSetVSConstI, (void*)&SetConstIHook, (void**)&g_realSetConstI) &&
-        HookSlot(vt, kVtSetVSConstB, (void*)&SetConstBHook, (void**)&g_realSetConstB) &&
-        HookSlot(vt, kVtSetRenderTarget, (void*)&SetRTHook, (void**)&g_realSetRT) &&
-        HookSlot(vt, kVtSetViewport, (void*)&SetVPHook, (void**)&g_realSetVP) &&
-        HookSlot(vt, kVtSetRenderState, (void*)&SetRSHook, (void**)&g_realSetRS) &&
-        HookSlot(vt, kVtSetPixelShader, (void*)&SetPSHook, (void**)&g_realSetPS) &&
-        HookSlot(vt, kVtGetDepthStencil, (void*)&GetDSHook, (void**)&g_realGetDS) &&
-        HookSlot(vt, kVtGetRenderTarget, (void*)&GetRTHook, (void**)&g_realGetRT);
+    g_smHooked = true;
+    for (size_t i = 0; i < sizeof(kDevHooks) / sizeof(kDevHooks[0]) && g_smHooked; ++i)
+        g_smHooked = HookSlot(vt, kDevHooks[i].slot, kDevHooks[i].hook, kDevHooks[i].real);
     if (!g_smHooked)
         Log("could not hook the device for the shadow map: the client's own shadows stay");
+}
+
+// Is p inside the module that holds `in` (its image)?
+static bool InModuleOf(const void* p, const void* in)
+{
+    HMODULE m = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)in, &m) || !m)
+        return false;
+    const BYTE* b = (const BYTE*)m;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(b + ((const IMAGE_DOS_HEADER*)b)->e_lfanew);
+    return (const BYTE*)p >= b && (const BYTE*)p < b + nt->OptionalHeader.SizeOfImage;
+}
+
+// D3D9 rewrites some of the device's methods in its table on Reset (seen: the
+// vertex shader constant setter, 12-20): our hook there is gone, the recording
+// stops seeing the game's constants and every shadow draw is refused (the
+// see-through world after changing a Video setting). Put back any of ours that
+// the runtime itself replaced: only a slot that now points into the same
+// module as the function we chain to (d3d9.dll). Anything else there (another
+// of our modules, an overlay) chains over ours and is left alone: hooking over
+// it would call ourselves in a loop.
+static void RecheckDeviceHooks(IDirect3DDevice9* dev, const char* when)
+{
+    if (!dev || !g_smHooked) return;
+    void** vt = *(void***)dev;
+    for (size_t i = 0; i < sizeof(kDevHooks) / sizeof(kDevHooks[0]); ++i) {
+        const DevHook& h = kDevHooks[i];
+        void* now = vt[h.slot];
+        void* was = *h.real;
+        if (now == h.hook || !was) continue;
+        // the runtime's own function back in the slot, or another of the runtime's
+        // (when we chain straight to the runtime, not to another hook of this DLL)
+        bool runtime = now == was || (InModuleOf(now, was) && !InModuleOf(was, (const void*)&InModuleOf));
+        if (!runtime) continue;
+        if (HookSlot(vt, h.slot, h.hook, h.real))
+            Log("%s: the device's %s (slot %d) no longer went through us (the runtime put %p there, we chained to "
+                "%p): hooked again", when, h.name, h.slot, now, was);
+        else {
+            Log("%s: could not hook %s (slot %d) again: shadow map off", when, h.name, h.slot);
+            g_smHooked = false;
+            return;
+        }
+    }
+}
+
+// The device's constants against the ones we tracked: a difference means an
+// upload got past our hooks. The device wins: the tracked copy and the
+// recording take its values, and the hooks are checked again. Returns true
+// when they had differed.
+static bool SyncTrackedConsts(IDirect3DDevice9* d, UINT reg, UINT count)
+{
+    float dev4[8][4];
+    if (count > 8 || reg + count > 256 || FAILED(d->GetVertexShaderConstantF(reg, &dev4[0][0], count)))
+        return false;
+    if (memcmp(dev4, g_capRunF[reg], count * 16) == 0)
+        return false;
+    static DWORD s_said = 0;
+    if (s_said < 8) {
+        ++s_said;
+        Log("tracked c%u..c%u differed from the device's (tracked %.5f %.5f %.5f %.5f, device %.5f %.5f %.5f %.5f): "
+            "taking the device's", reg, reg + count - 1, g_capRunF[reg][0], g_capRunF[reg][1], g_capRunF[reg][2],
+            g_capRunF[reg][3], dev4[0][0], dev4[0][1], dev4[0][2], dev4[0][3]);
+    }
+    memcpy(g_capRunF[reg], dev4, count * 16);
+    if (g_capturing) CapConst(kRecF, reg, dev4, count, 16);
+    RecheckDeviceHooks(d, "constants check");
+    return true;
 }
 
 // --- the light: cascades fitted to the view, snapped to the texel grid
@@ -2712,6 +2793,7 @@ static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS*
 {
     IDirect3DSurface9* before = g_ownDepth ? g_depthSurf : NULL;   // its address, for gx's saved copy
     HRESULT hr = ResetInner(dev, pp);
+    RecheckDeviceHooks(dev, "Reset");              // the runtime rewrites some of its methods on Reset
     if (SUCCEEDED(hr) && before && before != g_depthSurf) {
         g_deadDepth = before;
         g_saidDeadDepth = false;
