@@ -239,11 +239,18 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float glint = magma > 0.5 ? pow(saturate(dot(n, H)), 60) * 0.25 : pow(saturate(dot(n, H)), 450) * 2.2;
     col += glint * cSun.w * cSunCol.rgb;
 
-    // foam along the shore, broken up by the noise, lit by the zone's light
-    float shore = 1 - saturate(vert / (ocean > 0.5 ? 1.1 : 0.7));
-    float foam = saturate((shore * (0.55 + 0.9 * wf.b) - 0.55) * 3.0) * (1 - magma) * 0.75;
-    float3 light = saturate(cAmb.rgb + cSunCol.rgb * 0.7);
-    col = lerp(col, light * 0.95, foam);
+    // foam along the shore: a thin wash line hugging the edge that creeps in
+    // and out, broken up by two noise layers drifting across each other (one
+    // layer with a hard threshold made leopard spots), lit by the zone's light
+    // (the sun only as far as it is up), faded with distance
+    float4 wg = tex2D(sWave, wp.xy * 0.19 + t * float2(-0.017, 0.023));
+    float nz = wf.b * 0.55 + wg.b * 0.45;
+    float wash = 0.75 + 0.25 * sin(t * 0.8 + wg.b * 6.2832);
+    float shore = 1 - saturate(vert / ((ocean > 0.5 ? 0.8 : 0.4) * wash));
+    float foam = smoothstep(0.35, 0.9, shore * (0.45 + 0.75 * nz)) * (1 - magma)
+               * 0.5 * saturate(1.3 - dist / 90.0);
+    float3 light = saturate(cAmb.rgb + cSunCol.rgb * 0.6 * cSun.w);
+    col = lerp(col, light * 0.8, foam);
     // ripple crests catch the light; the churn right behind a swimmer is white
     col += light * saturate(rip.z) * 0.22;
     col = lerp(col, light * 0.95, rip.w * (0.35 + 0.5 * wf.b));
