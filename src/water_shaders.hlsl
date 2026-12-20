@@ -85,6 +85,11 @@ float  Opaque(float2 px) { return tex2Dlod(sOpaque, float4(px * cSize.zw, 0, 0))
 
 float Luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
+// The wave layers' turns in world xy (23, -61 and 104 degrees)
+float2 WaveA(float2 p) { return float2(dot(p, float2( 0.9205,  0.3907)), dot(p, float2(-0.3907,  0.9205))); }
+float2 WaveB(float2 p) { return float2(dot(p, float2( 0.4848, -0.8746)), dot(p, float2( 0.8746,  0.4848))); }
+float2 WaveC(float2 p) { return float2(dot(p, float2(-0.2419,  0.9703)), dot(p, float2(-0.9703, -0.2419))); }
+
 // The sky's colour for reflections that leave the screen: the sky pixels along
 // the top of the view; none there (looking down), the light's colours.
 float3 SkyColour(float3 stock)
@@ -172,14 +177,20 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float vert  = skyBehind ? 1000.0 : max(dot(upV, pW - pO), 0.0);         // straight down
     float dist = pW.z;
 
-    // waves: two layers of the slope texture drifting apart, in world xy
+    // waves: three layers of the slope texture drifting apart, in world xy,
+    // each turned its own way and at lengths that never line up, so their sum
+    // does not repeat (one direction for all made the texture's tile a grid of
+    // sparkles); a very broad layer makes some stretches rougher than others
     float3 wp = float3(dot(cV2W[0], float4(pW, 1)), dot(cV2W[1], float4(pW, 1)), dot(cV2W[2], float4(pW, 1)));
     float t = cSunCol.w;
-    float4 wa = tex2D(sWave, wp.xy * (1.0 / 14.0) + t * float2(0.020, 0.012));
-    float4 wb = tex2D(sWave, wp.xy * (1.0 / 5.3) + t * float2(-0.031, 0.024));
+    float4 wa = tex2D(sWave, WaveA(wp.xy) * (1.0 / 14.0) + t * float2(0.020, 0.012));
+    float4 wb = tex2D(sWave, WaveB(wp.xy) * (1.0 / 5.3) + t * float2(-0.031, 0.024));
+    float4 wc = tex2D(sWave, WaveC(wp.xy) * (1.0 / 41.0) + t * float2(0.007, -0.009));
+    float4 wm = tex2D(sWave, wp.xy * (1.0 / 211.0) + t * float2(0.0011, 0.0007));
     float4 wf = tex2D(sWave, wp.xy * 0.45 + t * float2(0.045, 0.028));
+    float rough = 0.45 + 1.1 * wm.b;
     float amp = cOpt.y * (ocean > 0.5 ? 1.25 : magma > 0.5 ? 0.25 : 0.9) * saturate(1.4 - dist / 350.0);
-    float2 slope = ((wa.xy * 2 - 1) * 0.6 + (wb.xy * 2 - 1) * 0.4) * amp;
+    float2 slope = ((wa.xy * 2 - 1) * 0.45 * rough + (wb.xy * 2 - 1) * 0.32 * rough + (wc.xy * 2 - 1) * 0.4) * amp;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
         rip = Ripples(float3(dot(cV2W[0].xyz, pW), dot(cV2W[1].xyz, pW), dot(cV2W[2].xyz, pW)));
@@ -236,7 +247,8 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
 
     // the sun's glint
     float3 H = normalize(cSun.xyz + V);
-    float glint = magma > 0.5 ? pow(saturate(dot(n, H)), 60) * 0.25 : pow(saturate(dot(n, H)), 450) * 2.2;
+    float glint = magma > 0.5 ? pow(saturate(dot(n, H)), 60) * 0.25
+                              : pow(saturate(dot(n, H)), 450) * 2.2 * saturate(rough * 0.9);
     col += glint * cSun.w * cSunCol.rgb;
 
     // foam along the shore: a thin wash line hugging the edge that creeps in
@@ -296,8 +308,8 @@ float4 PS_Under(float2 vpos : VPOS) : COLOR
         float3 rel = float3(dot(cV2W[0].xyz, p), dot(cV2W[1].xyz, p), dot(cV2W[2].xyz, p));
         float3 wp = rel + cam;
         float3 dir = rel / max(dist, 0.001);
-        float4 wa = tex2D(sWave, wp.xy * (1.0 / 9.0) + t * float2(0.028, 0.017));
-        float4 wb = tex2D(sWave, wp.xy * (1.0 / 3.7) + t * float2(-0.043, 0.033));
+        float4 wa = tex2D(sWave, WaveA(wp.xy) * (1.0 / 9.0) + t * float2(0.028, 0.017));
+        float4 wb = tex2D(sWave, WaveB(wp.xy) * (1.0 / 3.7) + t * float2(-0.043, 0.033));
         float2 slope = ((wa.xy * 2 - 1) * 0.6 + (wb.xy * 2 - 1) * 0.4) * cOpt.y * saturate(1.4 - dist / 120.0);
         float3 n = normalize(float3(-slope * 1.3, 1));
         float window = smoothstep(0.56, 0.74, dot(dir, n));     // the critical angle: cos 48.6 deg = 0.66

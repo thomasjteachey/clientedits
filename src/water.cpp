@@ -381,24 +381,28 @@ static bool MakeTarget(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt, DWO
 
 // The wave texture: a tiling height field (sines on whole-number wave vectors,
 // so it wraps), stored as its slope (xy, 0.5 = flat) and a tiling foam noise
-// (b), every mip level filled here.
+// (b), every mip level filled here. Many waves over a wide band of lengths and
+// every direction, so one tile holds no few standout crests: a 128 tile of 14
+// broad waves put the same handful of sun sparkles in every tile, a grid seen
+// from above.
 static bool MakeWaves(IDirect3DDevice9* dev)
 {
-    const int N = 128, levels = 8;
+    const int N = 256, levels = 9, NW = 36, NF = 12;
     if (FAILED(dev->CreateTexture(N, N, levels, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_waveTex, NULL)))
         return false;
     struct Wave { float kx, ky, amp, ph; };
-    Wave w[14], f[10];
+    Wave w[NW], f[NF];
     unsigned seed = 12345u;
     auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.0f / 16777216.0f); };
-    for (int i = 0; i < 14; ++i) {
-        int kx = (int)(rnd() * 9) - 4, ky = (int)(rnd() * 9) - 4;
-        if (!kx && !ky) kx = 1 + i % 3;
+    for (int i = 0; i < NW; ++i) {
+        float a = rnd() * 6.2831853f, km = 1.5f * powf(9.0f, rnd());     // 1.5 .. 13.5 waves per tile
+        int kx = (int)floorf(km * cosf(a) + 0.5f), ky = (int)floorf(km * sinf(a) + 0.5f);
+        if (!kx && !ky) kx = 2;
         float k = sqrtf((float)(kx * kx + ky * ky));
         Wave v = { (float)kx, (float)ky, 1.0f / (k * k + 0.5f), rnd() * 6.2831853f };
         w[i] = v;
     }
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < NF; ++i) {
         int kx = (int)(rnd() * 17) - 8, ky = (int)(rnd() * 17) - 8;
         if (!kx && !ky) ky = 3;
         Wave v = { (float)kx, (float)ky, 1.0f, rnd() * 6.2831853f };
@@ -408,22 +412,26 @@ static bool MakeWaves(IDirect3DDevice9* dev)
     if (!sx) { RELEASE(g_waveTex); return false; }
     float* sy = sx + N * N;
     float* fo = sy + N * N;
-    float maxS = 1e-6f, fLo = 1e9f, fHi = -1e9f;
+    float maxS = 1e-6f, sumS = 0, fLo = 1e9f, fHi = -1e9f;
     for (int y = 0; y < N; ++y)
         for (int x = 0; x < N; ++x) {
             float u = 6.2831853f * x / N, v = 6.2831853f * y / N;
             float ax = 0, ay = 0, fv = 0;
-            for (int i = 0; i < 14; ++i) {
+            for (int i = 0; i < NW; ++i) {
                 float c = cosf(w[i].kx * u + w[i].ky * v + w[i].ph) * w[i].amp;
                 ax += c * w[i].kx;                     // d/du of amp * sin(...)
                 ay += c * w[i].ky;
             }
-            for (int i = 0; i < 10; ++i)
+            for (int i = 0; i < NF; ++i)
                 fv += sinf(f[i].kx * u + f[i].ky * v + f[i].ph);
             sx[y * N + x] = ax; sy[y * N + x] = ay; fo[y * N + x] = fv;
             maxS = fmaxf(maxS, fmaxf(fabsf(ax), fabsf(ay)));
+            sumS += ax * ax + ay * ay;
             fLo = fminf(fLo, fv); fHi = fmaxf(fHi, fv);
         }
+    // scale to about three times the typical slope (the rare peak clamps), so
+    // more waves do not make the surface flatter
+    maxS = fminf(maxS, 3.0f * sqrtf(sumS / (2.0f * N * N)));
     for (int lv = 0; lv < levels; ++lv) {
         int n = N >> lv, step = 1 << lv;
         D3DLOCKED_RECT lr;
