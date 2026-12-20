@@ -19,7 +19,7 @@
 //      in the colour of the player's reaction to that unit (CGUnit_C::
 //      GetReaction, the test the client's own colours use: hostile red,
 //      unfriendly orange, neutral yellow, friendly green). The mouseover's
-//      line is thin and faint, the target's full width and strength.
+//      line is a little thinner and softer, the target's full width and strength.
 //   See docs/OUTLINE_RE.md.
 
 static const DWORD kSiteBatch      = 0x00823A83;   // call 0x8203B0: the scene's "Batch" element (type 0)
@@ -58,8 +58,9 @@ static bool                    g_saidOutline = false;
 static bool                    g_reactOk = false;       // GetReaction and the active guid found
 // the line of each (rgb, strength), PS_Outline's c1 (target) and c2 (mouseover);
 // yellow until the reaction is known
-static const float             kStrength[2] = { 1.0f, 0.45f };
-static float                   g_look[2][4] = { { 1.0f, 0.85f, 0.1f, 1.0f }, { 1.0f, 0.85f, 0.1f, 0.45f } };
+static const float             kStrength[2] = { 1.0f, 0.75f };
+static const float             kHoverWidth = 0.75f;     // of the target line's
+static float                   g_look[2][4] = { { 1.0f, 0.85f, 0.1f, 1.0f }, { 1.0f, 0.85f, 0.1f, 0.75f } };
 
 static void* ModelRoot(void* m)
 {
@@ -282,7 +283,8 @@ static void OutlineComposite(IDirect3DDevice9* dev)
     dev->SetPixelShader(g_psOutline);
     float radius = d.Height / 540.0f;              // 2 px at 1080p
     if (radius < 1.0f) radius = 1.0f;
-    const float c[4] = { radius / d.Width, radius / d.Height, 0, 0 };
+    const float c[4] = { radius / d.Width, radius / d.Height, radius * kHoverWidth / d.Width,
+                         radius * kHoverWidth / d.Height };
     dev->SetPixelShaderConstantF(0, c, 1);
     dev->SetPixelShaderConstantF(1, &g_look[0][0], 2);
     Sampler(dev, 0, g_mask, true);

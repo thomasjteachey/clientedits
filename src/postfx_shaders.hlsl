@@ -302,9 +302,9 @@ float4 PS_Adapt(float2 uv : TEXCOORD0) : COLOR
 // ---------------------------------------------------------------- the outline
 // The mask (outline.inl) is white, red = 0 where the target shows, green = 0
 // where the mouseover unit does. A pixel outside one, near it, takes the line
-// in that unit's reaction colour (outline.inl): the target's out to cStep at
-// full strength, the mouseover's half as wide and fainter (cMouse.a).
-float4 cStep   : register(c0);   // the target line's width in uv
+// in that unit's reaction colour (outline.inl): the target's out to cStep.xy at
+// full strength, the mouseover's out to cStep.zw and fainter (cMouse.a).
+float4 cStep   : register(c0);   // xy: the target line's width in uv, zw: the mouseover's
 float4 cTarget : register(c1);   // rgb: the target's reaction colour, a: strength
 float4 cMouse  : register(c2);   // the same for the mouseover unit
 
@@ -316,12 +316,14 @@ float4 PS_Outline(float2 uv : TEXCOORD0) : COLOR
     };
     float2 here = 1 - tex2Dlod(Frame, float4(uv, 0, 0)).rg;
     float2 wide = 0, thin = 0;
+    float hover = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
         wide = max(wide, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.xy, 0, 0)).rg);
         thin = max(thin, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.xy * 0.5, 0, 0)).rg);
+        hover = max(hover, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.zw, 0, 0)).g);
     }
     float t = saturate(max(wide.r, thin.r) - here.r) * cTarget.a;
-    float m = saturate(thin.g - here.g) * cMouse.a;
+    float m = saturate(max(hover, thin.g) - here.g) * cMouse.a;
     return t >= m ? float4(cTarget.rgb, t) : float4(cMouse.rgb, m);
 }
 

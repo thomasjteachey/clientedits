@@ -609,7 +609,7 @@ int main()
         lineOf[cls] = after[80 * W + 99] - before[80 * W + 99];
         OutlineEndFrame();
         }
-        Check("the mouseover's line is fainter than the target's", lineOf[1] > 0.05f && lineOf[1] < lineOf[0] * 0.7f,
+        Check("the mouseover's line is fainter than the target's", lineOf[1] > 0.3f && lineOf[1] < lineOf[0] * 0.95f,
               lineOf[1]);
         dev->SetStreamSource(0, NULL, 0, 0); dev->SetIndices(NULL);
         vb->Release(); ib->Release();
