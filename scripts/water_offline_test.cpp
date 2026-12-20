@@ -52,7 +52,9 @@ static void Check(const char* what, bool ok, double v)
 
 // The camera: x right, y up, z forward (view); world z up, the camera at
 // world (0, 0, 3) looking along world +y, pitched down 12 degrees.
-static const float kNear = 0.5f, kFar = 500.0f, kPitch = 0.21f;
+static const float kNear = 0.5f, kFar = 500.0f;
+static float g_pitch = 0.21f, g_camZ = 3.0f;
+static float g_beach = 0.15f;                    // the floor's slope (a check may flatten the beach)     // a check may raise the camera (MakeCamera again)
 static float g_proj[16], g_view[16];
 
 static void MakeCamera()
@@ -62,8 +64,8 @@ static void MakeCamera()
     g_proj[0] = fx; g_proj[5] = fy;
     g_proj[10] = (kFar + kNear) / (kFar - kNear); g_proj[11] = 1.0f;
     g_proj[14] = -2.0f * kFar * kNear / (kFar - kNear);
-    // world -> view (row vectors: v = w * M), pitched down by kPitch about x
-    float c = cosf(kPitch), s = sinf(kPitch);
+    // world -> view (row vectors: v = w * M), pitched down by g_pitch about x
+    float c = cosf(g_pitch), s = sinf(g_pitch);
     memset(g_view, 0, sizeof(g_view));
     g_view[0] = 1;                                   // world x -> view x
     g_view[4 + 1] = s;  g_view[4 + 2] = c;           // world y -> forward, a little up in view
@@ -73,7 +75,7 @@ static void MakeCamera()
 
 static void WorldToView(const float w[3], float v[3])
 {
-    float r[3] = { w[0], w[1], w[2] - 3.0f };         // the camera at z = 3
+    float r[3] = { w[0], w[1], w[2] - g_camZ };         // the camera at z = 3
     for (int i = 0; i < 3; ++i) v[i] = r[0] * g_view[0 * 4 + i] + r[1] * g_view[1 * 4 + i] + r[2] * g_view[2 * 4 + i];
 }
 
@@ -106,7 +108,7 @@ static bool TestReadFrame(Frame& f)
         for (int i = 0; i < 3; ++i)
             f.v2w[j * 4 + i] = g_view[i * 4 + j];
     f.v2w[3] = f.v2w[7] = f.v2w[11] = 0;
-    f.v2w[12] = 0; f.v2w[13] = 0; f.v2w[14] = 3; f.v2w[15] = 1;
+    f.v2w[12] = 0; f.v2w[13] = 0; f.v2w[14] = g_camZ; f.v2w[15] = 1;
     f.farLimit = kFar * 0.98f;
     float sunW[3] = { 0.3f, 0.8f, 0.5f };            // ahead and up: a glint on the water
     float l = sqrtf(sunW[0] * sunW[0] + sunW[1] * sunW[1] + sunW[2] * sunW[2]);
@@ -166,8 +168,9 @@ static void DrawFloor(IDirect3DDevice9* dev)
     for (int i = 0; i < 68; ++i) {
         float y0 = 2.0f + i, y1 = y0 + 1.0f;
         DWORD col = (i & 1) ? D3DCOLOR_XRGB(150, 120, 80) : D3DCOLOR_XRGB(175, 145, 100);
-        Vtx v[4] = { Project(-60, y0, 1 - 0.15f * (y0 - 2), col), Project(60, y0, 1 - 0.15f * (y0 - 2), col),
-                     Project(-60, y1, 1 - 0.15f * (y1 - 2), col), Project(60, y1, 1 - 0.15f * (y1 - 2), col) };
+        float z0 = g_beach * (2 + 1 / 0.15f - y0), z1 = g_beach * (2 + 1 / 0.15f - y1);   // the shore stays at y = 8.67
+        Vtx v[4] = { Project(-60, y0, z0, col), Project(60, y0, z0, col),
+                     Project(-60, y1, z1, col), Project(60, y1, z1, col) };
         dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vtx));
     }
 }
@@ -300,7 +303,7 @@ int main()
     g_readLiquidShaders = TestReadLiquidShaders;
     g_getDevice = TestDevice;
     g_psOff = 0;                      // no CGxShader to search here
-    g_active = true; g_enabled = 1; g_reflections = 1; g_waves = 1.0f; g_debug = 0;
+    g_active = true; g_enabled = 1; g_reflections = 1; g_debug = 0;
     g_nextPoll = g_nextIni = GetTickCount() + 3600000;     // no ini polling
 
     HWND wnd = CreateWindowA("STATIC", "water test", WS_POPUP, 0, 0, W, H, NULL, NULL, NULL, NULL);
@@ -436,29 +439,34 @@ int main()
         for (UINT x = 40; x < W - 40; ++x) foamFar = fmax(foamFar, Ch(dbg[farRow * W + x], 2));
         Check("forever foam: a band along the shore (Debug 2 foam >= 0.3)", foamNear >= 0.3, foamNear);
         Check("forever foam: none out in the deep (Debug 2 foam max <= 0.02)", foamFar <= 0.02, foamFar);
-        // the waves die down toward the waterline: waves 2 against flat water
-        // hardly differ along the shore, but do further out
+        // the waves die down toward the waterline (Debug 3: blue = how much of
+        // the waves are left), and further out they move (the wave strength is
+        // the liquid's own, as in Forever: calm, but there)
         {
-            static DWORD flat[W * H], rough[W * H];
-            g_waves = 0.0f;
+            static DWORD calmV[W * H], t0[W * H], t1[W * H];
+            g_debug = 3;
             Frame_(dev, true, g_lakePs, lake, false);
-            Grab(dev, flat);
-            g_waves = 2.0f;
-            Frame_(dev, true, g_lakePs, lake, false);
-            Grab(dev, rough);
-            g_waves = 1.0f;
-            double atShore = 0, outer = 0;
+            Grab(dev, calmV);
+            g_debug = 0;
             int outRow = RowOf(12.0f);
+            double atShore = 0, outerCalm = 0;
             for (UINT x = 40; x < W - 40; ++x) {
-                for (int y = shoreRow - 3; y < shoreRow; ++y)
-                    atShore += Dist(flat[y * W + x], rough[y * W + x]) / 3;
-                outer += Dist(flat[outRow * W + x], rough[outRow * W + x]);
-            }
-            atShore /= W - 80; outer /= W - 80;
-            Check("forever shallows: the waves die down at the waterline (waves 2 vs flat, mean diff <= 0.02)",
-                  atShore <= 0.02, atShore);
-            Check("forever shallows: and are back further out (mean diff >= 3x the shore's)", outer >= atShore * 3,
-                  outer);
+                for (int y = shoreRow - 3; y < shoreRow; ++y) atShore += Ch(calmV[y * W + x], 2) / 3;
+                outerCalm += Ch(calmV[outRow * W + x], 2);
+            }
+            atShore /= W - 80; outerCalm /= W - 80;
+            Check("forever shallows: the waves die down at the waterline (Debug 3 calm <= 0.1)", atShore <= 0.1, atShore);
+            Check("forever shallows: and are back further out (Debug 3 calm >= 0.9)", outerCalm >= 0.9, outerCalm);
+            Frame_(dev, true, g_lakePs, lake, false);
+            Grab(dev, t0);
+            g_testNow += 1700;
+            Frame_(dev, true, g_lakePs, lake, false);
+            Grab(dev, t1);
+            double moved = 0;
+            for (UINT x = 40; x < W - 40; ++x) moved += Dist(t0[outRow * W + x], t1[outRow * W + x]);
+            moved /= W - 80;
+            Check("forever waves: calm but moving out in the lake (1.7 s apart, mean diff >= 0.002)", moved >= 0.002,
+                  moved);
         }
         g_testFog = true;
         Frame_(dev, true, g_lakePs, lake, false);
@@ -577,7 +585,7 @@ int main()
 
         // on screen: a still unit at (0, 12)
         memset(g_rip, 0, sizeof(g_rip)); memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
-        g_waves = 1.0f; g_wakes = 1;
+        g_wakes = 1;
         g_unitCount = 1;
         Frame_(dev, true, g_lakePs, lake, false);     // drops the first ripple
         g_testNow += 350;
@@ -627,6 +635,38 @@ int main()
               ds <= 0.002, ds);
         g_unitCount = 0; g_unitAt[1] = 12.0f;
         memset(g_rip, 0, sizeof(g_rip));
+
+        // a unit running along the waterline, 0.14 yd deep, seen from above as a
+        // player's camera does (the owner's pale column on the sand: a chain of
+        // white churn behind it, half shown by the water fading in): no trail
+        // where the water has not yet fully come in
+        {
+            g_pitch = 0.9f; g_camZ = 10.0f; MakeCamera();
+            g_beach = 0.03f;                                      // a flat beach: a wide thin edge
+            memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
+            g_unitCount = 1; g_unitAt[1] = 12.0f;                 // 0.1 yd deep
+            for (int i = 0; i <= 12; ++i) {
+                g_unitAt[0] = -8.0f + 0.7f * i;                   // 7 yd/s
+                Frame_(dev, true, g_lakePs, lake, false);
+                if (i < 12) g_testNow += 100;
+            }
+            Grab(dev, out);
+            g_unitCount = 0;
+            memset(g_rip, 0, sizeof(g_rip));
+            Frame_(dev, true, g_lakePs, lake, false);
+            Grab(dev, stock);
+            Vtx a0 = Project(-6.0f, 9.0f, 0, 0), a1 = Project(0.0f, 15.0f, 0, 0);
+            double trail = 0; int k = 0;
+            for (int y = (int)a1.y; y <= (int)a0.y; ++y)
+                for (int x = (int)a0.x; x <= (int)a1.x; ++x, ++k) trail += Dist(stock[y * W + x], out[y * W + x]);
+            trail /= k > 0 ? k : 1;
+            SaveBmp("runner_on", out); SaveBmp("runner_off", stock);
+            g_pitch = 0.21f; g_camZ = 3.0f; g_beach = 0.15f; MakeCamera();
+            Check("a runner along the waterline leaves no pale trail in the thin edge (mean diff <= 0.004)",
+                  trail <= 0.004, trail);
+            g_unitCount = 0; g_unitAt[0] = 0.0f; g_unitAt[1] = 12.0f;
+            memset(g_rip, 0, sizeof(g_rip));
+        }
 
         // shallows the client draws see-through (3.3.5 shore water: the beach
         // shows to y = 11, 0.35 yd deep, and the water fades in by y = 14):

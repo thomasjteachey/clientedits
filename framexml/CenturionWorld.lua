@@ -154,15 +154,12 @@ if ( HAS_WATER ) then
 		"look, with soft edges.\n\nOff gives the game's own water back.", water, -2, -6);
 	local reflections = Check("WaterReflections", "centurionWaterReflections", "Reflections",
 		"The water mirrors the sky, the shore and everything standing by it.", waterBox, 0, -2);
-	local waves = Slider("WaterWaves", "centurionWaterWaves", "Wave strength",
-		"How strongly waves ripple the surface, its reflections and what you see through it.",
-		0, 2, 0.05, reflections, 4, -18);
-	owners[waves] = waterBox;
+	-- No wave strength setting: each liquid's waves are its own, as in WoW Forever.
 	-- Reflections follow the water box like a slider does.
 	reflections.owner = waterBox;
 	if ( HAS_UNDERWATER ) then
 		local wakes = Check("Wakes", "centurionWakes", "Ripples and wakes",
-			"Swimmers and waders leave rings and wakes on the water.", waves, -4, -18);
+			"Swimmers and waders leave rings and wakes on the water.", reflections, 0, -2);
 		wakes.owner = waterBox;
 		Check("Underwater", "centurionUnderwater", "Underwater view",
 			"Under water: the surface seen from below, light playing on the floor and a haze that thickens "..
@@ -173,7 +170,7 @@ end
 -- Right column, below the water: weather (src/atmosphere.cpp)
 if ( HAS_WEATHER ) then
 	local weather = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
-	local below = _G["VideoOptionsCenturionWorldUnderwater"] or _G["VideoOptionsCenturionWorldWaterWaves"];
+	local below = _G["VideoOptionsCenturionWorldUnderwater"] or _G["VideoOptionsCenturionWorldWaterReflections"];
 	if ( below ) then
 		weather:SetPoint("TOP", below, "BOTTOM", 0, -14);
 		weather:SetPoint("LEFT", lights, "LEFT", 200, 0);
@@ -223,7 +220,6 @@ end
 if ( HAS_WATER ) then
 	DEFAULTS.centurionWater = "1";
 	DEFAULTS.centurionWaterReflections = "1";
-	DEFAULTS.centurionWaterWaves = "1.00";
 end
 if ( HAS_UNDERWATER ) then
 	DEFAULTS.centurionWakes = "1";

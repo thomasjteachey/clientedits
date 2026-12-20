@@ -66,9 +66,25 @@ and the foam; the second drives a per-chunk mask / depth lookup.
 `proceduralOceanDepthTex`. The float block holds the shader's per-liquid
 numbers. Water: 1, 0, 1, 1, 2.5, **90**, 1, 0.5, 0.5, 0.2, 0.7, 0.2, 0.1, 1,
 0.5, 2.5. Ocean differs at five places: 0.7, 1, 0.25 (slots 6-8) and 1, 2
-(slots 14-15). 90 is the specular power (3.3.5's own table has 300); the
-others map to normal strengths, foam and light scales, but which slot feeds
-which constant is not visible from the data alone. The colours and the
+(slots 14-15). 90 is the specular power (3.3.5's own table has 300).
+
+The 16 floats are the shader's cb1[36..39] (four registers, slot n = register
+36 + n / 4, component n % 4). The full water shader reads five of them:
+
+| Slot | Register | Use | Water | Ocean |
+|---|---|---|---|---|
+| 1 | cb1[36].y | foam strength (times the shore band) | 0 | 0 |
+| 11 | cb1[38].w | wave strength 1: the slope, before it is made a normal | 0.2 | 0.2 |
+| 9 | cb1[38].y | wave strength 2: that normal's xy, before the second normalise | 0.2 | 0.2 |
+| 14 | cb1[39].z | diffuse sun on the water colour | 0.5 | 1 |
+| 15 | cb1[39].w | specular (highlight + sheen) | 2.5 | 2 |
+
+So the wave strength is per liquid type and is the same for lakes and the
+sea; there is no player setting for it (the menu has Liquid Detail and PBR
+Liquid Detail, which pick shader variants, and `rippleDetail` for the ripple
+simulation). The classic Water and Ocean types have no shore foam at all
+(slot 1 = 0); only the newer PBR liquid types set it. (WMO Ocean's slot 1 is
+180 and Slow / Fast Ocean have power 0, so not every row is meaningful.) The colours and the
 shallow / deep opacities come from the light (as in 3.3.5's LightIntBand /
 LightParams: river 0.5 -> 1.0, ocean 0.75 -> 1.0 on most lights).
 
@@ -129,8 +145,8 @@ plus 0.2 grey, plus the highlight.
 
 | | Forever (2977223) | Ours before (client-tweaks <= 1.00129) | Ours now |
 |---|---|---|---|
-| Waves | one 2-layer bump map, 4 samples; fine near, coarse far (`0.2 + d/1000`); squashed by a double normalise | procedural slope texture, 3 turned layers + a 211 yd roughness layer, summed | same texture and layers, arranged as Forever's fine / coarse pairs with its distance blend and the squash |
-| Fresnel | `(1 - N.V)^2`, used as `0.1 + 0.5 fr` | Schlick `0.02 + 0.98 (1 - N.V)^5`, up to 0.8 / 0.9 | Forever's (from a half-strength normal, kept from the camo fix) |
+| Waves | one 2-layer bump map, 4 samples; fine near (x 1.4), coarse far (x 2) (`0.2 + d/1000`); strength from the liquid's data: x 0.2, normalise, xy x 0.2, normalise (Water and Ocean alike) | procedural slope texture, 3 turned layers + a 211 yd roughness layer, summed; a player "Wave strength" slider, ocean 1.25 / lake 0.9 | same texture and layers as Forever's fine / coarse pairs (x 2 for a texture about half as steep as its bump pair: an estimate, its bump map is not in the root's name table); Forever's 0.2 / 0.2 chain for lakes and the sea; no slider (the CVar is still registered so an old options page does not error, and ignored) |
+| Fresnel | `(1 - N.V)^2`, used as `0.1 + 0.5 fr` | Schlick `0.02 + 0.98 (1 - N.V)^5`, up to 0.8 / 0.9 | Forever's, from the surface normal (the half-strength copy for the camo fix went with the slider: the waves are calm now) |
 | Reflection | 1-tap SSR at 128 yd, <= 60 deg from level, else sky colour; then 60 % water colour | 22-step SSR march, else the sky along the top of the screen; mirror-like | our march kept; Forever's angle limit and the 60 % lean to the water colour |
 | Depth colour | depth texture -> shallow / deep colour and opacity (light data), lit by ambient + sun | `1 - exp(-thickness x 0.09 / 0.2)` -> shallow / deep colour, unlit, lerped over a tinted refraction | vertical depth -> shallow / deep colour at the light's opacity (0.5 / 0.75 -> 1); not multiplied by ambient + sun (below) |
 | Refraction | screen push `0.1 k N.xy`, k from relative depth; dropped if in front | `slope x 45 px`, scaled by depth/1.5 and distance | Forever's |
@@ -157,7 +173,7 @@ plus 0.2 grey, plus the highlight.
   the water went near black. The sun's diffuse term on the colour is kept.
 - **The second light on the reflection** and the vertex colour: 3.3.5 has
   no such inputs for us.
-- **Forever's exact strengths** (normal, diffuse, specular, foam scale): the
-  float block's slot -> constant mapping is not visible; ours are chosen to
-  match the 3.3.5 look (diffuse 0.2, specular 1, foam 0.5 / 1.0 from the
-  Water / Ocean difference in slot 7).
+- **Forever's diffuse, specular and foam strengths** (slots 14, 15, 1 above:
+  0.5 / 1, 2.5 / 2, no foam): ours stay at diffuse 0.2, specular 1, foam
+  0.5 lake / 1.0 ocean, chosen for the 3.3.5 look before the slot mapping was
+  known. The wave strengths (slots 11 and 9) are ported.

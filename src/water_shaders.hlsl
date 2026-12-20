@@ -161,8 +161,8 @@ float4 Ripples(float3 rel)
 
 // The water, after WoW Forever's own liquid shader (docs/FOREVER_WATER.md):
 //   normals    a fine pair of wave layers near the camera, a coarse pair far
-//              out (fine weight 1 - min(0.2 + d / 1000, 1)), squashed so big
-//              slopes level off;
+//              out (fine weight 1 - min(0.2 + d / 1000, 1)), at the liquid's
+//              own strength (Forever's LiquidType data: 0.2, then 0.2);
 //   fresnel    fr = (1 - N.V)^2 drives everything below;
 //   colour     the zone's shallow -> deep colour (and the light's shallow ->
 //              deep opacity, 0.5 -> 1 river, 0.75 -> 1 ocean) laid over the
@@ -215,10 +215,20 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float4 wc = tex2D(sWave, WaveC(wp.xy) * (1.0 / 41.0) + t * float2(0.007, -0.009));
     float4 wm = tex2D(sWave, wp.xy * (1.0 / 211.0) + t * float2(0.0011, 0.0007));
     float rough = 0.8 + 0.4 * wm.b;
-    float amp = cOpt.y * (ocean > 0.5 ? 1.25 : magma > 0.5 ? 0.25 : 0.9) * saturate(1.4 - dist / 350.0);
     float2 fine   = ((wb.xy * 2 - 1) * 0.6 + (wa.xy * 2 - 1) * 0.4) * rough;
     float2 coarse = (wa.xy * 2 - 1) * 0.5 + (wc.xy * 2 - 1) * 0.5;
-    float2 slope = lerp(fine * 0.7, coarse, min(0.2 + dist * 0.001, 1.0)) * amp;
+    // Forever weights its fine pair 1.4 and its coarse pair 2 (ours: 0.7 and 1
+    // of a texture about half as steep as its bump pair, hence the 2)
+    float2 slope = lerp(fine * 0.7, coarse, min(0.2 + dist * 0.001, 1.0)) * 2.0;
+    // the wave strength is the liquid's own data, as in Forever: LiquidType
+    // floats 11 and 9 (shader cb1[38].w then .y), 0.2 and 0.2 for Water and
+    // Ocean alike: the slope scaled, made a normal, its xy scaled again. No
+    // player setting. Magma and slime keep our gentle swell.
+    if (magma > 0.5) {
+        slope *= 0.25;
+    } else {
+        slope = normalize(float3(slope * 0.2, 1)).xy * 0.2;
+    }
     // the waves die down in the shallows (Forever's 2977220 bends its normal
     // back to flat there): gone at the waterline, full height once the view
     // has gone (1 + fr0) yd through the water, more of it looking down
@@ -232,7 +242,11 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     slope *= calm;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
-        rip = Ripples(rel) * calm * smoothstep(0.05, 0.5, vert);   // wakes die in the shallows, not up the beach
+        // rings and churn only where the water has fully come in: in the thin
+        // edge, where our water is still half see-through, a runner's chain of
+        // white churn showed as a pale column on the sand
+        rip = Ripples(rel) * calm * smoothstep(0.05, 0.5, vert)
+            * smoothstep(0.6, 1.0, smoothstep(0.0, 1.2 * (0.2 + 0.5 * fr0), dz) * shore);
     slope += rip.xy;
     slope = normalize(float3(slope, 1)).xy;                                  // big slopes level off
     float3 nw = normalize(float3(-slope, 1));
@@ -240,11 +254,8 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float3 V = normalize(-pW);
     if (dot(n, V) < 0.02) n = normalize(n + V * (0.02 - dot(n, V)));   // never face away
 
-    // Forever's fresnel term (1 - N.V)^2, from a gentler copy of the waves:
-    // the full slopes swing it into big dark / light patches
-    float3 nwF = normalize(float3(-slope * 0.5, 1));
-    float3 nF = normalize(float3(dot(cW2V[0].xyz, nwF), dot(cW2V[1].xyz, nwF), dot(cW2V[2].xyz, nwF)));
-    float fr = 1 - saturate(dot(nF, V));
+    // Forever's fresnel term (1 - N.V)^2, from the surface's own normal
+    float fr = 1 - saturate(dot(n, V));
     fr *= fr;
 
     // the water's own colour: the zone's shallow colour turning to its deep

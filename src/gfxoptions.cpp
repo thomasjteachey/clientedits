@@ -69,6 +69,8 @@ static Option g_opts[] = {
     // the Centurion World page (framexml/CenturionWorld.lua): water.cpp
     { "centurionWater",            "Water",  "Enabled",          "1",   0, 0 },
     { "centurionWaterReflections", "Water",  "Reflections",      "1",   0, 0 },
+    // no longer read (the wave strength is the liquid's own, as in Forever); kept so
+    // an older options page that still sets it does not raise an error
     { "centurionWaterWaves",       "Water",  "Waves",            "1.0", 0.0f, 2.0f },
     { "centurionWakes",            "Water",  "Wakes",            "1",   0, 0 },
     { "centurionUnderwater",       "Water",  "Underwater",       "1",   0, 0 },

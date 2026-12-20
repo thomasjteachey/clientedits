@@ -44,9 +44,10 @@
 //   Runs while the master centurionGraphics (lighting.cpp's CVar, polled every
 //   250 ms; [Lighting] Enabled before it exists) AND [Water] Enabled are on
 //   (under water: [Water] Underwater instead).
-//   [Water] Enabled / Reflections / Waves come from the Centurion World page
-//   (gfxoptions.cpp writes the CVars centurionWater, centurionWaterReflections,
-//   centurionWaterWaves to them); re-read when the ini changes. Off = stock water,
+//   [Water] Enabled / Reflections come from the Centurion World page
+//   (gfxoptions.cpp writes the CVars centurionWater, centurionWaterReflections
+//   to them); re-read when the ini changes. The wave strength is the liquid's
+//   own (Forever's LiquidType data), not a setting: [Water] Waves is ignored. Off = stock water,
 //   and our targets are released. [Water] Hooks = 0 leaves the call site alone.
 //   [Water] Debug = 1 shows the class mask, 2 thickness / depth / foam,
 //   3 the client's own coverage / our shore fade / calm.
@@ -148,7 +149,6 @@ static int   g_hooks       = 1;
 static int   g_master      = 0;        // [Lighting] Enabled until the CVar is there
 static int   g_enabled     = 1;        // [Water] Enabled (centurionWater)
 static int   g_reflections = 1;
-static float g_waves       = 1.0f;
 static float g_fadeStart   = 0.3f;     // of the far clip: our water fades back to the client's
 static float g_fadeEnd     = 0.6f;
 static int   g_debug       = 0;
@@ -312,7 +312,6 @@ static void ReadSettings()
 {
     g_enabled     = GetPrivateProfileIntA("Water", "Enabled", 1, g_ini) != 0;
     g_reflections = GetPrivateProfileIntA("Water", "Reflections", 1, g_ini) != 0;
-    g_waves       = IniFloat("Waves", 1.0f, 0.0f, 2.0f);
     g_fadeStart   = IniFloat("FadeStart", 0.3f, 0.05f, 1.0f);
     g_fadeEnd     = IniFloat("FadeEnd", 0.6f, 0.06f, 1.0f);
     if (g_fadeEnd <= g_fadeStart) g_fadeEnd = g_fadeStart + 0.01f;
@@ -1059,7 +1058,7 @@ static void Composite(IDirect3DDevice9* dev)
     c[10][0] = f.sunV[0]; c[10][1] = f.sunV[1]; c[10][2] = f.sunV[2]; c[10][3] = f.sunW;
     c[11][0] = f.sunCol[0]; c[11][1] = f.sunCol[1]; c[11][2] = f.sunCol[2];
     c[11][3] = (float)(g_clock() % 3600000u) / 1000.0f;
-    c[12][0] = g_reflections ? 1.0f : 0.0f; c[12][1] = g_waves;
+    c[12][0] = g_reflections ? 1.0f : 0.0f; c[12][1] = 1.0f;   // y: the under-water view's waves
     c[12][2] = f.farLimit * g_fadeStart; c[12][3] = f.farLimit * g_fadeEnd;
     c[13][0] = f.amb[0]; c[13][1] = f.amb[1]; c[13][2] = f.amb[2]; c[13][3] = (float)g_debug;
 
@@ -1141,8 +1140,8 @@ static void Poll()
             int was = g_enabled, wasUnder = g_underOn, wasWakes = g_wakes;
             ReadSettings();
             if (was != g_enabled || wasUnder != g_underOn || wasWakes != g_wakes || g_debug)
-                Log("ini: Enabled %d, Reflections %d, Waves %.2f, Underwater %d, Wakes %d, Debug %d", g_enabled,
-                    g_reflections, g_waves, g_underOn, g_wakes, g_debug);
+                Log("ini: Enabled %d, Reflections %d, Underwater %d, Wakes %d, Debug %d", g_enabled,
+                    g_reflections, g_underOn, g_wakes, g_debug);
             if (!g_enabled && !g_underOn) ReleaseFrameObjects();
         }
     }
@@ -1271,7 +1270,7 @@ void Water_Install()
         Log("the under-water liquid call 0x%08X was not patched: stock under water", kSiteUnder);
     g_unitsOk = Sig(kEnumVisible, kEnumSig, sizeof(kEnumSig), "EnumVisibleObjects") &&
                 Sig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr");
-    Log("installed at 0x%08X and 0x%08X (master %s now %s; Enabled %d, Reflections %d, Waves %.2f, Underwater %d, "
-        "Wakes %d)", kSiteLiquid, kSiteUnder, kMasterCVar, g_active ? "on" : "off", g_enabled, g_reflections, g_waves,
+    Log("installed at 0x%08X and 0x%08X (master %s now %s; Enabled %d, Reflections %d, Underwater %d, "
+        "Wakes %d)", kSiteLiquid, kSiteUnder, kMasterCVar, g_active ? "on" : "off", g_enabled, g_reflections,
         g_underOn, g_wakes);
 }
