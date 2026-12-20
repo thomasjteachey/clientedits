@@ -28,7 +28,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Point lights | Part of the lighting model | Per pixel, from the game's M2/WMO lights, max 32, no shadows | LIVE |
 | Material shading, normal maps | PBR named only for water | Stock shaders | STALLED |
 | Water | New shader: movement, look, reflection ("PBR Liquid Detail") | Refraction, depth colour, SSR, foam, glint | LIVE (above water) |
-| Underwater view, wakes, ripples | Part of the water look (not confirmed) | Stock | MISSING |
+| Underwater view, wakes, ripples | Part of the water look (not confirmed) | Underwater view (surface from below, caustics, depth haze), ripples and wakes from units | LIVE |
 | Magma and slime | New liquid shading (not confirmed) | Stock look + soft edge and glint | LIVE, minimal |
 | Sky and clouds | New atmosphere | Stock | STALLED |
 | Height fog | Volumetric fog family | Exponential height fog | LIVE |

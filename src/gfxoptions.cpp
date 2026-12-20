@@ -65,6 +65,8 @@ static Option g_opts[] = {
     { "centurionWater",            "Water",  "Enabled",          "1",   0, 0 },
     { "centurionWaterReflections", "Water",  "Reflections",      "1",   0, 0 },
     { "centurionWaterWaves",       "Water",  "Waves",            "1.0", 0.0f, 2.0f },
+    { "centurionWakes",            "Water",  "Wakes",            "1",   0, 0 },
+    { "centurionUnderwater",       "Water",  "Underwater",       "1",   0, 0 },
 };
 static const int kOpts = sizeof(g_opts) / sizeof(g_opts[0]);
 

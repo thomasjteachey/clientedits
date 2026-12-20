@@ -22,7 +22,7 @@ The world orchestrator 0x4F8EA0 draws, in order (camera above water):
 `0x4F915B call 0x780620` returns `[0xCD8794]`; when it is non-zero the
 orchestrator takes the other branch (0x4F9190): far clip, `0x823CB0(1)`,
 **0x77F030 first, then 0x77F020 (0x4F91B0)**. That is the camera-under-water
-order; water.cpp leaves it stock.
+order; water.cpp re-points that call too (`UnderThunk`, under water below).
 
 0x77F020 is `jmp 0x790A80`:
 
@@ -129,7 +129,6 @@ the pass running again after it.
   (Debug = 1 shows red / green / blue).
 - Rivers: their flow comes from the client's texture (kept in the deep); our
   waves do not follow the flow direction.
-- The camera under water: stock (other path).
 - Fog: our water fades to the client's from 30 % of the far clip; if fogged
   zones show un-fogged water nearer than that, lower `[Water] FadeStart`.
 - Cost: one extra draw per liquid draw, two frame copies, one full-screen pass.
@@ -146,3 +145,30 @@ client-tweaks 1.00093 (stealth-glide mirror 1.00059) from a2b2d16, and patch-enU
 `Waves` 0..2 (centurionWaterWaves), `FadeStart` / `FadeEnd` (fractions of the
 far clip), `Debug` (1 class mask, 2 thickness / depth / foam), `Hooks` (0 =
 the call site left alone).
+
+## Under water (0x4F91B0)
+
+Same snapshot and class mask as above; `PS_Under` then covers the whole world
+viewport: the surface from below (Snell's window, cos 48.6 deg = 0.66, the dark
+of total reflection outside it), caustics on up-facing floor (normal from the
+depth's neighbours), a slight shimmer, and absorption toward the game's own fog
+colour (`0xD38B8C`, the water colour while under). A frame with no surface in
+view takes its snapshot after the pass. `[Water] Underwater / Caustics /
+UnderwaterFog`; independent of `Enabled`.
+
+## Ripples and wakes
+
+Once a frame: `ClntObjMgrEnumVisibleObjects` (0x4D4B30), for units within 60 yd
+the world query at `unit+0xB8`: `+0x7C & 0x20` = in liquid, `+0x80` = surface
+height. Read statically: `0x77F1E0` returns exactly those to the swim update
+`0x730D10`. A unit whose feet are 0.15..4 yd under the surface drops a ripple
+every 0.8 yd moved (1.6 s when still), 32 live ones for 2.5 s. The shader draws
+each only where the surface is within 0.8 yd of the height it was made at.
+
+## To check in a client (under water and wakes)
+
+- The log shows `first under-water frame:` on diving, with a sensible water colour.
+- Whether the surface from below is drawn at all with the liquid shaders (mask),
+  and the surface's look and the caustics' strength (`[Water] Caustics`).
+- Wakes from other players and NPCs, not only your own: the client may fill the
+  liquid fields of `unit+0xB8` less often for them.

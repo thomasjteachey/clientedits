@@ -28,6 +28,7 @@ end
 -- feature and not yet another still gets a page with what it has.
 local HAS_LIGHTS = Get("centurionPointLights") ~= nil;
 local HAS_WATER = Get("centurionWater") ~= nil;
+local HAS_UNDERWATER = HAS_WATER and Get("centurionUnderwater") ~= nil;
 local HAS_AIR = Get("centurionHeightFog") ~= nil;
 local HAS_VOLUMETRICS = HAS_AIR and Get("centurionVolumetrics") ~= nil;
 
@@ -158,6 +159,14 @@ if ( HAS_WATER ) then
 	owners[waves] = waterBox;
 	-- Reflections follow the water box like a slider does.
 	reflections.owner = waterBox;
+	if ( HAS_UNDERWATER ) then
+		local wakes = Check("Wakes", "centurionWakes", "Ripples and wakes",
+			"Swimmers and waders leave rings and wakes on the water.", waves, -4, -18);
+		wakes.owner = waterBox;
+		Check("Underwater", "centurionUnderwater", "Underwater view",
+			"Under water: the surface seen from below, light playing on the floor and a haze that thickens "..
+			"with distance.", wakes, 0, -2);
+	end
 end
 
 local function Refresh(self)
@@ -191,6 +200,10 @@ if ( HAS_WATER ) then
 	DEFAULTS.centurionWater = "1";
 	DEFAULTS.centurionWaterReflections = "1";
 	DEFAULTS.centurionWaterWaves = "1.00";
+end
+if ( HAS_UNDERWATER ) then
+	DEFAULTS.centurionWakes = "1";
+	DEFAULTS.centurionUnderwater = "1";
 end
 if ( HAS_AIR ) then
 	DEFAULTS.centurionHeightFog = "1";

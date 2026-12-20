@@ -134,6 +134,10 @@ def page_world(c, on):
         checkbox(c, rx, y, label, True, enabled=on)
         y += 28
     slider(c, rx + 6, y + 16, 'Wave strength', '', 'Low', 'High', enabled=on, w=160)
+    y += 16 + 17 + 18
+    for label in ('Ripples and wakes', 'Underwater view'):
+        checkbox(c, rx, y, label, True, enabled=on)
+        y += 28
 
 
 PAGES = {'Centurion Graphics': page_main, 'Lighting': page_lighting, 'Image': page_image, 'World': page_world}

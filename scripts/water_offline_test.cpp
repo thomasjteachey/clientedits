@@ -98,6 +98,7 @@ static bool TestReadFrame(Frame& f)
     f.sunW = 1.0f;
     f.sunCol[0] = 1.0f; f.sunCol[1] = 0.95f; f.sunCol[2] = 0.85f;
     f.amb[0] = 0.35f; f.amb[1] = 0.4f; f.amb[2] = 0.5f;
+    f.murk[0] = 0.05f; f.murk[1] = 0.22f; f.murk[2] = 0.30f;
     return true;
 }
 
@@ -113,6 +114,17 @@ static IDirect3DDevice9* TestDevice() { return g_testDev; }
 // ps_2_0: mov oC0, v0 (the vertex colour), assembled by hand
 static const DWORD kColourPS[] = { 0xFFFF0200, 0x0200001F, 0x80000000, 0x900F0000,
                                    0x02000001, 0x800F0800, 0x90E40000, 0x0000FFFF };
+
+// One unit for the wakes, wherever the test puts it.
+static float g_unitAt[2] = { 0, 12 };
+static int g_unitCount = 0;
+static int TestUnits(WakeUnit* out, int cap, const float*)
+{
+    if (!g_unitCount || cap < 1) return 0;
+    WakeUnit u = { 7, g_unitAt[0], g_unitAt[1], -1.0f, 0.0f };
+    out[0] = u;
+    return 1;
+}
 
 // The floor: z = 1 - 0.15 (y - 2), striped across, from y = 2 to 70.
 static void DrawFloor(IDirect3DDevice9* dev)
@@ -408,6 +420,102 @@ int main()
         for (UINT x = 40; x < W - 40; ++x, ++n) md += Dist(stock[y * W + x], out[y * W + x]);
     md /= n > 0 ? n : 1;
     Check("magma keeps the client's colour (mean diff <= 0.06)", md <= 0.06, md);
+
+    printf("ripples\n");
+    {
+        g_collectUnits = TestUnits;
+        memset(g_rip, 0, sizeof(g_rip)); memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
+        // the ripple list itself
+        WakeUnit u = { 9, 0, 10, -1, 0 };
+        UpdateWakes(&u, 1, 100000);
+        u.y = 10.4f; UpdateWakes(&u, 1, 100100);
+        float c[kRipples][4];
+        const float cam[3] = { 0, 0, 3 };
+        int made = RippleConstants(c, cam, 100100);
+        Check("a new unit drops one ripple; 0.4 yd later, no other", made == 1, made);
+        u.y = 11.0f; UpdateWakes(&u, 1, 100200);
+        made = RippleConstants(c, cam, 100200);
+        Check("after 0.8 yd it drops the next", made == 2, made);
+        Check("camera-relative, at the water's height", fabsf(c[0][1] - 10.0f) < 0.01f && fabsf(c[0][2] + 3.0f) < 0.01f,
+              c[0][2]);
+        made = RippleConstants(c, cam, 100200 + kRippleLifeMs);
+        Check("ripples die after their life", made == 0, made);
+
+        // on screen: a still unit at (0, 12)
+        memset(g_rip, 0, sizeof(g_rip)); memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
+        g_waves = 1.0f; g_wakes = 1;
+        g_unitCount = 0;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, stock);
+        g_unitCount = 1;
+        Frame_(dev, true, g_lakePs, lake, false);     // drops the first ripple
+        Sleep(350);
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, out);
+        Vtx at = Project(0, 12, 0, 0), far_ = Project(0, 45, 0, 0);
+        double dn = 0, df = 0;
+        for (int dy = -5; dy <= 5; ++dy)
+            for (int dx = -14; dx <= 14; ++dx) {
+                dn += Dist(stock[((int)at.y + dy) * W + (int)at.x + dx], out[((int)at.y + dy) * W + (int)at.x + dx]);
+                df += Dist(stock[((int)far_.y + dy / 2) * W + (int)far_.x + dx],
+                           out[((int)far_.y + dy / 2) * W + (int)far_.x + dx]);
+            }
+        dn /= 11 * 29; df /= 11 * 29;
+        Check("ripples change the water round the unit", dn > 0.012, dn);
+        Check("and hardly the water far from it (the waves drift)", df < dn * 0.6, df);
+        g_unitCount = 0;
+        memset(g_rip, 0, sizeof(g_rip));
+    }
+
+    printf("under water\n");
+    {
+        auto under = [&](bool on, bool liquid) {
+            dev->BeginScene();
+            dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(120, 160, 210), 1.0f, 0);
+            DrawFloor(dev);
+            g_underOn = on ? 1 : 0;
+            Water_PreUnder();
+            if (liquid) DrawLiquid(dev, g_lakePs, lake);
+            Water_Post();
+            dev->EndScene();
+        };
+        g_underFog = 0.022f; g_caustics = 1.0f;
+        under(false, true);
+        Grab(dev, stock);
+        under(true, true);
+        Grab(dev, out);
+        double d = 0;
+        for (UINT i = 0; i < W * H; ++i) d += Dist(stock[i], out[i]);
+        d /= W * H;
+        Check("under water changes the view", d > 0.03, d);
+        SaveBmp("under", out);
+        under(false, false);
+        Grab(dev, stock);
+        under(true, false);
+        Grab(dev, out);
+        const float murk[3] = { 0.05f, 0.22f, 0.30f };
+        auto toMurk = [&](DWORD px) {
+            return (fabsf(Ch(px, 0) - murk[0]) + fabsf(Ch(px, 1) - murk[1]) + fabsf(Ch(px, 2) - murk[2])) / 3;
+        };
+        int nearY = H - 4, farY = RowOf(60.0f) + 1;
+        float nearGain = toMurk(out[nearY * W + W / 2]) / (toMurk(stock[nearY * W + W / 2]) + 1e-4f);
+        float farGain = toMurk(out[farY * W + W / 2]) / (toMurk(stock[farY * W + W / 2]) + 1e-4f);
+        Check("no surface in view: still drawn, far floor hazed toward the water's colour", farGain < 0.6f, farGain);
+        Check("near floor keeps most of its own colour", nearGain > farGain + 0.2f, nearGain);
+        DWORD z = 0, cw = 0;
+        dev->GetRenderState(D3DRS_ZENABLE, &z);
+        dev->GetRenderState(D3DRS_COLORWRITEENABLE, &cw);
+        IDirect3DSurface9* d2 = NULL;
+        dev->GetDepthStencilSurface(&d2);
+        Check("under water: depth buffer and states back", d2 == g_intz && cw == 0xF, cw);
+        if (d2) d2->Release();
+        under(false, false);
+        Grab(dev, out);
+        bool same = memcmp(stock, out, W * H * 4) == 0;
+        under(false, true);
+        Check("switch off: the client's frame bit for bit (no surface)", same, same);
+        g_underOn = 1;
+    }
 
     printf("reset\n");
     dev->SetDepthStencilSurface(NULL);

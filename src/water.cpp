@@ -21,13 +21,26 @@
 //        Fresnel, the sun's glint, foam and a soft edge along the shore. Far
 //        water fades back to the client's own (its fog is in it). Magma and
 //        slime keep the client's look, with a soft edge and a dull glint.
-//   With the camera under water the client takes another path (0x4F91B0) that
-//   is not hooked: stock water. Fixed-function liquid (no pixel shader) is left
-//   stock too.
+//   Fixed-function liquid (no pixel shader) is left stock.
+//
+// RIPPLES AND WAKES ([Water] Wakes, centurionWakes)
+//   Once a frame the visible units within 60 yd are walked; one the client's own
+//   world query puts in water drops ring ripples as it moves (and a faint one
+//   now and then when still). The composite adds them to the surface's waves,
+//   keeping each to the water level it was made on.
+//
+// UNDER WATER ([Water] Underwater, centurionUnderwater; its own switch)
+//   With the camera under water the client takes another path and calls the
+//   liquid pass from 0x4F91B0; that call is hooked too. The same snapshot and
+//   mask, then PS_Under over the whole viewport: the surface from below
+//   (Snell's window), caustics on the floor, a depth haze in the game's own
+//   under-water fog colour and a slight shimmer. A frame with no surface in
+//   view takes its snapshot after the pass.
 //
 // SWITCH
 //   Runs while the master centurionGraphics (lighting.cpp's CVar, polled every
-//   250 ms; [Lighting] Enabled before it exists) AND [Water] Enabled are on.
+//   250 ms; [Lighting] Enabled before it exists) AND [Water] Enabled are on
+//   (under water: [Water] Underwater instead).
 //   [Water] Enabled / Reflections / Waves come from the Centurion World page
 //   (gfxoptions.cpp writes the CVars centurionWater, centurionWaterReflections,
 //   centurionWaterWaves to them); re-read when the ini changes. Off = stock water,
@@ -39,8 +52,12 @@
 //               pass (0x77F020 jmp 0x790A80: the liquid renderer 0x8A2240 with
 //               the camera 0xCD8F5C when [0xCD774C] & 0x1000000, then 0x79D5E0).
 //               Re-pointed to LiquidThunk: arm, the original, composite.
-//               The camera-under-water order calls it from 0x4F91B0 instead
-//               (left stock).
+//               The camera-under-water order calls it from 0x4F91B0 instead:
+//               re-pointed to UnderThunk, the same steps with PS_Under.
+//   0x004D4B30  ClntObjMgrEnumVisibleObjects(cb, arg), 0x004D4DB0 ObjectPtr;
+//               a unit's position at +0x798; +0xB8 its world query, +0x7C & 0x20
+//               = in liquid, +0x80 the surface height (what 0x77F1E0 returns to
+//               the swim update 0x730D10; docs/WORLD_QUERY_LIQUID_OUTDOORS_RE.md).
 //   0x00D44C0C  CGxShader* psLiquidWater       (CMaterialWater ctor 0x8A3F70)
 //   0x00D44BF8  CGxShader* psLiquidWaterNoSpec (CMaterialWaterNoSpec 0x8A4070)
 //   0x00D44C20  CGxShader* psLiquidProcWater%s (CMaterialProcWater 0x8A3E40;
@@ -66,6 +83,17 @@
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteLiquid       = 0x004F9170;
+static const DWORD kSiteUnder        = 0x004F91B0;
+static const DWORD kEnumVisible      = 0x004D4B30;
+static const BYTE  kEnumSig[]        = { 0x55, 0x8B, 0xEC, 0xA1, 0xBC, 0x39, 0xD4, 0x00 };
+static const DWORD kObjectPtr        = 0x004D4DB0;
+static const BYTE  kObjectPtrSig[]   = { 0x55, 0x8B, 0xEC, 0x64, 0x8B, 0x0D, 0x2C };
+static const DWORD kTypeMaskUnit     = 0x08;
+static const DWORD kOff_Pos          = 0x798;
+static const DWORD kOff_Query        = 0xB8;
+static const DWORD kOff_QueryFlags   = 0x7C;
+static const DWORD kOff_QuerySurface = 0x80;
+#define kFogColorAt    0x00D38B8C
 static const DWORD kLiquidPass       = 0x0077F020;
 static const BYTE  kLiquidPassSig[]  = { 0xE9, 0x5B, 0x1A, 0x01, 0x00 };   // jmp 0x790A80
 static const DWORD kGxDevicePtr      = 0x00C5DF88;
@@ -113,6 +141,10 @@ static float g_waves       = 1.0f;
 static float g_fadeStart   = 0.3f;     // of the far clip: our water fades back to the client's
 static float g_fadeEnd     = 0.6f;
 static int   g_debug       = 0;
+static int   g_underOn     = 1;        // [Water] Underwater (centurionUnderwater)
+static int   g_wakes       = 1;        // [Water] Wakes (centurionWakes)
+static float g_caustics    = 1.0f;
+static float g_underFog    = 0.022f;   // absorption per yard under water
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -134,12 +166,26 @@ static DWORD g_misses    = 0;
 static bool  g_saidMiss  = false, g_saidRun = false, g_saidDepth = false, g_saidTarget = false;
 static DWORD g_frames    = 0;
 
+// Ripples: where units moved through water.
+struct WakeUnit { unsigned __int64 guid; float x, y, z, surface; };
+struct Ripple { float x, y, z; DWORD born; float strength; };
+struct WakeTrack { unsigned __int64 guid; float x, y; DWORD seen, dropped; float dx, dy; };
+static const int   kRipples      = 32;
+static const int   kTracks       = 48;
+static const DWORD kRippleLifeMs = 2500;
+static Ripple    g_rip[kRipples];
+static WakeTrack g_track[kTracks];
+static int       g_ripNext = 0;
+static bool      g_unitsOk = false;    // the unit walk's functions are where expected
+static bool      g_underMode = false;  // this liquid call is the under-water one
+static bool      g_saidUnder = false;
+
 struct Frame {
     float view[16], proj[16];
     float v2w[16];
     float depthA, depthB, farLimit;
     float sunV[3], sunW;              // toward the sun (view), glint strength
-    float sunCol[3], amb[3];
+    float sunCol[3], amb[3], murk[3];
     D3DVIEWPORT9 vp;
 };
 static Frame g_fr;
@@ -162,6 +208,7 @@ static IDirect3DVertexDeclaration9* g_decl = NULL;
 static IDirect3DVertexShader9*      g_vs = NULL;
 static IDirect3DPixelShader9*       g_psCopy = NULL;
 static IDirect3DPixelShader9*       g_psWater = NULL;
+static IDirect3DPixelShader9*       g_psUnder = NULL;
 static IDirect3DTexture9*           g_waveTex = NULL;    // managed: survives Reset
 static IDirect3DSurface9*           g_gameRT = NULL;     // held from the snapshot to the composite
 static IDirect3DSurface9*           g_gameDS = NULL;
@@ -253,6 +300,10 @@ static void ReadSettings()
     g_fadeEnd     = IniFloat("FadeEnd", 0.6f, 0.06f, 1.0f);
     if (g_fadeEnd <= g_fadeStart) g_fadeEnd = g_fadeStart + 0.01f;
     g_debug       = GetPrivateProfileIntA("Water", "Debug", 0, g_ini);
+    g_underOn     = GetPrivateProfileIntA("Water", "Underwater", 1, g_ini) != 0;
+    g_wakes       = GetPrivateProfileIntA("Water", "Wakes", 1, g_ini) != 0;
+    g_caustics    = IniFloat("Caustics", 1.0f, 0.0f, 2.0f);
+    g_underFog    = IniFloat("UnderwaterFog", 0.022f, 0.0f, 0.2f);
 }
 
 void Water_LoadSettings(const char* dir)
@@ -290,7 +341,7 @@ static void ReleaseFrameObjects()
 static void ReleaseAll()
 {
     ReleaseFrameObjects();
-    RELEASE(g_decl); RELEASE(g_vs); RELEASE(g_psCopy); RELEASE(g_psWater); RELEASE(g_waveTex);
+    RELEASE(g_decl); RELEASE(g_vs); RELEASE(g_psCopy); RELEASE(g_psWater); RELEASE(g_psUnder); RELEASE(g_waveTex);
 }
 
 static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
@@ -418,7 +469,7 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
         g_sceneTex = NULL; g_sceneSurf = NULL; g_stockTex = NULL; g_stockSurf = NULL;
         g_opaqueTex = NULL; g_opaqueSurf = NULL; g_depthTex = NULL; g_depthSurf = NULL;
         g_maskTex = NULL; g_maskSurf = NULL; g_state = NULL; g_decl = NULL; g_vs = NULL;
-        g_psCopy = NULL; g_psWater = NULL; g_waveTex = NULL; g_gameRT = NULL; g_gameDS = NULL;
+        g_psCopy = NULL; g_psWater = NULL; g_psUnder = NULL; g_waveTex = NULL; g_gameRT = NULL; g_gameDS = NULL;
         g_w = g_h = 0; g_fmt = D3DFMT_UNKNOWN;
         D3DDEVICE_CREATION_PARAMETERS cp;
         if (SUCCEEDED(dev->GetCreationParameters(&cp)) && (cp.BehaviorFlags & D3DCREATE_PUREDEVICE)) {
@@ -446,7 +497,8 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
         if (FAILED(dev->CreateVertexDeclaration(el, &g_decl)) ||
             FAILED(dev->CreateVertexShader((const DWORD*)kWaterVS, &g_vs)) ||
             FAILED(dev->CreatePixelShader((const DWORD*)kWaterCopyDepthPS, &g_psCopy)) ||
-            FAILED(dev->CreatePixelShader((const DWORD*)kWaterPS, &g_psWater)) || !MakeWaves(dev)) {
+            FAILED(dev->CreatePixelShader((const DWORD*)kWaterPS, &g_psWater)) ||
+            FAILED(dev->CreatePixelShader((const DWORD*)kWaterUnderPS, &g_psUnder)) || !MakeWaves(dev)) {
             Log("creating the shaders or the wave texture failed (needs shader model 3): water off");
             ReleaseAll();
             g_failed = true;
@@ -549,6 +601,7 @@ static bool ReadFrame(Frame& f)
     }
     Colour(kDirectColorAt, f.sunCol);
     Colour(kAmbientColorAt, f.amb);
+    Colour(kFogColorAt, f.murk);
     float range[2];
     memcpy(range, gx + kGx_DepthRange, sizeof(range));
     f.vp.MinZ = 0; f.vp.MaxZ = 1;
@@ -558,6 +611,106 @@ static bool ReadFrame(Frame& f)
     return true;
 }
 static bool (*g_readFrame)(Frame&) = ReadFrame;
+
+// ------------------------------------------------------------------ wakes
+// The visible units standing or swimming in water, within 60 yd of (cx, cy).
+struct WakeScan { WakeUnit* out; int n, cap; float cx, cy; };
+typedef int   (__cdecl* EnumCb_t)(DWORD lo, DWORD hi, void* arg);
+typedef int   (__cdecl* EnumVisible_t)(EnumCb_t cb, void* arg);
+typedef void* (__cdecl* ObjectPtr_t)(DWORD lo, DWORD hi, DWORD mask, const char* file, int line);
+
+static int __cdecl WakeCb(DWORD lo, DWORD hi, void* arg)
+{
+    WakeScan& s = *(WakeScan*)arg;
+    BYTE* u = (BYTE*)((ObjectPtr_t)kObjectPtr)(lo, hi, kTypeMaskUnit, __FILE__, __LINE__);
+    if (!u || s.n >= s.cap) return 1;
+    const float* p = (const float*)(u + kOff_Pos);
+    float dx = p[0] - s.cx, dy = p[1] - s.cy;
+    if (!(dx * dx + dy * dy < 60.0f * 60.0f)) return 1;
+    const BYTE* q = *(const BYTE**)(u + kOff_Query);
+    if (!q || !(*(const DWORD*)(q + kOff_QueryFlags) & 0x20)) return 1;
+    float surf = *(const float*)(q + kOff_QuerySurface);
+    if (!(p[2] < surf - 0.15f && p[2] > surf - 4.0f)) return 1;   // over it, or far below
+    WakeUnit& w = s.out[s.n++];
+    w.guid = ((unsigned __int64)hi << 32) | lo;
+    w.x = p[0]; w.y = p[1]; w.z = p[2]; w.surface = surf;
+    return 1;
+}
+
+static int CollectUnits(WakeUnit* out, int cap, const float* cam)
+{
+    if (!g_unitsOk) return 0;
+    WakeScan s = { out, 0, cap, cam[0], cam[1] };
+    __try {
+        ((EnumVisible_t)kEnumVisible)(WakeCb, &s);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_unitsOk = false;
+        Log("fault 0x%08lX walking units: wakes off for this session", GetExceptionCode());
+    }
+    return s.n;
+}
+static int (*g_collectUnits)(WakeUnit*, int, const float*) = CollectUnits;   // the offline test stands in
+
+static void DropRipple(float x, float y, float z, float strength, DWORD now)
+{
+    Ripple& r = g_rip[g_ripNext];
+    g_ripNext = (g_ripNext + 1) % kRipples;
+    r.x = x; r.y = y; r.z = z; r.born = now; r.strength = strength;
+}
+
+// A unit that moved 0.8 yd since its last ripple drops one (stronger the faster
+// it goes); a still one drops a faint one every 1.6 s.
+static void UpdateWakes(const WakeUnit* units, int n, DWORD now)
+{
+    for (int i = 0; i < n; ++i) {
+        const WakeUnit& u = units[i];
+        WakeTrack* t = NULL, *oldest = &g_track[0];
+        for (int k = 0; k < kTracks; ++k) {
+            if (g_track[k].guid == u.guid) { t = &g_track[k]; break; }
+            if ((int)(g_track[k].seen - oldest->seen) < 0) oldest = &g_track[k];
+        }
+        if (!t || now - t->seen > 1000) {                 // new (or back again)
+            if (!t) t = oldest;
+            t->guid = u.guid; t->x = u.x; t->y = u.y; t->dx = u.x; t->dy = u.y;
+            t->seen = now; t->dropped = now;
+            DropRipple(u.x, u.y, u.surface, 0.4f, now);
+            continue;
+        }
+        float dt = (now - t->seen) / 1000.0f;
+        float mx = u.x - t->x, my = u.y - t->y, moved = sqrtf(mx * mx + my * my);
+        float since = sqrtf((u.x - t->dx) * (u.x - t->dx) + (u.y - t->dy) * (u.y - t->dy));
+        float speed = dt > 0.0f ? moved / dt : 0.0f;
+        bool drop = false;
+        float strength = 0.25f;
+        if (speed > 0.5f && speed < 40.0f && since >= 0.8f) {
+            drop = true;
+            strength = speed / 7.0f;
+            strength = strength < 0.35f ? 0.35f : strength > 1.0f ? 1.0f : strength;
+        } else if (now - t->dropped >= 1600) {
+            drop = true;
+        }
+        if (drop) {
+            DropRipple(u.x, u.y, u.surface, strength, now);
+            t->dx = u.x; t->dy = u.y; t->dropped = now;
+        }
+        t->x = u.x; t->y = u.y; t->seen = now;
+    }
+}
+
+// The live ripples as the shader takes them (relative to the camera). Returns how many.
+static int RippleConstants(float (*c)[4], const float* cam, DWORD now)
+{
+    int n = 0;
+    for (int i = 0; i < kRipples; ++i) {
+        const Ripple& r = g_rip[i];
+        DWORD age = now - r.born;
+        if (r.strength <= 0.0f || age >= kRippleLifeMs) continue;
+        c[n][0] = r.x - cam[0]; c[n][1] = r.y - cam[1]; c[n][2] = r.z - cam[2];
+        c[n][3] = floorf(r.strength * 100.0f) * 4.0f + age / 1000.0f;
+        ++n;
+    }
+    return n;
+}
 
 // The D3D shader the four liquid CGxShaders hold, once its offset is known.
 static void ReadLiquidShaders()
@@ -859,8 +1012,15 @@ static void Composite(IDirect3DDevice9* dev)
     dev->SetViewport(&full);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
                                                 D3DCOLORWRITEENABLE_BLUE);
-    dev->SetPixelShader(g_psWater);
+    dev->SetPixelShader(g_underMode ? g_psUnder : g_psWater);
     dev->SetPixelShaderConstantF(0, &c[0][0], 14);
+    float u[2][4] = {};
+    float rip[kRipples][4] = {};
+    int ripples = g_wakes && !g_underMode ? RippleConstants(rip, &f.v2w[12], GetTickCount()) : 0;
+    u[0][0] = f.murk[0]; u[0][1] = f.murk[1]; u[0][2] = f.murk[2]; u[0][3] = g_caustics;
+    u[1][0] = (float)ripples; u[1][1] = g_underFog;
+    dev->SetPixelShaderConstantF(14, &u[0][0], 2);
+    if (ripples) dev->SetPixelShaderConstantF(20, &rip[0][0], ripples);
     Sampler(dev, 0, g_sceneTex, true);
     Sampler(dev, 1, g_stockTex, false);
     Sampler(dev, 2, g_opaqueTex, false);
@@ -874,6 +1034,11 @@ static void Composite(IDirect3DDevice9* dev)
         Log("first water frame: %ux%u, viewport %lu,%lu %lux%lu z %.3f..%.3f, depth A %.6f B %.6f, far %.0f; "
             "liquid draws lake %d ocean %d magma %d", g_w, g_h, f.vp.X, f.vp.Y, f.vp.Width, f.vp.Height, f.vp.MinZ,
             f.vp.MaxZ, f.depthA, f.depthB, f.farLimit, g_liquidDraws[0], g_liquidDraws[1], g_liquidDraws[2]);
+    }
+    if (g_underMode && !g_saidUnder) {
+        g_saidUnder = true;
+        Log("first under-water frame: %ux%u, liquid draws %d / %d / %d, water colour %.2f %.2f %.2f", g_w, g_h,
+            g_liquidDraws[0], g_liquidDraws[1], g_liquidDraws[2], f.murk[0], f.murk[1], f.murk[2]);
     }
 }
 
@@ -891,7 +1056,8 @@ static void Poll()
                 bool on = atoi(v) != 0;
                 if (on != g_active) {
                     g_active = on;
-                    Log("%s = %s: water %s", kMasterCVar, v, on && g_enabled ? "on" : "off");
+                    Log("%s = %s: water %s, under water %s", kMasterCVar, v, on && g_enabled ? "on" : "off",
+                        on && g_underOn ? "on" : "off");
                     if (!on) ReleaseFrameObjects();
                 }
             }
@@ -902,12 +1068,12 @@ static void Poll()
         FILETIME t;
         if (IniTime(t) && CompareFileTime(&t, &g_iniTime) != 0) {
             g_iniTime = t;
-            int was = g_enabled;
+            int was = g_enabled, wasUnder = g_underOn, wasWakes = g_wakes;
             ReadSettings();
-            if (was != g_enabled || g_debug)
-                Log("ini: Enabled %d, Reflections %d, Waves %.2f, Debug %d", g_enabled, g_reflections, g_waves,
-                    g_debug);
-            if (!g_enabled) ReleaseFrameObjects();
+            if (was != g_enabled || wasUnder != g_underOn || wasWakes != g_wakes || g_debug)
+                Log("ini: Enabled %d, Reflections %d, Waves %.2f, Underwater %d, Wakes %d, Debug %d", g_enabled,
+                    g_reflections, g_waves, g_underOn, g_wakes, g_debug);
+            if (!g_enabled && !g_underOn) ReleaseFrameObjects();
         }
     }
 }
@@ -919,21 +1085,27 @@ static IDirect3DDevice9* GameDevice()
 }
 static IDirect3DDevice9* (*g_getDevice)() = GameDevice;   // the offline test stands in
 
-static void __cdecl Water_Pre()
+static void Arm(bool underWater)
 {
+    g_underMode = underWater;
     g_armed = false;
     g_snapped = false;
     g_skipFrame = false;
     if (g_failed) return;
     __try {
         Poll();
-        if (!g_active || !g_enabled) return;
+        if (!g_active || !(underWater ? g_underOn : g_enabled)) return;
         IDirect3DDevice9* dev = g_getDevice();
         if (!dev || dev->TestCooperativeLevel() != D3D_OK) return;
         if (!g_readFrame(g_fr)) return;
         g_readLiquidShaders();
         memset(g_liquidDraws, 0, sizeof(g_liquidDraws));
         ++g_frames;
+        if (g_wakes && !underWater) {
+            WakeUnit units[kTracks];
+            float cam[3] = { g_fr.v2w[12], g_fr.v2w[13], g_fr.v2w[14] };
+            UpdateWakes(units, g_collectUnits(units, kTracks, cam), GetTickCount());
+        }
         g_armed = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
@@ -941,15 +1113,20 @@ static void __cdecl Water_Pre()
     }
 }
 
+static void __cdecl Water_Pre()      { Arm(false); }
+static void __cdecl Water_PreUnder() { Arm(true); }
+
 static void __cdecl Water_Post()
 {
-    bool run = g_armed && g_snapped && !g_skipFrame && !g_failed;
+    // under water with no surface drawn (looking down), the snapshot is made now
+    bool run = g_armed && (g_snapped || g_underMode) && !g_skipFrame && !g_failed;
     g_armed = false;
     if (!run) { g_snapped = false; return; }
     g_busy = true;
     __try {
         IDirect3DDevice9* dev = g_getDevice();
-        if (dev && dev == g_dev) Composite(dev);
+        if (dev && !g_snapped) g_snapped = Snapshot(dev);
+        if (dev && dev == g_dev && g_snapped) Composite(dev);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         Log("fault 0x%08lX in the water composite: off for this session", GetExceptionCode());
@@ -966,6 +1143,25 @@ static __declspec(naked) void LiquidThunk()
         pushad
         pushfd
         call Water_Pre
+        popfd
+        popad
+        call dword ptr [g_frameOrig]
+        pushad
+        pushfd
+        call Water_Post
+        popfd
+        popad
+        ret
+    }
+}
+
+// Replaces `call 0x77F020` at 0x4F91B0 (the camera under water).
+static __declspec(naked) void UnderThunk()
+{
+    __asm {
+        pushad
+        pushfd
+        call Water_PreUnder
         popfd
         popad
         call dword ptr [g_frameOrig]
@@ -999,6 +1195,11 @@ void Water_Install()
     }
     WaterHooks hooks = { &Water_Armed, &Water_BeforeDraw, &Water_AfterDraw };
     Lighting_SetWaterHooks(hooks);
-    Log("installed at 0x%08X (master %s now %s; Enabled %d, Reflections %d, Waves %.2f)", kSiteLiquid, kMasterCVar,
-        g_active ? "on" : "off", g_enabled, g_reflections, g_waves);
+    if (!CallTargets(kSiteUnder, kLiquidPass) || !WriteCall(kSiteUnder, (void*)&UnderThunk))
+        Log("the under-water liquid call 0x%08X was not patched: stock under water", kSiteUnder);
+    g_unitsOk = Sig(kEnumVisible, kEnumSig, sizeof(kEnumSig), "EnumVisibleObjects") &&
+                Sig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr");
+    Log("installed at 0x%08X and 0x%08X (master %s now %s; Enabled %d, Reflections %d, Waves %.2f, Underwater %d, "
+        "Wakes %d)", kSiteLiquid, kSiteUnder, kMasterCVar, g_active ? "on" : "off", g_enabled, g_reflections, g_waves,
+        g_underOn, g_wakes);
 }
