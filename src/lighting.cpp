@@ -1015,6 +1015,12 @@ static bool  g_prevCasOk = false;
 static int   g_prevCasCount = 0;
 static float g_prevCenter[2][3], g_prevRad[2], g_prevCam[3], g_prevTravel[3];
 static int   g_lastOutdoor = -1;
+// the game's light colours around the shadow scene call (this frame) and as the
+// pass read them (last frame), to find the frame the whole scene dims
+static DWORD g_colSun[3][2];            // before 0x7BB570, after it, after LightWindow
+static bool  g_colSunSeen = false;
+static DWORD g_prevAmbC = 0, g_prevDirC = 0;
+static float g_prevShadowW = -1, g_prevSunV[3];
 
 static bool BuildCascades(const FrameInputs& in, Cascade* cas, int count, float& split, float& distance)
 {
@@ -1506,8 +1512,12 @@ static void LightWindow()
 // shadow update first (idle at level 0 but for its light direction), then ours.
 static void __cdecl SunShadowsHook()
 {
+    g_colSun[0][0] = kAmbientColor; g_colSun[0][1] = kDirectColor;
     ((void(__cdecl*)())kSunShadows)();
+    g_colSun[1][0] = kAmbientColor; g_colSun[1][1] = kDirectColor;
     LightWindow();
+    g_colSun[2][0] = kAmbientColor; g_colSun[2][1] = kDirectColor;
+    g_colSunSeen = true;
 }
 
 static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
@@ -2047,6 +2057,30 @@ static void RunPass(IDirect3DDevice9* dev)
     sunUp = sunUp < 0 ? 0 : sunUp > 1 ? 1 : sunUp;
     float ambL = Luminance(kAmbientColor), dirL = Luminance(kDirectColor);
     float shadowW = (sl > 1e-4f && dirL > 0.01f) ? g_shStrength * sunUp * g_outdoor : 0.0f;
+    {
+        // a frame whose light differs sharply from the last one (the whole scene dims)
+        DWORD ambC = kAmbientColor, dirC = kDirectColor;
+        if (g_prevShadowW >= 0) {
+            float pa = Luminance(g_prevAmbC), pd = Luminance(g_prevDirC);
+            float turn = sunV[0] * g_prevSunV[0] + sunV[1] * g_prevSunV[1] + sunV[2] * g_prevSunV[2];
+            bool jump = fabsf(ambL - pa) > 0.06f * (pa > 0.05f ? pa : 0.05f) ||
+                        fabsf(dirL - pd) > 0.06f * (pd > 0.05f ? pd : 0.05f) ||
+                        fabsf(shadowW - g_prevShadowW) > 0.03f;
+            bool moved = g_colSunSeen && (g_colSun[0][0] != g_colSun[2][0] || g_colSun[0][1] != g_colSun[2][1] ||
+                                          g_colSun[2][0] != ambC || g_colSun[2][1] != dirC);
+            if (jump || moved)
+                LS_EVENT("frame %lu: light ambient %08X (%.3f) direct %08X (%.3f) shadow weight %.2f, the frame "
+                         "before %08X %08X %.2f; around the shadow scene %08X/%08X -> %08X/%08X -> %08X/%08X%s; "
+                         "outdoors %d (%.2f), sun turned %.2f deg",
+                         g_frameNo, ambC, ambL, dirC, dirL, shadowW, g_prevAmbC, g_prevDirC, g_prevShadowW,
+                         g_colSun[0][0], g_colSun[0][1], g_colSun[1][0], g_colSun[1][1], g_colSun[2][0],
+                         g_colSun[2][1], g_colSunSeen ? "" : " (not run)", outdoors ? 1 : 0, g_outdoor,
+                         acosf(turn > 1 ? 1 : turn < -1 ? -1 : turn) * 57.2958f);
+        }
+        g_prevAmbC = ambC; g_prevDirC = dirC; g_prevShadowW = shadowW;
+        memcpy(g_prevSunV, sunV, sizeof(g_prevSunV));
+        g_colSunSeen = false;
+    }
 
     if (g_logLeft > 0) {
         --g_logLeft;
