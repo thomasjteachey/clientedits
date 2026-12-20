@@ -1652,6 +1652,18 @@ static void StockShadows(bool ours)
     }
 }
 
+// The client's own shadow maps are drawing (its shadow level is above 0).
+// Unknown counts as drawing, so a fault never stacks our long march on theirs.
+static bool StockShadowsDrawing()
+{
+    if (!g_stockOk) return true;
+    __try {
+        return kShadowQuality > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
 // --- casters from the sun's side: the game's own shadow scene
 // The client culls its world for the camera, so the frame's own draws miss
 // every caster off screen (a building behind you, an arch above the view): its
@@ -2504,10 +2516,14 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         { in.depthA, in.depthB, in.farLimit, (float)g_lowW / dd.Width },
         { in.sunV[0], in.sunV[1], in.sunV[2], in.shadowW },
         { g_aoRadius, g_optAO ? g_aoStrength : 0.0f,
-          // the march: short with the map; the whole shadow without it, unless the
-          // page switched sun shadows off (then contact only, or nothing)
+          // the march: short with the map. Without it the whole shadow only when
+          // the game draws none of its own: with the map off its shadows are back
+          // (StockShadows), and a long screen-space shadow on top of them gave
+          // the player two (owner, 12-19, ini ShadowMap = 0). Contact only then,
+          // or nothing.
           map ? (g_optContact ? g_contactLength : 0.0f)
-              : g_optSun ? g_shLength : g_optContact ? g_contactLength : 0.0f,
+              : (g_optSun && !StockShadowsDrawing()) ? g_shLength
+              : g_optContact ? g_contactLength : 0.0f,
           g_shThickness },
         { g_aoFadeStart, g_aoFadeEnd, g_shFadeStart, g_shFadeEnd },
         { in.ambL, in.dirL, (float)g_debug, (float)(g_frameNo & 63) },
