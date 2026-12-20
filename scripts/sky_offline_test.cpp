@@ -12,6 +12,8 @@
 //   clouds   with clouds on, the sky varies across a row; off, it is smooth;
 //   haze     far ground (900 yd) moves toward the sky colour, near ground (50 yd)
 //            barely; haze off leaves the ground alone;
+//   stars    at night the sky has points as bright as the game's star alpha
+//            says; none at alpha 0 or with [Sky] Stars = 0;
 //   skybox   with a skybox active the sky keeps the frame's colour (glow only);
 //   indoors  outdoors 0: nothing changes;
 //   state    the game's render state, target and depth buffer come back.
@@ -209,6 +211,43 @@ static void Tests(IDirect3DDevice9* dev)
     Check("haze off: far ground unchanged", Dist(farG, clear) < 0.01f, Dist(farG, clear));
     g_haze = 1;
 
+    // stars: a night sky has points on it with the game's star alpha, none without
+    SkyInputs night = in;
+    night.sun[0] = 0.5f; night.sun[1] = 0; night.sun[2] = -0.6f;
+    night.bands[kBandTop] = night.bands[kBandMiddle] = night.bands[kBand1] = 0xFF050A1C;
+    night.bands[kBand2] = night.bands[kBandSmog] = night.fogColor = 0xFF101830;
+    night.proj[0] = 0.25f; night.proj[5] = 0.5f;         // wide view: many cells in the frame
+    auto skyMax = [&]() {
+        float hi = 0;
+        IDirect3DSurface9* sys = NULL;
+        dev->CreateOffscreenPlainSurface(W, H, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL);
+        dev->GetRenderTargetData(g_rt, sys);
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
+            for (UINT y = 0; y < H / 2 - 4; ++y)
+                for (UINT x = 0; x < W; ++x) {
+                    const BYTE* p = (const BYTE*)lr.pBits + y * lr.Pitch + x * 4;
+                    float c[3] = { p[2] / 255.0f, p[1] / 255.0f, p[0] / 255.0f };
+                    if (Lum(c) > hi) hi = Lum(c);
+                }
+            sys->UnlockRect();
+        }
+        sys->Release();
+        return hi;
+    };
+    night.stars = 0;
+    Frame(dev, night);
+    float noStars = skyMax();
+    night.stars = 1;
+    Frame(dev, night);
+    float withStars = skyMax();
+    Check("stars: none while the game's star alpha is 0", noStars < 0.12f, noStars);
+    Check("stars: bright points at full star alpha", withStars > noStars + 0.15f, withStars);
+    g_stars = 0;
+    Frame(dev, night);
+    Check("stars: [Sky] Stars = 0 turns them off", skyMax() < noStars + 0.01f, skyMax());
+    g_stars = 1;
+
     // a skybox owns the sky: it keeps its colour (glow aside)
     SkyInputs sb = in;
     sb.skybox = 1;
@@ -331,6 +370,7 @@ int main(int argc, char** argv)
         night.bands[kBandTop] = 0xFF050A1C; night.bands[kBandMiddle] = 0xFF0A1430; night.bands[kBand1] = 0xFF101C3C;
         night.bands[kBand2] = 0xFF18244A; night.bands[kBandSmog] = 0xFF202C50; night.fogColor = 0xFF1C2848;
         night.bands[kBandDirect] = 0xFF303850; night.bands[kBandAmbient] = 0xFF181C30;
+        night.stars = 1;
         Dump(dev, "sky_night.bmp", night);
         printf("wrote sky_day.bmp, sky_dusk.bmp, sky_night.bmp\n");
     }

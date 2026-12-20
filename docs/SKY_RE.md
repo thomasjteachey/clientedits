@@ -37,10 +37,18 @@ The world orchestrator is `0x4F8EA0`. The parts that matter:
 - `0x4F911D` opaque M2s, `0x4F9130` spell decals, then **`0x4F9138`**, the frame
   hook shared by lighting.cpp, sky.cpp, atmosphere.cpp and materials.cpp.
 - `0x4F9170` liquids, then particles.
-- `0x4F9213` `call 0x7F0870`: after the world, the sun glare (`0x7EF6E0`, the
-  `SunGlare` CVar's lens glow) and `0x9AC400` (the stars, `Environments\Stars\stars.mdl`
-  pushed at 0x9ABB0A). Both draw over our sky, so the stars and the game's sun
-  glare stay.
+- `0x4F9213` `call 0x7F0870`: after the world, the sun and moon glare: for the
+  objects 0xD38EA8 and 0xD38F58, `0x7EF6E0` (the `SunGlare` CVar's lens glow)
+  then `0x9AC400` (a textured glare). These draw over our sky, so the glare stays.
+- The stars are NOT drawn there. They are an M2 (`Environments\Stars\stars.mdl`,
+  loaded at 0x9ABB0A into the object at 0xD38AE4: +0 scene, +4 model, +0xB the
+  alpha byte, 0..255) drawn by `0x9ABD50` (only when the byte is >= 2; it sets
+  the model alpha to byte / 255) from the sky-dome routine at `0x7F0B43`, next to
+  the sun/moon bodies (`0x9AC660` on 0xD38E28 / 0xD38E48 / 0xD38E68) and the dome
+  (0xD38D4C, 0xD38D90). That routine skips them all when an M2 skybox
+  (0xD38B5C) is at full blend (0xD38B60 >= 0.99). All of it is before the solid
+  world with no depth, so our pass paints over the stock stars: sky.cpp draws
+  its own star field, as bright as that alpha byte.
 
 `0x7816F0` (from the world update 0x783394) is the per-frame light update:
 `0x7F1070`, `0x7F3920`, `0x7F1010` (clouds), `0x7EEA80`, `0x7F16F0` (fog).

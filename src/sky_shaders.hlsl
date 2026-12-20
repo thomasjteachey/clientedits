@@ -14,8 +14,9 @@
 //   Henyey-Greenstein lobe in the zone's sun-halo colour), a brighter horizon
 //   and a warm band toward a low sun; the sun and moon discs; two cloud layers
 //   (soft cumulus lit from the sun's side, and thin high streaks) drifting with
-//   time. Under an M2 skybox (LightSkybox.dbc) the skybox stays: only the glow
-//   is added.
+//   time; at night a star field, as bright as the game's own stars (their alpha
+//   byte), behind the clouds and the moon. Under an M2 skybox (LightSkybox.dbc)
+//   the skybox stays: only the glow is added.
 // Where something was drawn (aerial perspective):
 //   the same sky colour (without clouds) along that ray, mixed in by distance,
 //   so far terrain fades into the sky behind it, sun side warmest.
@@ -40,7 +41,7 @@ float4 cBand2    : register(c12);   // band 2 colour, w: haze per yard
 float4 cSmog     : register(c13);   // smog colour, w: glow strength
 float4 cHorizon  : register(c14);   // the game's fog colour, w: sun/moon discs on
 float4 cSunCol   : register(c15);   // sun colour, w: night 0..1
-float4 cHalo     : register(c16);   // sun halo colour, w: 0
+float4 cHalo     : register(c16);   // sun halo colour, w: stars 0..1 (the game's star alpha)
 float4 cDirect   : register(c17);   // the game's direct light colour
 float4 cAmbient  : register(c18);   // the game's ambient light colour
 
@@ -55,6 +56,13 @@ float Hash(float2 p)
     float3 p3 = frac(p.xyx * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return frac((p3.x + p3.y) * p3.z);
+}
+
+float Hash3(float3 p)
+{
+    p = frac(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return frac((p.x + p.y) * p.z);
 }
 
 float Noise(float2 p)
@@ -167,6 +175,38 @@ float4 Clouds(float3 d, float3 sky)
     return float4(rgb, saturate(a1 + a2));
 }
 
+// A star field over direction d: one candidate star per cell of a cube-map grid
+// (uniform over the sphere: a cell keeps its star with odds by its solid
+// angle). px is the angular size of a pixel, so a star stays about a pixel wide
+// at any resolution. rgb, already weighted by brightness.
+float3 Stars(float3 d, float px)
+{
+    float3 a = abs(d);
+    float2 uv;
+    float face;
+    if (a.z >= a.x && a.z >= a.y) { uv = d.xy / a.z; face = d.z > 0.0 ? 0.0 : 1.0; }
+    else if (a.x >= a.y)          { uv = d.yz / a.x; face = d.x > 0.0 ? 2.0 : 3.0; }
+    else                          { uv = d.xz / a.y; face = d.y > 0.0 ? 4.0 : 5.0; }
+    const float N = 160.0;                  // cells across a face (~0.6 degrees each at its centre)
+    float2 g = (uv * 0.5 + 0.5) * N;
+    float2 cell = floor(g);
+    float3 key = float3(cell, face * 157.0 + 3.0);
+    float r2 = dot(uv, uv);
+    float area = pow(1.0 + r2, -1.5);       // a cell's solid angle against one at the face centre
+    if (Hash3(key) > 0.30 * area)
+        return float3(0, 0, 0);
+    float2 pos = 0.2 + 0.6 * float2(Hash3(key + 11.3), Hash3(key + 27.9));
+    float ang = length(g - cell - pos) * 2.0 / N / (1.0 + r2);   // uv offset -> radians (about)
+    float mag = Hash3(key + 5.1);
+    float bright = 0.18 + 0.55 * mag * mag + 1.6 * pow(mag, 12.0);   // many faint, a few bright
+    float twinkle = 0.85 + 0.15 * sin(cTarget.z * (1.3 + 2.1 * mag) + mag * 40.0);
+    float s = max(px, 2e-4) * (0.65 + 0.45 * mag);
+    float core = exp(-(ang * ang) / (s * s));
+    float3 tint = lerp(float3(1.0, 0.86, 0.72), float3(0.78, 0.87, 1.0), Hash3(key + 3.3));
+    tint = lerp(float3(1, 1, 1), tint, 0.6);
+    return tint * bright * twinkle * core;
+}
+
 float Disc(float cosT, float cosR, float soft)
 {
     return smoothstep(cosR - soft, cosR + soft * 0.2, cosT);
@@ -206,6 +246,15 @@ float4 PS_Sky(float2 vpos : VPOS) : COLOR
         float4 cl = Clouds(dir, col);
         col = lerp(col, cl.rgb, cl.a);
         cloudA = cl.a;
+    }
+    float starA = cHalo.w;
+    if (starA > 0.0 && dir.z > -0.02) {
+        // a pixel's angular size (vertical, at the screen centre)
+        float px = 2.0 / (cViewport.w * cProj.y);
+        float skyLum = dot(col, float3(0.3, 0.5, 0.2));
+        float vis = starA * (1.0 - cloudA) * saturate(dir.z * 8.0 + 0.16) * saturate(1.3 - skyLum * 2.5);
+        if (vis > 0.0)
+            col += Stars(dir, px) * vis;
     }
     if (cHorizon.w > 0.0) {
         float cosS = dot(dir, cSun.xyz);

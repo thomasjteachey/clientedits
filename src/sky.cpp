@@ -72,6 +72,7 @@ static const BYTE  kLightBlockSig[]  = { 0xB8, 0x00, 0x8B, 0xD3, 0x00, 0xC3 };
 #define kBands       ((const DWORD*)0x00D38BD4)
 #define kSunBody     ((const float*)0x00D38E28)
 #define kMoonBody    ((const float*)0x00D38E48)
+#define kStarAlpha   (*(const BYTE*)0x00D38AEF)    // the stars object 0xD38AE4 +0xB: 0..255, drawn when >= 2
 #define kLightInfo   (*(BYTE**)0x00CE04A8)     // +0x7C: the way the client's shadows fall
 static const int kBandAmbient = 0, kBandDirect = 1, kBandTop = 2, kBandMiddle = 3, kBand1 = 4,
                  kBand2 = 5, kBandSmog = 6, kBandSun = 9, kBandHalo = 10, kBandCount = 18;
@@ -117,6 +118,7 @@ static int   g_sky        = 1;         // [Sky] Enabled (centurionSky)
 static int   g_clouds     = 1;         // [Sky] Clouds (centurionSkyClouds)
 static int   g_haze       = 1;         // [Sky] Haze (centurionSkyHaze)
 static int   g_discs      = 1;         // [Sky] Discs: our sun and moon
+static int   g_stars      = 1;         // [Sky] Stars: our star field (the game's are under our sky)
 static float g_cover      = 0.45f;     // [Sky] CloudCover 0..1 (centurionSkyCloudCover)
 static float g_hazeMax    = 0.5f;      // [Sky] HazeMax
 static float g_hazeDist   = 1200.0f;   // [Sky] HazeDistance: yards for the haze to reach 63% of HazeMax
@@ -240,6 +242,7 @@ static void ReadSettings()
     g_clouds     = GetPrivateProfileIntA("Sky", "Clouds", 1, g_ini) != 0;
     g_haze       = GetPrivateProfileIntA("Sky", "Haze", 1, g_ini) != 0;
     g_discs      = GetPrivateProfileIntA("Sky", "Discs", 1, g_ini) != 0;
+    g_stars      = GetPrivateProfileIntA("Sky", "Stars", 1, g_ini) != 0;
     g_cover      = IniFloat("CloudCover", 0.45f, 0.0f, 1.0f);
     g_hazeMax    = IniFloat("HazeMax", 0.5f, 0.0f, 1.0f);
     g_hazeDist   = IniFloat("HazeDistance", 1200.0f, 50.0f, 20000.0f);
@@ -338,6 +341,7 @@ struct SkyInputs {
     float fogEnd;
     float outdoor;                     // 0..1
     float skybox;                      // 0..1: how much a skybox owns the sky
+    float stars;                       // 0..1: the game's star alpha
 };
 
 static float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
@@ -384,7 +388,7 @@ static void BuildConstants(const SkyInputs& in, UINT texW, UINT texH, float c[19
     Rgb(c[13], in.bands[kBandSmog], g_sky ? g_glow * in.outdoor * under : 0.0f);
     Rgb(c[14], in.fogColor, g_discs ? 1.0f : 0.0f);
     Rgb(c[15], in.bands[kBandSun], night);
-    Rgb(c[16], in.bands[kBandHalo]);
+    Rgb(c[16], in.bands[kBandHalo], g_stars ? Clamp01(in.stars) : 0.0f);
     Rgb(c[17], in.bands[kBandDirect]);
     Rgb(c[18], in.bands[kBandAmbient]);
 }
@@ -607,6 +611,7 @@ static void RunPass(IDirect3DDevice9* dev)
     in.fogEnd = _finite(kFogEnd) ? kFogEnd : 1000.0f;
     float sb = kSkyboxModel ? (_finite(kSkyboxBlend) ? Clamp01(kSkyboxBlend) : 1.0f) : 0.0f;
     in.skybox = sb;
+    in.stars = kStarAlpha >= 2 ? kStarAlpha / 255.0f : 0.0f;
     bool outdoors = true;
     PlayerOutdoors(outdoors);
     g_outdoor += ((outdoors ? 1.0f : 0.0f) - g_outdoor) * 0.1f;
@@ -615,9 +620,9 @@ static void RunPass(IDirect3DDevice9* dev)
     bool skyboxNow = kSkyboxModel != 0;
     if ((DWORD)skyboxNow != g_lastSkybox || g_frame % 3600 == 0) {
         g_lastSkybox = skyboxNow;
-        Log("frame %lu: skybox %s (weight %.2f); sun %.2f %.2f %.2f, moon %.2f %.2f %.2f; fog %08X end %.0f; "
+        Log("frame %lu: skybox %s (weight %.2f), stars %.2f; sun %.2f %.2f %.2f, moon %.2f %.2f %.2f; fog %08X end %.0f; "
             "bands amb %08X dir %08X top %08X mid %08X b1 %08X b2 %08X smog %08X fog %08X sun %08X halo %08X",
-            g_frame, skyboxNow ? "on" : "off", sb, in.sun[0], in.sun[1], in.sun[2], in.moon[0], in.moon[1],
+            g_frame, skyboxNow ? "on" : "off", sb, in.stars, in.sun[0], in.sun[1], in.sun[2], in.moon[0], in.moon[1],
             in.moon[2], in.fogColor, in.fogEnd, in.bands[0], in.bands[1], in.bands[2], in.bands[3], in.bands[4],
             in.bands[5], in.bands[6], in.bands[7], in.bands[9], in.bands[10]);
     }
