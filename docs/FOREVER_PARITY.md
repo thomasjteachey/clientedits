@@ -48,7 +48,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | View distance | Long | 2500 yd (stock 1583) | LIVE |
 | Ground clutter, object/LOD detail | Much higher density and range | Density 256, grass 300 yd, detail 300 % (1.00095, `docs/GROUND_DETAIL_RE.md`) | LIVE |
 | Outline mode | Outlines units/objects | Target and mouseover, visible parts only (1.00100, `docs/OUTLINE_RE.md`); objects not | LIVE |
-| Render scale, resampling | Percentage, FSR 1.0 (no DLSS) | Native resolution only; plan in `docs/RENDER_SCALE_PLAN.md` | PLANNED |
+| Render scale, resampling | Percentage, FSR 1.0 (no DLSS) | Percentage 50-100 with FSR 1.0 (`docs/RENDER_SCALE.md`); no supersampling; untested in a client | DONE |
 | HDR output | Native, off by default, console only | 8-bit D3D9 output | MISSING |
 | Depth of field, motion blur | Not found in any source | none | no gap |
 | HD character models, textures | HD/SD switch | asset conversion, out of scope | excluded |
@@ -63,7 +63,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Weather | Done (docs/WEATHER_RE.md); left: per-pixel roof test, sandstorm, weather-reactive fog | M-L | Yes |
 | Underwater and wakes | Hook the underwater path at `0x4F91B0` (fog by depth, caustics on the floor, surface from below); ripple texture fed by unit positions | M | Yes |
 | Ground clutter and LOD distance | Raise the CVar clamps and `GetCVarMax` as `gfxoptions.cpp` did for `farclip`; check the engine's doodad buffers hold up | S | Yes, cheapest visible gain |
-| Render scale + FSR 1.0 | World colour and depth into our own sized targets from world start to `0x4F9281`, then EASU/RCAS before the UI. Every pass that assumes back-buffer size changes. | L | Yes, low priority (supersampling and weak PCs) |
+| Render scale + FSR 1.0 | Built (`src/renderscale.cpp`, `docs/RENDER_SCALE.md`). Supersampling above 100 % is left | S | Supersampling only if wanted |
 | Brightness / contrast | Two sliders in the existing grading draw | S | Yes, with render scale |
 | Outline mode | Redraw the target / mouseover model's draws into a mask (as `water.cpp` does for liquid), edge filter in postfx | M | Yes |
 | HDR output | D3D9 cannot present HDR10 from this device; would need a D3D9Ex/11 present path and float scene targets | L | No |
