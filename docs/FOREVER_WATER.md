@@ -137,7 +137,8 @@ plus 0.2 grey, plus the highlight.
 | Sun | `pow 90` + calm sheen, times fr; diffuse on W | `pow 450 x 2.2`, pin-point sparkles | Forever's |
 | Foam | foam texture added in the band `D (1 - V.z) < 2.5 (0.2 + 0.5 fr)`, to 150 yd | threshold on noise in a band `vertical < 0.4 / 0.8 yd`, pulsing, blended to light colour, to 90 yd | Forever's band, strength (0.5 lake, 1 ocean) and fade; our noise as the foam texture, added (lit, so it does not glow at night) |
 | Edge | alpha `smoothstep(0, 1.2 (0.2 + 0.5 fr), D)` | `vertical / 0.2 yd` | Forever's |
-| Ripples | GPU height-map sim, 2 cascades | analytic rings from unit movement | unchanged |
+| Shallows | (2977220) normal bent back to flat over `D (1 - V.z) < 1 + fr` | full waves to the edge | Forever's fade, and also within the first 0.4 yd straight down (from a low camera the view depth over a gentle beach is long, and waves came back a hand's depth from the waterline); refraction push fades with it and never lands on dry ground |
+| Ripples | GPU height-map sim, 2 cascades | analytic rings from unit movement | unchanged rings, but they die in the shallows (gone under 0.05 yd, full by 0.5 yd) so a wading unit's wake does not run up the beach |
 | Fog | froxel / analytic fog | the world's linear fog, then far water back to the client's own | unchanged |
 | Magma / slime | own textured family | the client's own, soft edge, dull glint | unchanged |
 

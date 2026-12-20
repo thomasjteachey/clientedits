@@ -18,6 +18,7 @@
 //   state    render states, targets, viewport, shaders, FVF, texture 0 back
 //   mask     Debug 1: lake pixels come out pure red (the class mask)
 //   magma    a magma-class draw keeps the client's colour away from the shore
+//   wading   a unit at the waterline: its rings die in the shallows
 //   forever  WoW Forever's water (docs/FOREVER_WATER.md): the water fades in at
 //            the waterline, its colour already over the shallows, grazing
 //            water keeps its own colour (reflections lean to it), a foam band
@@ -86,6 +87,11 @@ static Vtx Project(float wx, float wy, float wz, DWORD col)
     Vtx o = { (ndcx * 0.5f + 0.5f) * W - 0.5f, (0.5f - ndcy * 0.5f) * H - 0.5f, ndcz * 0.5f + 0.5f, 1.0f / v[2], col };
     return o;
 }
+
+// the water's clock (water.cpp g_clock): frames at one time are identical, so a
+// check compares like with like and nothing waits on Sleep
+static DWORD g_testNow = 500000;
+static DWORD WINAPI TestClock() { return g_testNow; }
 
 static bool g_testLiquid = false, g_testFog = false, g_testNoSun = false;
 static bool TestReadFrame(Frame& f)
@@ -275,6 +281,7 @@ int main()
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     MakeCamera();
     g_readFrame = TestReadFrame;
+    g_clock = TestClock;
     g_readLiquidShaders = TestReadLiquidShaders;
     g_getDevice = TestDevice;
     g_psOff = 0;                      // no CGxShader to search here
@@ -431,7 +438,7 @@ int main()
                 for (int y = shoreRow - 3; y < shoreRow; ++y)
                     atShore += Dist(flat[y * W + x], rough[y * W + x]) / 3;
                 outer += Dist(flat[outRow * W + x], rough[outRow * W + x]);
-            }
+            }
             atShore /= W - 80; outer /= W - 80;
             Check("forever shallows: the waves die down at the waterline (waves 2 vs flat, mean diff <= 0.02)",
                   atShore <= 0.02, atShore);
@@ -556,14 +563,15 @@ int main()
         // on screen: a still unit at (0, 12)
         memset(g_rip, 0, sizeof(g_rip)); memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
         g_waves = 1.0f; g_wakes = 1;
-        g_unitCount = 0;
-        Frame_(dev, true, g_lakePs, lake, false);
-        Grab(dev, stock);
         g_unitCount = 1;
         Frame_(dev, true, g_lakePs, lake, false);     // drops the first ripple
-        Sleep(350);
+        g_testNow += 350;
         Frame_(dev, true, g_lakePs, lake, false);
         Grab(dev, out);
+        g_unitCount = 0;                              // the same moment without the ripple
+        memset(g_rip, 0, sizeof(g_rip));
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, stock);
         Vtx at = Project(0, 12, 0, 0), far_ = Project(0, 45, 0, 0);
         double dn = 0, df = 0;
         for (int dy = -5; dy <= 5; ++dy)
@@ -576,6 +584,33 @@ int main()
         Check("ripples change the water round the unit", dn > 0.012, dn);
         Check("and hardly the water far from it (the waves drift)", df < dn * 0.6, df);
         g_unitCount = 0;
+        memset(g_rip, 0, sizeof(g_rip));
+
+        // a unit wading right at the waterline (0.1 yd deep): its rings die in
+        // the shallows instead of running up the beach as a pale line
+        memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
+        g_unitAt[1] = 9.3f;
+        Vtx wade = Project(0, 9.3f, 0, 0);
+        auto window = [&](const DWORD* a, const DWORD* b) {
+            double d = 0; int k = 0;
+            for (int y = (int)wade.y; y < shoreRow; ++y)          // from the unit up the shore
+                for (int dx = -24; dx <= 24; ++dx, ++k)
+                    d += Dist(a[y * W + (int)wade.x + dx], b[y * W + (int)wade.x + dx]);
+            return d / (k > 0 ? k : 1);
+        };
+        g_unitCount = 1;
+        Frame_(dev, true, g_lakePs, lake, false);     // drops the first ripple
+        g_testNow += 350;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, out);
+        g_unitCount = 0;
+        memset(g_rip, 0, sizeof(g_rip));
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, stock);
+        double ds = window(stock, out);
+        Check("wakes die at the waterline (a wading unit's rings between it and the shore, mean diff <= 0.002)",
+              ds <= 0.002, ds);
+        g_unitCount = 0; g_unitAt[1] = 12.0f;
         memset(g_rip, 0, sizeof(g_rip));
     }
 

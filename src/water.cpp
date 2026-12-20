@@ -645,6 +645,7 @@ static bool ReadFrame(Frame& f)
     return true;
 }
 static bool (*g_readFrame)(Frame&) = ReadFrame;
+static DWORD (WINAPI* g_clock)() = GetTickCount;               // the offline test sets the time
 
 // ------------------------------------------------------------------ wakes
 // The visible units standing or swimming in water, within 60 yd of (cx, cy).
@@ -1033,7 +1034,7 @@ static void Composite(IDirect3DDevice9* dev)
     }
     c[10][0] = f.sunV[0]; c[10][1] = f.sunV[1]; c[10][2] = f.sunV[2]; c[10][3] = f.sunW;
     c[11][0] = f.sunCol[0]; c[11][1] = f.sunCol[1]; c[11][2] = f.sunCol[2];
-    c[11][3] = (float)(GetTickCount() % 3600000u) / 1000.0f;
+    c[11][3] = (float)(g_clock() % 3600000u) / 1000.0f;
     c[12][0] = g_reflections ? 1.0f : 0.0f; c[12][1] = g_waves;
     c[12][2] = f.farLimit * g_fadeStart; c[12][3] = f.farLimit * g_fadeEnd;
     c[13][0] = f.amb[0]; c[13][1] = f.amb[1]; c[13][2] = f.amb[2]; c[13][3] = (float)g_debug;
@@ -1050,7 +1051,7 @@ static void Composite(IDirect3DDevice9* dev)
     dev->SetPixelShaderConstantF(0, &c[0][0], 14);
     float u[2][4] = {};
     float rip[kRipples][4] = {};
-    int ripples = g_wakes && !g_underMode ? RippleConstants(rip, &f.v2w[12], GetTickCount()) : 0;
+    int ripples = g_wakes && !g_underMode ? RippleConstants(rip, &f.v2w[12], g_clock()) : 0;
     u[0][0] = f.murk[0]; u[0][1] = f.murk[1]; u[0][2] = f.murk[2]; u[0][3] = g_caustics;
     u[1][0] = (float)ripples; u[1][1] = g_underFog; u[1][2] = f.fogStart; u[1][3] = f.fogEnd;
     dev->SetPixelShaderConstantF(14, &u[0][0], 2);
@@ -1149,7 +1150,7 @@ static void Arm(bool underWater)
         if (g_wakes && !underWater) {
             WakeUnit units[kTracks];
             float cam[3] = { g_fr.v2w[12], g_fr.v2w[13], g_fr.v2w[14] };
-            UpdateWakes(units, g_collectUnits(units, kTracks, cam), GetTickCount());
+            UpdateWakes(units, g_collectUnits(units, kTracks, cam), g_clock());
         }
         g_armed = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {

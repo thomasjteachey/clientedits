@@ -167,7 +167,8 @@ float4 Ripples(float3 rel)
 //              refraction;
 //   refraction the floor, pushed by the normal as far as the water is deep
 //              relative to its distance, never onto dry land;
-//   shallows   the waves die down toward the waterline (Forever's 2977220);
+//   shallows   the waves and the wakes die down toward the waterline
+//              (Forever's 2977220);
 //   reflection 0.1 + 0.5 fr of a reflection that is itself 60 % water colour;
 //   highlight  pow(N.H, 90) plus a sheen on calm water, both times fr;
 //   foam       added along the shore where the water is shallower than
@@ -217,11 +218,14 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     // has gone (1 + fr0) yd through the water, more of it looking down
     float fr0 = 1 - saturate(dot(upV, normalize(-pW)));
     fr0 *= fr0;
-    float calm = magma > 0.5 ? 1.0 : smoothstep(0.0, 1.0 + fr0, dz * (1 - Vw.z));
+    // ... and within the first 0.4 yd straight down whatever the view: from a
+    // low camera the view depth grows long over a gentle beach, and the waves
+    // came back a hand's depth from the waterline
+    float calm = magma > 0.5 ? 1.0 : smoothstep(0.0, 1.0 + fr0, dz * (1 - Vw.z)) * smoothstep(0.0, 0.4, vert);
     slope *= calm;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
-        rip = Ripples(rel);
+        rip = Ripples(rel) * calm * smoothstep(0.05, 0.5, vert);   // wakes die in the shallows, not up the beach
     slope += rip.xy;
     slope = normalize(float3(slope, 1)).xy;                                  // big slopes level off
     float3 nw = normalize(float3(-slope, 1));
