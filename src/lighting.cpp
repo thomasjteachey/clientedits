@@ -2754,6 +2754,57 @@ static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, cons
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 }
 
+// ----------------------------------------- what atmosphere.cpp's volumes read
+static LightingVolume g_vol;
+static bool g_volReady = false;
+
+static void PublishVolume(const FrameInputs& in, const Cascade* cas, bool map, int cascades, float split,
+                          float distance)
+{
+    LightingVolume& v = g_vol;
+    memset(&v, 0, sizeof(v));
+    if (map && g_smTex && g_smW && g_smH) {
+        v.atlas = g_smTex;
+        for (int c = 0; c < 2; ++c) {
+            const Cascade& k = cas[c < cascades ? c : 0];
+            memcpy(v.rows[c][0], k.rowU, 16);
+            memcpy(v.rows[c][1], k.rowV, 16);
+            memcpy(v.rows[c][2], k.rowD, 16);
+            v.bias[c] = k.biasDepth;
+        }
+        v.cascades = cascades;
+        v.split = split;
+        v.distance = distance;
+        v.atlasW = (float)g_smW;
+        v.atlasH = (float)g_smH;
+    }
+    memcpy(v.sunV, in.sunV, 12);
+    // (read guarded: the offline tests run this pass with no client behind it)
+    DWORD c = Readable((const void*)&kDirectColor, 4) ? kDirectColor : 0x00FFFFFF;
+    v.sunCol[0] = ((c >> 16) & 255) / 255.0f; v.sunCol[1] = ((c >> 8) & 255) / 255.0f; v.sunCol[2] = (c & 255) / 255.0f;
+    float up = in.sunW[2] * 5.0f;
+    v.sunWeight = (up < 0 ? 0 : up > 1 ? 1 : up) * g_outdoor;
+    if (g_plOn && g_plMax > 0 && g_plCount) {
+        PlUse use[16];
+        int n = PlPrepare(in, use, 16);
+        for (int i = 0; i < n; ++i) {
+            memcpy(v.light[i].pos, use[i].v, 12);
+            v.light[i].radius = use[i].r;
+            for (int j = 0; j < 3; ++j) v.light[i].col[j] = use[i].col[j] * g_plStrength;
+        }
+        v.lights = n;
+    }
+    g_volReady = true;
+}
+
+bool Lighting_TakeVolume(LightingVolume& out)
+{
+    if (!g_volReady) return false;
+    g_volReady = false;
+    out = g_vol;
+    return true;
+}
+
 static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDirect3DTexture9* depthTex,
                            const D3DSURFACE_DESC& dd, IDirect3DSurface9* rt, const FrameInputs& in)
 {
@@ -2783,6 +2834,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         map = fitted && g_capDraws > 0 && RenderShadowMap(dev, in, cas, cascades);
     }
     const Cascade* use = live ? lcas : cas;
+    PublishVolume(in, use, map, cascades, split, distance);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
     // frames that lose casters from the sun's side, with the reason
@@ -3186,6 +3238,7 @@ static void __cdecl Lighting_Frame()
         return;
     }
     ++g_frameNo;
+    g_volReady = false;                // last frame's volume inputs are stale
     __try {
         PollControls();
         StockShadows(g_active && SM_ON && g_smHooked && g_ownDepth &&

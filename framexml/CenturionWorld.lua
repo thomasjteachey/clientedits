@@ -1,7 +1,7 @@
 -- CenturionWorld.lua: Video Options > Centurion Graphics > World, the subpage of
 -- Centurion graphics for what the client-tweaks DLL adds to the world itself:
--- lights (src/lighting.cpp), water (src/water.cpp), height fog and soft particles
--- (src/atmosphere.cpp), and the sky to come. The first page
+-- lights (src/lighting.cpp), water (src/water.cpp), height fog, sun shafts and
+-- soft particles (src/atmosphere.cpp), and the sky to come. The first page
 -- (CenturionGraphics.lua) keeps the master switch and the Lighting and Image pages.
 --
 -- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
@@ -29,6 +29,7 @@ end
 local HAS_LIGHTS = Get("centurionPointLights") ~= nil;
 local HAS_WATER = Get("centurionWater") ~= nil;
 local HAS_AIR = Get("centurionHeightFog") ~= nil;
+local HAS_VOLUMETRICS = HAS_AIR and Get("centurionVolumetrics") ~= nil;
 
 if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
 	or not (HAS_LIGHTS or HAS_WATER or HAS_AIR) ) then
@@ -126,9 +127,17 @@ if ( HAS_AIR ) then
 	local fog = Check("HeightFog", "centurionHeightFog", "Height fog",
 		"Mist gathers low down, in valleys and on the ground below you, and thins out higher up, "..
 		"in the color of the zone's own fog.", air, -2, -6);
-	Check("SoftParticles", "centurionSoftParticles", "Soft particles",
+	local soft = Check("SoftParticles", "centurionSoftParticles", "Soft particles",
 		"Spell effects, fire and smoke fade out where they meet the ground and walls instead of "..
 		"ending in a hard line.", fog, 0, -2);
+	if ( HAS_VOLUMETRICS ) then
+		local shafts = Check("Volumetrics", "centurionVolumetrics", "Sun shafts and glow",
+			"Beams of sunlight through trees and past towers and ridges, and torches and spells glowing "..
+			"in the air around them.\n\nThe beams need Sun shadows, the glow needs Point lights.", soft, 0, -2);
+		local strength = Slider("VolumetricStrength", "centurionVolumetricStrength", "Shaft strength",
+			"How bright the beams of sunlight and the glow around lights are.", 0, 2, 0.05, shafts, 4, -18);
+		owners[strength] = shafts;
+	end
 end
 
 -- Right column: water (src/water.cpp)
@@ -186,6 +195,10 @@ end
 if ( HAS_AIR ) then
 	DEFAULTS.centurionHeightFog = "1";
 	DEFAULTS.centurionSoftParticles = "1";
+end
+if ( HAS_VOLUMETRICS ) then
+	DEFAULTS.centurionVolumetrics = "1";
+	DEFAULTS.centurionVolumetricStrength = "1.00";
 end
 
 -- Changes apply at once, so Okay and Cancel have nothing to do; Defaults puts
