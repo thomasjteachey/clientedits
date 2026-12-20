@@ -58,6 +58,7 @@
 #include "gamepad.h"
 #include "lighting.h"
 #include "postfx.h"
+#include "gfxoptions.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
 #define DEFAULT_ATTACK_ANIMS "16,17,18,19,46,49,85,86,87,88,107,117,482"
@@ -589,6 +590,7 @@ static void Install(HMODULE self)
     // readable INTZ one at device creation (or reads Lumenveil's). Hooks for
     // everyone; the effect follows the centurionGraphics CVar (Video > Effects
     // checkbox), OFF by default.
+    GfxOptions_LoadSettings(g_dir);    // the Centurion Graphics page's CVars (gfxoptions.h)
     Lighting_LoadSettings(g_dir);
     Lighting_Install();
 

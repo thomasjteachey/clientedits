@@ -11,11 +11,16 @@
 //   off     both halves off: no draw, image unchanged.
 //   state   the device's render states, viewport, FVF and texture are back
 //           to what they were before the pass.
+//   tone    the filmic curve alone: grey 0.5 stays, 0.25 darkens, 0.75 brightens.
+//   bloom   a white square on a dark ground lights the ground around it.
+//   expo    the first frame is unchanged; a sudden dark frame comes out darker
+//           still, then settles back to itself.
 //   reset   Reset succeeds after a pass (our pool-DEFAULT copy is released by
 //           the chained Reset hook) and the pass still works afterwards.
 //
 // Build + run: scripts\postfx_offline_test.bat
 #include "../src/postfx.cpp"
+void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #include <math.h>
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
@@ -130,6 +135,7 @@ static bool Pass(IDirect3DDevice9* dev, bool aa, bool sharpen)
 int main()
 {
     g_sharpenAmount = 0.6f; g_edgeMin = 0.05f; g_subpix = 0.75f;
+    g_tone = g_grade = g_bloom = g_exposure = 0;     // the AA checks first, grading on its own below
     HWND wnd = CreateWindowA("STATIC", "postfx test", WS_POPUP, 0, 0, W, H, NULL, NULL, NULL, NULL);
     IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
     D3DPRESENT_PARAMETERS pp = {};
@@ -204,7 +210,70 @@ int main()
     Check("no draw", !drew, drew);
     Check("image unchanged", MaxDiffRows(before, after, 0, H) == 0, MaxDiffRows(before, after, 0, H));
 
-    printf("state restored\n");
+    printf("tone curve alone\n");
+    g_tone = 1;
+    dev->BeginScene();
+    BeginScene(dev, 0.5f);
+    Quad(dev, 0, 0, 80, (float)H, (float)H, 0, Grey(0.25f), Grey(0.25f));
+    Quad(dev, 176, 0, (float)W, (float)H, (float)H, 0, Grey(0.75f), Grey(0.75f));
+    dev->EndScene();
+    Grab(dev, before);
+    drew = Pass(dev, false, false);
+    Grab(dev, after);
+    Check("pass drew", drew, drew);
+    Check("0.25 darkens", after[80 * W + 40] < before[80 * W + 40] - 2.0f / 255, after[80 * W + 40]);
+    Check("0.5 stays (<= 3/255)", fabs(after[80 * W + 128] - before[80 * W + 128]) <= 3.0f / 255,
+          after[80 * W + 128]);
+    Check("0.75 brightens", after[80 * W + 216] > before[80 * W + 216] + 2.0f / 255, after[80 * W + 216]);
+    g_tone = 0;
+
+    printf("bloom\n");
+    g_bloom = 1; g_bloomAmount = 1.0f;
+    dev->BeginScene();
+    BeginScene(dev, 0.1f);
+    Quad(dev, 120, 72, 136, 88, 88, 72, Grey(1.0f), Grey(1.0f));
+    dev->EndScene();
+    Grab(dev, before);
+    drew = Pass(dev, false, false);
+    Grab(dev, after);
+    Check("pass drew", drew, drew);
+    Check("bloom levels made", g_blN >= 4, g_blN);
+    Check("ground 8 px from the square brightens", after[80 * W + 144] > before[80 * W + 144] + 3.0f / 255,
+          after[80 * W + 144] - before[80 * W + 144]);
+    Check("ground 24 px away brightens less", after[80 * W + 160] - before[80 * W + 160] <
+          after[80 * W + 144] - before[80 * W + 144], after[80 * W + 160] - before[80 * W + 160]);
+    Check("far corner nearly unchanged (<= 3/255)", fabs(after[4 * W + 4] - before[4 * W + 4]) <= 3.0f / 255,
+          after[4 * W + 4] - before[4 * W + 4]);
+    g_bloom = 0;
+
+    printf("auto exposure\n");
+    g_exposure = 1;
+    dev->BeginScene(); BeginScene(dev, 0.7f); dev->EndScene();
+    Grab(dev, before);
+    drew = Pass(dev, false, false);
+    Grab(dev, after);
+    Check("pass drew", drew, drew);
+    Check("first frame unchanged (<= 2/255)", fabs(after[80 * W + 128] - before[80 * W + 128]) <= 2.0f / 255,
+          after[80 * W + 128]);
+    dev->BeginScene(); BeginScene(dev, 0.2f); dev->EndScene();
+    Grab(dev, before);
+    Pass(dev, false, false);
+    Grab(dev, after);
+    Check("a sudden dark frame starts darker", after[80 * W + 128] < before[80 * W + 128] - 0.04f,
+          after[80 * W + 128]);
+    g_expDarkSec = 0.05f;
+    for (int i = 0; i < 12; ++i) {
+        Sleep(30);
+        dev->BeginScene(); BeginScene(dev, 0.2f); dev->EndScene();
+        Pass(dev, false, false);
+    }
+    Grab(dev, after);
+    Check("then settles back (<= 3/255)", fabs(after[80 * W + 128] - before[80 * W + 128]) <= 3.0f / 255,
+          after[80 * W + 128]);
+    g_expDarkSec = 1.2f;
+
+    printf("state restored (everything on)\n");
+    g_tone = g_grade = g_bloom = g_exposure = 1; g_bloomAmount = 0.5f;
     dev->BeginScene(); SceneEdge(dev); dev->EndScene();
     D3DVIEWPORT9 vp0 = { 10, 12, 100, 90, 0.25f, 0.75f };
     dev->SetViewport(&vp0);
@@ -238,6 +307,7 @@ int main()
     HRESULT hr = dev->Reset(&pp);
     Check("Reset succeeds after a pass", SUCCEEDED(hr), hr);
     Check("frame copy released", g_tex == NULL, 0);
+    Check("bloom and exposure targets released", g_bl[0] == NULL && g_lum == NULL && g_ad[0] == NULL, 0);
     dev->BeginScene(); SceneEdge(dev); dev->EndScene();
     drew = Pass(dev, true, true);
     Check("pass draws again after Reset", drew, drew);

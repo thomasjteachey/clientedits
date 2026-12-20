@@ -1,52 +1,214 @@
--- CenturionGraphics.lua: one switch for every Centurion graphics change, on the
--- Video > Effects page (title row, right). Today it switches the client-tweaks
--- DLL's lighting (ambient occlusion + sun shadows, src/lighting.cpp) and its
--- edge anti-aliasing + sharpening (src/postfx.cpp); later graphics work hangs off
--- the same CVar.
+-- CenturionGraphics.lua: Video > Effects > Centurion Graphics, the page for
+-- every Centurion graphics change made by the client-tweaks DLL: the master
+-- switch, the lighting (src/lighting.cpp) and the image pass (src/postfx.cpp).
 --
--- centurionGraphics is registered by the DLL (src/lighting.cpp), which reads it
--- every frame and saves it to AnimSpeedFix.ini [Lighting] Enabled. The box acts
--- at once - no Okay/Apply, no restart - and stays hidden on a client without the
--- DLL, where GetCVar would raise for the unknown name.
+-- Each control is a CVar the DLL registers (centurionGraphics in lighting.cpp,
+-- the rest in gfxoptions.cpp) before FrameXML loads. The DLL reads them every
+-- 250 ms and saves them to AnimSpeedFix.ini, so every change acts at once: no
+-- Okay/Apply, no restart. On a client without the DLL, GetCVar raises for the
+-- unknown names, and the page is not added at all.
+--
+-- Bloom replaces the game's own Full-Screen Glow: while Centurion graphics and
+-- Bloom are both on, ffxGlow is off; switching either off turns the glow back
+-- on, so the two never stack and turning ours off never leaves the game bare.
+--
+-- The panel area is 413 x 428 (OptionsFrameTemplate): two columns.
 
-local CVAR = "centurionGraphics";
+local MASTER = "centurionGraphics";
 
-local function Value()
-	local ok, value = pcall(GetCVar, CVAR);
+local function Get(cvar)
+	local ok, value = pcall(GetCVar, cvar);
 	if ok then
 		return value;
 	end
 end
 
-local panel = VideoOptionsEffectsPanel;
-if panel then
-	local box = CreateFrame("CheckButton", "VideoOptionsEffectsPanelCenturionGraphics", panel,
-		"OptionsSmallCheckButtonTemplate");
-	box:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -150, -12);
-	_G[box:GetName().."Text"]:SetText("Centurion graphics");
-	box.tooltipText = "Centurion's graphics: soft shadows where things meet (ambient "..
-		"occlusion), sun shadows cast by nearby objects, smooth edges instead of "..
-		"jagged ones (anti-aliasing) and sharper textures.\n\n"..
-		"Takes effect at once. Needs Direct3D 9 (not d3d9ex) and Multisampling off.";
+if ( not VideoOptionsFrame or not VideoOptionsEffectsPanel or Get(MASTER) == nil ) then
+	return;
+end
 
-	box:SetScript("OnClick", function(self)
-		if self:GetChecked() then
-			PlaySound("igMainMenuOptionCheckBoxOn");
-		else
-			PlaySound("igMainMenuOptionCheckBoxOff");
+local panel = CreateFrame("Frame", "VideoOptionsCenturionGraphicsPanel", VideoOptionsFramePanelContainer);
+panel.name = "Centurion Graphics";
+panel.parent = VideoOptionsEffectsPanel.name;
+panel:Hide();
+
+local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge");
+title:SetPoint("TOPLEFT", 16, -16);
+title:SetText("Centurion Graphics");
+
+local subtitle = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
+subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8);
+subtitle:SetPoint("RIGHT", panel, "RIGHT", -24, 0);
+subtitle:SetJustifyH("LEFT");
+subtitle:SetJustifyV("TOP");
+subtitle:SetHeight(24);
+subtitle:SetText("Centurion's own lighting and image effects, on top of the game's. Every change takes effect at once.");
+
+local checks, sliders = {}, {};
+
+local function SyncGlow()
+	local ours = Get(MASTER) == "1" and Get("centurionBloom") == "1";
+	SetCVar("ffxGlow", ours and "0" or "1");
+end
+
+local function Check(name, cvar, label, tip, anchor, x, y, glow)
+	local check = CreateFrame("CheckButton", "VideoOptionsCenturionGraphics"..name, panel,
+		"OptionsCheckButtonTemplate");
+	check:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", x, y);
+	_G[check:GetName().."Text"]:SetText(label);
+	check.tooltipText = tip;
+	check.cvar = cvar;
+	check:SetScript("OnClick", function(self)
+		local on = self:GetChecked() and true or false;
+		PlaySound(on and "igMainMenuOptionCheckBoxOn" or "igMainMenuOptionCheckBoxOff");
+		SetCVar(cvar, on and "1" or "0");
+		if ( glow ) then
+			SyncGlow();
 		end
-		SetCVar(CVAR, self:GetChecked() and "1" or "0");
+		panel.refresh(panel);
 	end);
+	tinsert(checks, check);
+	return check;
+end
 
-	local function Refresh()
-		local value = Value();
-		if value == nil then
-			box:Hide();
-		else
-			box:Show();
-			box:SetChecked(value == "1");
+local function Slider(name, cvar, label, tip, lo, hi, step, anchor, x, y)
+	local slider = CreateFrame("Slider", "VideoOptionsCenturionGraphics"..name, panel, "OptionsSliderTemplate");
+	slider:SetWidth(160);
+	slider:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", x, y);
+	slider:SetMinMaxValues(lo, hi);
+	slider:SetValueStep(step);
+	slider.tooltipText = tip;
+	slider.cvar = cvar;
+	_G[slider:GetName().."Low"]:SetText("Low");
+	_G[slider:GetName().."High"]:SetText("High");
+	_G[slider:GetName().."Text"]:SetText(label);
+	slider:SetScript("OnValueChanged", function(self, value)
+		value = math.floor(value / step + 0.5) * step;
+		if ( not self.loading ) then
+			SetCVar(cvar, format("%.2f", value));
+		end
+	end);
+	tinsert(sliders, slider);
+	return slider;
+end
+
+-- Master switch
+local master = Check("Master", MASTER, "Centurion graphics",
+	"Switches every effect on this page on or off.\n\n"..
+	"Needs Direct3D 9 (not d3d9ex) and Multisampling off: the anti-aliasing below takes its place.",
+	subtitle, -2, -10, true);
+
+-- Left column: lighting, then edges
+local lighting = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+lighting:SetPoint("TOPLEFT", master, "BOTTOMLEFT", 2, -14);
+lighting:SetText("Lighting");
+
+local ao = Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
+	"Soft shadows where things meet: corners, under ledges, around feet.", lighting, -2, -6);
+local sun = Check("SunShadows", "centurionSunShadows", "Sun shadows",
+	"Sharp shadows from the sun and moon, cast by everything nearby, in place of the game's own.\n\n"..
+	"Off gives the game's own shadows back.", ao, 0, -2);
+local contact = Check("ContactShadows", "centurionContactShadows", "Contact shadows",
+	"Fine shadows from small details the sun shadows are too coarse for.", sun, 0, -2);
+
+local edges = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+edges:SetPoint("TOPLEFT", contact, "BOTTOMLEFT", 2, -14);
+edges:SetText("Edges");
+
+local aa = Check("AntiAlias", "centurionAntiAlias", "Anti-aliasing",
+	"Smooth edges instead of jagged ones. The text and icons of the interface are never blurred.", edges, -2, -6);
+local sharpen = Check("Sharpen", "centurionSharpen", "Sharpening",
+	"Crisper textures, without bright or dark outlines around edges.", aa, 0, -2);
+local sharpenAmount = Slider("SharpenAmount", "centurionSharpenAmount", "Sharpening strength",
+	"How strongly textures are sharpened.", 0, 1.5, 0.05, sharpen, 4, -18);
+
+-- Right column: the look
+local look = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+look:SetPoint("TOPLEFT", lighting, "TOPLEFT", 200, 0);
+look:SetText("Look");
+
+local tone = Check("ToneMap", "centurionToneMap", "Filmic tone mapping",
+	"A film-like curve: deeper shadows, brighter highlights, and bright light that rolls off to white "..
+	"instead of clipping.", look, -2, -6);
+local grade = Check("ColorGrade", "centurionColorGrade", "Color grading",
+	"Colours follow each zone's own light: shadows take on the sky's colour and lit areas the sun's, "..
+	"so Duskwood looks cold, Tanaris warm, and night blue.", tone, 0, -2);
+local exposure = Check("AutoExposure", "centurionAutoExposure", "Auto exposure",
+	"Your eyes adjust: stepping into a dark cave starts dim and opens up, stepping out into the sun "..
+	"starts bright and settles.", grade, 0, -2);
+local bloom = Check("Bloom", "centurionBloom", "Bloom",
+	"Bright light glows softly into its surroundings, wide and layered.\n\n"..
+	"Takes the place of the game's Full-Screen Glow, which it switches off (and back on when you turn Bloom off).",
+	exposure, 0, -2, true);
+local bloomAmount = Slider("BloomAmount", "centurionBloomAmount", "Bloom strength",
+	"How strongly bright light glows.", 0, 1.5, 0.05, bloom, 4, -18);
+
+-- Everything but the master switch follows it; a slider follows its box too.
+local function Refresh(self)
+	local on = Get(MASTER) == "1";
+	for _, check in ipairs(checks) do
+		check:SetChecked(Get(check.cvar) == "1");
+		if ( check ~= master ) then
+			if ( on ) then
+				BlizzardOptionsPanel_CheckButton_Enable(check, true);
+			else
+				BlizzardOptionsPanel_CheckButton_Disable(check);
+			end
 		end
 	end
-	panel:HookScript("OnShow", Refresh);
-	Refresh();
+	local owners = { [sharpenAmount] = sharpen, [bloomAmount] = bloom };
+	for _, slider in ipairs(sliders) do
+		slider.loading = true;
+		slider:SetValue(tonumber(Get(slider.cvar)) or 0);
+		slider.loading = nil;
+		if ( on and owners[slider]:GetChecked() ) then
+			BlizzardOptionsPanel_Slider_Enable(slider);
+		else
+			BlizzardOptionsPanel_Slider_Disable(slider);
+		end
+	end
 end
+
+local DEFAULTS = {
+	centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
+	centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.60",
+	centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
+	centurionBloom = "1", centurionBloomAmount = "0.50",
+};
+
+-- Changes apply at once, so Okay and Cancel have nothing to do; Defaults puts
+-- the effects back to how they ship (the master switch is left as it is).
+panel.okay = function() end;
+panel.cancel = function() end;
+panel.refresh = Refresh;
+panel.default = function(self)
+	for cvar, value in pairs(DEFAULTS) do
+		pcall(SetCVar, cvar, value);
+	end
+	SyncGlow();
+	Refresh(self);
+end;
+panel:SetScript("OnShow", Refresh);
+
+OptionsFrame_AddCategory(VideoOptionsFrame, panel);
+
+-- Show the page in the list without the player having to open Effects' [+].
+for _, category in ipairs(VideoOptionsFrame.categoryList) do
+	if ( category == VideoOptionsEffectsPanel ) then
+		category.collapsed = false;
+	elseif ( category.parent == VideoOptionsEffectsPanel.name ) then
+		category.hidden = false;
+	end
+end
+VideoOptionsFrame.categoryFrame:update();
+
+-- A player who had Centurion graphics on before Bloom existed still has the
+-- game's glow on: take it off once at login while both of ours are on.
+local login = CreateFrame("Frame");
+login:RegisterEvent("PLAYER_ENTERING_WORLD");
+login:SetScript("OnEvent", function(self)
+	self:UnregisterAllEvents();
+	if ( Get(MASTER) == "1" and Get("centurionBloom") == "1" ) then
+		SetCVar("ffxGlow", "0");
+	end
+end);

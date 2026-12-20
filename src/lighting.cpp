@@ -93,6 +93,7 @@
 #include <string.h>
 #include "lighting.h"
 #include "lighting_shaders.h"
+#include "gfxoptions.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteCreateDevice   = 0x0068F4DE;
@@ -192,6 +193,13 @@ static float g_smBias        = 0.05f;   // yards along the light
 static float g_smSlopeBias   = 3.0f;    // D3DRS_SLOPESCALEDEPTHBIAS while drawing casters (the filter reaches 2 texels)
 static float g_smNormalOffset = 1.5f;   // texels along the surface normal before the lookup
 static float g_contactLength = 1.0f;    // the screen-space march's reach with the map on (yards)
+// The Video > Effects > Centurion Graphics switches (gfxoptions.cpp writes them
+// to the ini): ambient occlusion, the sun shadow map, the short contact march.
+// Sun shadows off gives the client its own shadows back.
+static int   g_optAO         = 1;
+static int   g_optSun        = 1;
+static int   g_optContact    = 1;
+#define SM_ON (g_smEnabled && g_optSun)
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -395,6 +403,9 @@ static void ReadSettings()
     g_smNormalOffset = IniFloat("ShadowNormalOffset", 1.5f, 0.0f, 8.0f);
     g_smDynamic     = IniInt  ("ShadowDynamic",   0,     0, 1);
     g_contactLength = IniFloat("ContactLength",   1.0f,  0.0f, 60.0f);
+    g_optAO         = IniInt  ("AmbientOcclusion", 1,    0, 1);
+    g_optSun        = IniInt  ("SunShadows",      1,     0, 1);
+    g_optContact    = IniInt  ("ContactShadows",  1,     0, 1);
     if (g_smCascades > 1 && g_smSize * 2 > 4096) g_smSize = 2048;
     if (g_aoFadeEnd <= g_aoFadeStart) g_aoFadeEnd = g_aoFadeStart + 1.0f;
     if (g_shFadeEnd <= g_shFadeStart) g_shFadeEnd = g_shFadeStart + 1.0f;
@@ -845,7 +856,7 @@ static void ArmCapture(IDirect3DDevice9* dev)
 {
     DropRecording();
     g_capDev = dev;
-    if (!g_active || !g_smEnabled || !g_ownDepth || g_failed || !g_smHooked)
+    if (!g_active || !SM_ON || !g_ownDepth || g_failed || !g_smHooked)
         return;
     if (FAILED(dev->GetVertexShaderConstantF(0, &g_capInitF[0][0], 256)) ||
         FAILED(dev->GetVertexShaderConstantI(0, &g_capInitI[0][0], 16)) ||
@@ -1808,7 +1819,7 @@ static void LightSkip(const char* why)
 static void LightWindow()
 {
     if (!g_shOk) { LightSkip("the game's shadow scene is not hooked"); return; }
-    if (g_failed || !g_active || !g_smEnabled) { LightSkip("lighting or the shadow map is off"); return; }
+    if (g_failed || !g_active || !SM_ON) { LightSkip("lighting or the shadow map is off"); return; }
     if (g_inPass) { LightSkip("inside our own pass"); return; }
     if (!g_prevCasOk) { LightSkip("no cascades fitted yet (no sun, or the first frame)"); return; }
     if (kShSetupFn != kShSetupExpect || kShCullFn != kShCullExpect || kShRenderFn != kShRenderExpect) {
@@ -2263,6 +2274,8 @@ static void PollControls()
         }
     }
 
+    GfxOptions_Poll();                 // after the master switch: its ini write must not hide ours
+
     if (now - g_lastTick < 1000)
         return;
     g_lastTick = now;
@@ -2392,7 +2405,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     float split = 0, distance = 0;
     LARGE_INTEGER t0, t1, freq;
     QueryPerformanceCounter(&t0);
-    bool fitted = g_smEnabled && g_smHooked && in.shadowW > 0 && BuildCascades(in, cas, cascades, split, distance);
+    bool fitted = SM_ON && g_smHooked && in.shadowW > 0 && BuildCascades(in, cas, cascades, split, distance);
     Cascade lcas[2] = {};
     bool live = fitted && g_smTex && LightMapLive(cascades) && LightCascades(in, lcas, cascades);
     g_lastLive = live;
@@ -2490,7 +2503,12 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         { in.proj[0], in.proj[5], in.proj[8], in.proj[9] },
         { in.depthA, in.depthB, in.farLimit, (float)g_lowW / dd.Width },
         { in.sunV[0], in.sunV[1], in.sunV[2], in.shadowW },
-        { g_aoRadius, g_aoStrength, map ? g_contactLength : g_shLength, g_shThickness },
+        { g_aoRadius, g_optAO ? g_aoStrength : 0.0f,
+          // the march: short with the map; the whole shadow without it, unless the
+          // page switched sun shadows off (then contact only, or nothing)
+          map ? (g_optContact ? g_contactLength : 0.0f)
+              : g_optSun ? g_shLength : g_optContact ? g_contactLength : 0.0f,
+          g_shThickness },
         { g_aoFadeStart, g_aoFadeEnd, g_shFadeStart, g_shFadeEnd },
         { in.ambL, in.dirL, (float)g_debug, (float)(g_frameNo & 63) },
         { (float)g_lowW, (float)g_lowH, 1.0f / g_lowW, 1.0f / g_lowH },
@@ -2709,7 +2727,7 @@ static void RunPass(IDirect3DDevice9* dev)
     float sunUp = sunElev * 5.0f;
     sunUp = sunUp < 0 ? 0 : sunUp > 1 ? 1 : sunUp;
     float ambL = Luminance(kAmbientColor), dirL = Luminance(kDirectColor);
-    float shadowW = (sl > 1e-4f && dirL > 0.01f) ? g_shStrength * sunUp * g_outdoor : 0.0f;
+    float shadowW = (sl > 1e-4f && dirL > 0.01f && (g_optSun || g_optContact)) ? g_shStrength * sunUp * g_outdoor : 0.0f;
     {
         // a frame whose light differs sharply from the last one (the whole scene dims)
         DWORD ambC = kAmbientColor, dirC = kDirectColor;
@@ -2798,9 +2816,9 @@ static void __cdecl Lighting_Frame()
     ++g_frameNo;
     __try {
         PollControls();
-        StockShadows(g_active && g_smEnabled && g_smHooked && g_ownDepth &&
+        StockShadows(g_active && SM_ON && g_smHooked && g_ownDepth &&
                      !(g_layoutBad[kLayoutT] && g_layoutBad[kLayoutR]));
-        if (!g_active)
+        if (!g_active || (!g_optAO && !g_optSun && !g_optContact))
             return;
         BYTE* gx = kGxDevice;
         if (!gx)

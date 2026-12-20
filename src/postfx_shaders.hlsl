@@ -126,3 +126,173 @@ float4 PS(float2 uv : TEXCOORD0) : COLOR
     float blend = max(edgeBlend, subBlend);
     return float4(Tap(uv + across * blend), 1);
 }
+
+// ===================================================================== grading
+// The image half that runs before the anti-aliasing (postfx.cpp RunPass): bloom,
+// auto exposure, colour grading and the filmic curve, all in one full-screen
+// draw (PS_Grade) fed by a small bloom chain and a 1x1 exposure pair.
+//
+// The client draws an 8-bit, display-gamma frame, so there is no real HDR to
+// tone map: the curve works on what is there. Linear = gamma 2.2. The bloom
+// and the exposure can push linear values past 1; the shoulder rolls them off
+// instead of clipping, and the contrast curve (a sigmoid around grey, in gamma
+// space, on luminance so hues stay put) gives the toe and the punch.
+//
+// Exposure is transient only: display = scene * (now / adapted)^strength, so a
+// scene the eye has settled into looks exactly as the artists lit it; walking
+// into a cave starts too dark and opens up, walking out starts too bright.
+
+sampler2D BloomTex : register(s1);
+sampler2D LumNow   : register(s2);
+sampler2D LumAdapt : register(s3);
+
+float4 gFlags  : register(c0);   // x: tone curve on, y: grade strength (0 off), z: bloom gain (0 off), w: exposure on
+float4 gAmb    : register(c1);   // the zone's ambient light as a tint (luminance 1)
+float4 gDir    : register(c2);   // the zone's direct (sun/moon) light as a tint
+float4 gTone   : register(c3);   // x: contrast power, y: shoulder knee (linear), z: exposure strength, w: log2 min exposure
+float4 gTone2  : register(c4);   // x: log2 max exposure
+
+static const float3 kLumaW = float3(0.2126, 0.7152, 0.0722);
+
+float3 ToLin(float3 c) { return pow(max(c, 0), 2.2); }
+float3 ToGamma(float3 c) { return pow(max(c, 0), 1.0 / 2.2); }
+
+float4 PS_Grade(float2 uv : TEXCOORD0) : COLOR
+{
+    float3 lin = ToLin(tex2Dlod(Frame, float4(uv, 0, 0)).rgb);
+
+    if (gFlags.z > 0)
+        lin += tex2Dlod(BloomTex, float4(uv, 0, 0)).rgb * gFlags.z;
+
+    if (gFlags.w > 0) {
+        float now = tex2Dlod(LumNow, float4(0.5, 0.5, 0, 0)).r;
+        float ad  = tex2Dlod(LumAdapt, float4(0.5, 0.5, 0, 0)).r;
+        lin *= exp2(clamp((now - ad) * gTone.z, gTone.w, gTone2.x));
+    }
+
+    if (gFlags.y > 0) {
+        // split toning from the zone's own light: shadows lean toward the
+        // ambient colour, lit areas toward the sun's (Duskwood blue, Tanaris
+        // gold), then a little vibrance on the duller colours
+        float L = dot(lin, kLumaW);
+        float3 tint = lerp(gAmb.rgb, gDir.rgb, smoothstep(0.03, 0.5, L));
+        lin *= lerp(float3(1, 1, 1), tint, gFlags.y);
+        float mx = max(lin.r, max(lin.g, lin.b)), mn = min(lin.r, min(lin.g, lin.b));
+        float sat = (mx - mn) / max(mx, 1e-4);
+        float L2 = dot(lin, kLumaW);
+        lin = max(lerp(L2.xxx, lin, 1 + 0.35 * gFlags.y * (1 - sat)), 0);
+    }
+
+    float3 g;
+    if (gFlags.x > 0) {
+        // shoulder: soft roll-off above the knee, on luminance (hue kept), with
+        // the brightest values drifting toward white as film does
+        float L = dot(lin, kLumaW);
+        float k = gTone.y;
+        float Lr = L <= k ? L : k + (1 - k) * (1 - exp(-(L - k) / (1 - k)));
+        lin *= L > 1e-5 ? Lr / L : 1;
+        float m = max(lin.r, max(lin.g, lin.b));
+        if (m > 1)
+            lin = lerp(lin / m, float3(1, 1, 1), saturate(m - 1));
+        g = ToGamma(lin);
+        // contrast: a sigmoid around mid grey on luminance (0 and 1 stay put)
+        float Lg = saturate(dot(g, kLumaW));
+        float p = gTone.x;
+        float a = pow(Lg, p), b = pow(1 - Lg, p);
+        float Lc = a / max(a + b, 1e-5);
+        g *= Lg > 1e-4 ? Lc / Lg : 1;
+    } else {
+        g = ToGamma(lin);
+    }
+    return float4(saturate(g), 1);
+}
+
+// ---------------------------------------------------------------- bloom chain
+float4 cSrcTexel : register(c0);   // source 1/w, 1/h
+float4 cBloom    : register(c1);   // x: threshold (linear), y: knee
+
+// full frame -> half size: average of 4 taps, keep only what is over the threshold
+float4 PS_Prefilter(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 h = cSrcTexel.xy * 0.5;
+    float3 c = tex2Dlod(Frame, float4(uv + float2(-h.x, -h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( h.x, -h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2(-h.x,  h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( h.x,  h.y), 0, 0)).rgb;
+    float3 lin = ToLin(c * 0.25);
+    float br = max(lin.r, max(lin.g, lin.b));
+    float knee = cBloom.y;
+    float soft = clamp(br - cBloom.x + knee, 0, 2 * knee);
+    soft = soft * soft / (4 * knee + 1e-4);
+    float w = max(soft, br - cBloom.x) / max(br, 1e-4);
+    return float4(lin * w, 1);
+}
+
+// one level down (dual filter): centre x4 + four diagonal taps
+float4 PS_Down(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 h = cSrcTexel.xy;
+    float3 c = tex2Dlod(Frame, float4(uv, 0, 0)).rgb * 4 +
+               tex2Dlod(Frame, float4(uv + float2(-h.x, -h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( h.x, -h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2(-h.x,  h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( h.x,  h.y), 0, 0)).rgb;
+    return float4(c / 8, 1);
+}
+
+// one level up (tent), added onto the level below by the blend state
+float4 PS_Up(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 h = cSrcTexel.xy;
+    float3 c = tex2Dlod(Frame, float4(uv + float2(-2 * h.x, 0), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( 2 * h.x, 0), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2(0, -2 * h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2(0,  2 * h.y), 0, 0)).rgb +
+              (tex2Dlod(Frame, float4(uv + float2(-h.x, -h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( h.x, -h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2(-h.x,  h.y), 0, 0)).rgb +
+               tex2Dlod(Frame, float4(uv + float2( h.x,  h.y), 0, 0)).rgb) * 2;
+    return float4(c / 12, 1);
+}
+
+// --------------------------------------------------------------- exposure
+float4 cAdapt : register(c0);   // x: seconds since last frame, y: darkening time, z: brightening time, w: history valid
+
+// full frame -> 32x32 of log2 luminance (16 taps per cell)
+float4 PS_Lum(float2 uv : TEXCOORD0) : COLOR
+{
+    float s = 0;
+    [unroll] for (int y = 0; y < 4; ++y)
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float2 o = (float2(x, y) - 1.5) * (1.0 / 128.0);
+            s += log2(dot(ToLin(tex2Dlod(Frame, float4(uv + o, 0, 0)).rgb), kLumaW) + 0.002);
+        }
+    return float4(s / 16, 0, 0, 1);
+}
+
+// 32x32 -> 1x1, weighted toward the centre of the screen (where the eye is)
+float4 PS_Avg(float2 uv : TEXCOORD0) : COLOR
+{
+    float s = 0, wsum = 0;
+    [loop] for (int y = 0; y < 32; ++y)
+        [loop] for (int x = 0; x < 32; ++x) {
+            float2 p = (float2(x, y) + 0.5) / 32.0;
+            float2 d = p - 0.5;
+            float w = 1.25 - dot(d, d) * 2;
+            s += tex2Dlod(Frame, float4(p, 0, 0)).r * w;
+            wsum += w;
+        }
+    return float4(s / wsum, 0, 0, 1);
+}
+
+// the eye: move the adapted value toward the current one, slower into the dark
+float4 PS_Adapt(float2 uv : TEXCOORD0) : COLOR
+{
+    float now = tex2Dlod(LumNow, float4(0.5, 0.5, 0, 0)).r;
+    float prev = tex2Dlod(LumAdapt, float4(0.5, 0.5, 0, 0)).r;
+    if (cAdapt.w < 0.5)
+        return float4(now, 0, 0, 1);
+    float tau = now < prev ? cAdapt.y : cAdapt.z;
+    float a = 1 - exp(-cAdapt.x / max(tau, 0.01));
+    return float4(lerp(prev, now, a), 0, 0, 1);
+}

@@ -28,6 +28,7 @@
 //
 // Build + run: scripts\lighting_offline_test.bat
 #include "../src/lighting.cpp"
+void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #include <d3dcommon.h>     // ID3DBlob, for compiling the test's geometry shaders
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
