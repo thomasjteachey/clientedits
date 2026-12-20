@@ -23,8 +23,8 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 |---|---|---|---|
 | Modern / Classic switch | Experience preset | `centurionGraphics` master switch | LIVE |
 | Global illumination ("Secondary Lighting") | Fair to Ultra, custom ray/probe tracer | Screen-space bounce light (`centurionGI`): only what is on screen bounces | LIVE, simpler than theirs |
-| Sun shadows | Low to Ultra High, terrain shadows | Low/High/Ultra: 2 cascades to 150-180 yd plus a far terrain map to 500 / 900 yd (Ultra: also buildings and models in view), off indoors | LIVE |
-| Soft shadows, quality levels | Quality levels | PCSS-style penumbra at High/Ultra, `centurionShadowQuality` | LIVE |
+| Sun shadows | 4 cascades or virtual shadow maps, an interior cascade, cloud shadows ([shader study](FOREVER_SUN_SHADOWS.md)) | Low/High/Ultra: 2 cascades to 150-180 yd plus a far terrain map to 500 / 900 yd (Ultra: also buildings and models in view), off indoors | LIVE |
+| Soft shadows, quality levels | Fixed Poisson PCF, 1/5/32 taps; no PCSS | PCSS-style penumbra at High/Ultra, `centurionShadowQuality` | LIVE |
 | Contact shadows | (not named) | Screen-space march | LIVE |
 | Ambient occlusion | SSAO levels | Half-res hemisphere SSAO, on/off | LIVE |
 | Ray-traced shadows | Removed from Forever (1 Oct) | none | no gap |
@@ -62,6 +62,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 |---|---|---|---|
 | Bounce light beyond the screen | Probe GI needs world data we do not have. | L | No (screen-space bounce shipped) |
 | Shadow check in a real client | Range, softness and cost are only tested offline. | S | Yes |
+| Sun shadow parity (shader study, docs/FOREVER_SUN_SHADOWS.md) | Shade takes the ambient hue (per-channel), texture bumps in the sun N.L, cloud shadows, normal offset by angle; later indoors + more cascades | S-M each | Yes, shade colour first |
 | Volumetric fog + god rays | Half-res ray march through the existing sun shadow atlas in `atmosphere.cpp`, plus point lights as fog glow; god rays fall out of it | M | Yes |
 | Weather | Done (docs/WEATHER_RE.md); left: per-pixel roof test, sandstorm, weather-reactive fog | M-L | Yes |
 | Underwater and wakes | Hook the underwater path at `0x4F91B0` (fog by depth, caustics on the floor, surface from below); ripple texture fed by unit positions | M | Yes |
