@@ -150,12 +150,12 @@ plus 0.2 grey, plus the highlight.
 | Reflection | 1-tap SSR at 128 yd, <= 60 deg from level, else sky colour; then 60 % water colour | 22-step SSR march, else the sky along the top of the screen; mirror-like | our march kept; Forever's angle limit and the 60 % lean to the water colour |
 | Depth colour | depth texture -> shallow / deep colour and opacity (light data), lit by ambient + sun | `1 - exp(-thickness x 0.09 / 0.2)` -> shallow / deep colour, unlit, lerped over a tinted refraction | vertical depth -> shallow / deep colour at the light's opacity (0.5 / 0.75 -> 1); not multiplied by ambient + sun (below) |
 | Refraction | screen push `0.1 k N.xy`, k from relative depth; dropped if in front | `slope x 45 px`, scaled by depth/1.5 and distance | Forever's |
-| Sun | `pow 90` + calm sheen, times fr; diffuse on W | `pow 450 x 2.2`, pin-point sparkles | Forever's |
-| Foam | foam texture added in the band `D (1 - V.z) < 2.5 (0.2 + 0.5 fr)`, to 150 yd | threshold on noise in a band `vertical < 0.4 / 0.8 yd`, pulsing, blended to light colour, to 90 yd | Forever's band, strength (0.5 lake, 1 ocean) and fade; our noise as the foam texture, added (lit, so it does not glow at night) |
+| Sun | `pow 90` + calm sheen, times fr, x specular colour x 2.5 lake / 2 sea; diffuse on W x 0.5 lake / 1 sea | `pow 450 x 2.2`, pin-point sparkles | Forever's diffuse (0.5 / 1, on the sun colour: exact); highlight x 2.5 / 2 x 0.5 (its specular colour, cb1[5], is not ours to see; at full 2.5 the calm water blew out to a white disc in a daytime render, so the sea keeps our old level and the lake is 1.25 times it, as in the data) |
+| Foam | foam texture added in the band `D (1 - V.z) < 2.5 (0.2 + 0.5 fr)`, to 150 yd | threshold on noise in a band `vertical < 0.4 / 0.8 yd`, pulsing, blended to light colour, to 90 yd | none, as in Forever's data (float 1 = 0 for Water and Ocean); Debug 2 still shows the band |
 | Edge | alpha `smoothstep(0, 1.2 (0.2 + 0.5 fr), D)` | `vertical / 0.2 yd` | Forever's |
 | Shallows | (2977220) normal bent back to flat over `D (1 - V.z) < 1 + fr` | full waves to the edge | Forever's fade, and also within the first 0.4 yd straight down (from a low camera the view depth over a gentle beach is long, and waves came back a hand's depth from the waterline); refraction push fades with it and never lands on dry ground |
 | See-through shore | n/a (its own depth texture) | the client's own shallows let the beach show; ours painted water and wakes over it | the mask's alpha gathers the client's own blend alpha; where under 0.45 our water fades out and no waves or wakes run (the player sees beach there). If the client ever stops blending by alpha, the log says so and the fade is off |
-| Ripples | GPU height-map sim, 2 cascades | analytic rings from unit movement | unchanged rings, but they die in the shallows (gone under 0.05 yd, full by 0.5 yd) so a wading unit's wake does not run up the beach |
+| Ripples | GPU height-map sim, 2 cascades | analytic rings from unit movement | unchanged rings, but they die in the shallows (gone under 0.05 yd, full by 0.5 yd) and only where the water has fully faded in, so a wading or running unit's wake does not run up the beach |
 | Fog | froxel / analytic fog | the world's linear fog, then far water back to the client's own | unchanged |
 | Magma / slime | own textured family | the client's own, soft edge, dull glint | unchanged |
 
@@ -173,7 +173,5 @@ plus 0.2 grey, plus the highlight.
   the water went near black. The sun's diffuse term on the colour is kept.
 - **The second light on the reflection** and the vertex colour: 3.3.5 has
   no such inputs for us.
-- **Forever's diffuse, specular and foam strengths** (slots 14, 15, 1 above:
-  0.5 / 1, 2.5 / 2, no foam): ours stay at diffuse 0.2, specular 1, foam
-  0.5 lake / 1.0 ocean, chosen for the 3.3.5 look before the slot mapping was
-  known. The wave strengths (slots 11 and 9) are ported.
+- **Forever's specular colour** (cb1[5].xyz): not visible from data; our
+  highlight takes the sun colour x 0.5 in its place (see the Sun row).

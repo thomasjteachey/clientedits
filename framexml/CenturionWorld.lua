@@ -150,7 +150,7 @@ if ( HAS_WATER ) then
 
 	local waterBox = Check("Water", "centurionWater", "Realistic water",
 		"Lakes, rivers and the sea show what lies under them, clear in the shallows and deep in their own "..
-		"colour, with waves, foam along the shore and the sun glinting on them. Magma and slime keep their "..
+		"colour, with calm waves and the sun glinting on them, as in WoW Forever. Magma and slime keep their "..
 		"look, with soft edges.\n\nOff gives the game's own water back.", water, -2, -6);
 	local reflections = Check("WaterReflections", "centurionWaterReflections", "Reflections",
 		"The water mirrors the sky, the shore and everything standing by it.", waterBox, 0, -2);

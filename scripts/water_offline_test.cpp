@@ -387,17 +387,23 @@ int main()
 
     printf("zone water colours + fog\n");
     {
+        // with the sun off: the colour's source, not how the sun lights it
+        static DWORD noSunStock[W * H];
+        g_testNoSun = true;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, noSunStock);
         g_testLiquid = true;
         Frame_(dev, true, g_lakePs, lake, false);
         Grab(dev, tmp);
+        g_testNoSun = false;
         SaveBmp("lake_zonecolour", tmp);
         // distance to the river's deep colour (0.35, 0.08, 0.22), with and without the zone's colours
         double dOwn = 0, dStock = 0, shOwn = 0;
         for (UINT x = 40; x < W - 40; ++x) {
-            DWORD a = tmp[farRow * W + x], b = out[farRow * W + x];
+            DWORD a = tmp[farRow * W + x], b = noSunStock[farRow * W + x];
             dOwn += fabs(Ch(a, 0) - 0.35) + fabs(Ch(a, 1) - 0.08) + fabs(Ch(a, 2) - 0.22);
             dStock += fabs(Ch(b, 0) - 0.35) + fabs(Ch(b, 1) - 0.08) + fabs(Ch(b, 2) - 0.22);
-            shOwn += Dist(tmp[nearRow * W + x], out[nearRow * W + x]);
+            shOwn += Dist(tmp[nearRow * W + x], noSunStock[nearRow * W + x]);
         }
         dOwn /= W - 80; dStock /= W - 80; shOwn /= W - 80;
         Check("deep: toward the zone's deep colour, not the client's frame (distance ratio)", dOwn < dStock * 0.8,
@@ -437,8 +443,8 @@ int main()
             foamNear = fmax(foamNear, row / (W - 80));
         }
         for (UINT x = 40; x < W - 40; ++x) foamFar = fmax(foamFar, Ch(dbg[farRow * W + x], 2));
-        Check("forever foam: a band along the shore (Debug 2 foam >= 0.3)", foamNear >= 0.3, foamNear);
-        Check("forever foam: none out in the deep (Debug 2 foam max <= 0.02)", foamFar <= 0.02, foamFar);
+        Check("forever shore band (no foam on it: Forever's data) along the shore (Debug 2 >= 0.3)", foamNear >= 0.3, foamNear);
+        Check("forever shore band: none out in the deep (Debug 2 max <= 0.02)", foamFar <= 0.02, foamFar);
         // the waves die down toward the waterline (Debug 3: blue = how much of
         // the waves are left), and further out they move (the wave strength is
         // the liquid's own, as in Forever: calm, but there)

@@ -172,9 +172,11 @@ float4 Ripples(float3 rel)
 //   shallows   the waves and the wakes die down toward the waterline
 //              (Forever's 2977220);
 //   reflection 0.1 + 0.5 fr of a reflection that is itself 60 % water colour;
-//   highlight  pow(N.H, 90) plus a sheen on calm water, both times fr;
-//   foam       added along the shore where the water is shallower than
-//              2.5 (0.2 + 0.5 fr) yd, fading out by 150 yd;
+//   sun        diffuse on the water's colour x 0.5 lake / 1 sea, and
+//              pow(N.H, 90) plus a sheen on calm water, times fr, x 2.5 lake /
+//              2 sea (Forever's LiquidType floats 14 and 15; the highlight
+//              also x 0.5 for the specular colour we cannot see);
+//   foam       none: Forever's Water and Ocean data set its strength to 0;
 //   edge       the water fades in over the first 1.2 (0.2 + 0.5 fr) yd.
 float4 PS_Water(float2 vpos : VPOS) : COLOR
 {
@@ -316,26 +318,26 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
         refl = lerp(refl, waterC, 0.6);                       // Forever: reflections lean to the water's colour
         col = lerp(body, refl, 0.1 + 0.5 * fr);
         col += saturate(dot(nw, float3(dot(cV2W[0].xyz, cSun.xyz), dot(cV2W[1].xyz, cSun.xyz), sunUp)))
-             * 0.2 * cSunCol.rgb * waterC * cSun.w;              // the sun on the water's own colour
+             * (ocean > 0.5 ? 1.0 : 0.5) * cSunCol.rgb * waterC * cSun.w;   // the sun on the water's own colour
+                                                                         // (LiquidType float 14: 0.5 Water, 1 Ocean)
     }
 
     // the sun's highlight: broad (power 90) and strongest at grazing angles,
-    // plus a sheen on calm stretches
+    // plus a sheen on calm stretches, at the liquid's own strength
+    // (LiquidType float 15: 2.5 Water, 2 Ocean; Forever multiplies it by a
+    // specular colour we cannot see, so ours keeps its old level at the sea:
+    // x 0.5, and the lake 1.25 times the sea's, as in the data)
     float3 H = normalize(cSun.xyz + V);
     float glint = magma > 0.5 ? pow(saturate(dot(n, H)), 60) * 0.25
-                              : (pow(saturate(dot(n, H)), 90) + max(nw.z - 0.8, 0)) * fr;
+                              : (pow(saturate(dot(n, H)), 90) + max(nw.z - 0.8, 0)) * fr * (ocean > 0.5 ? 2.0 : 2.5) * 0.5;
     col += glint * cSun.w * cSunCol.rgb;
 
-    // foam along the shore, added: where the water is shallower than
-    // 2.5 (0.2 + 0.5 fr) yd along the view (more of it looking down), two
-    // drifting noise layers pushed by the waves, fading out by 150 yd
+    // no shore foam: Forever adds foam over the band where the water is
+    // shallower than 2.5 (0.2 + 0.5 fr) yd along the view, times LiquidType
+    // float 1, which is 0 for Water and Ocean (Debug 2 still shows the band)
     float4 wf = tex2D(sWave, wp.xy * 0.45 + t * float2(0.045, 0.028) - slope * 0.15);
-    float4 wg = tex2D(sWave, wp.xy * 0.19 + t * float2(-0.017, 0.023) + slope.yx * 0.2);
     float band = 1 - smoothstep(0.0, 2.5 * (0.2 + 0.5 * fr), dz * (1 - Vw.z));
-    float foamTex = pow(wf.b, 2.2) + pow(wg.b, 2.2);
-    float foam = band * (ocean > 0.5 ? 1.0 : 0.5) * (1.1 - min(dist / 150.0, 1.0)) * nw.z * (1 - magma);
     float3 light = saturate(cAmb.rgb + cSunCol.rgb * 0.6 * cSun.w);
-    col += light * foamTex * foam;
     // ripple crests catch the light; the churn right behind a swimmer is white
     col += light * saturate(rip.z) * 0.22;
     col = lerp(col, light * 0.95, rip.w * (0.35 + 0.5 * wf.b));
@@ -354,7 +356,7 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     if (cAmb.w > 2.5)
         col = float3(cov, shore, calm);
     else if (cAmb.w > 0.5)
-        col = cAmb.w > 1.5 ? float3(saturate(dz / 10.0), saturate(vert / 3.0), saturate(band * foam * 2.0))
+        col = cAmb.w > 1.5 ? float3(saturate(dz / 10.0), saturate(vert / 3.0), saturate(band * (1 - magma)))
                            : float3(lake, ocean, magma);
     return float4(col, 1);
 }
