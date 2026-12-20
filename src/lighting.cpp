@@ -96,6 +96,7 @@
 #include "atmosphere.h"
 #include "gfxoptions.h"
 #include "water.h"
+#include "renderscale.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteCreateDevice   = 0x0068F4DE;
@@ -1381,7 +1382,8 @@ static HRESULT __stdcall SetDSHook(IDirect3DDevice9* d, IDirect3DSurface9* s)
         g_saidAtlasAsDepth = true;
         s = g_depthSurf;
     }
-    g_curDepth = s;
+    // (render scale's stand-in for the depth counts as the client's own)
+    g_curDepth = RenderScale_ClientDepth(s);
     if (g_ownHold && s != g_smSurf) {       // ours read back and set again is not the game's
         if (s) s->AddRef();
         if (g_game.ds) g_game.ds->Release();
@@ -2340,6 +2342,7 @@ static HRESULT __stdcall CreateDeviceHook(IDirect3D9* d3d, UINT adapter, D3DDEVT
         pp ? (int)pp->MultiSampleType : -1,
         g_ownDepth ? "INTZ (ours)" : (wrapped ? "left to the wrapper" : "automatic (lighting off)"));
     if (SUCCEEDED(hr) && out && *out) {
+        RenderScale_HookDevice(*out);      // first: its hooks sit under all of ours
         HookReset(*out);
         g_dev = *out;
         if (g_ownDepth) {                  // idle unless the map is on: [Lighting] ShadowMap works live

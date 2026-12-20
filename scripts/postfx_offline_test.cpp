@@ -17,6 +17,12 @@
 //           still, then settles back to itself.
 //   reset   Reset succeeds after a pass (our pool-DEFAULT copy is released by
 //           the chained Reset hook) and the pass still works afterwards.
+//   scale   renderscale.cpp: the targets are swapped and put back; the client's
+//           calls (its cached back buffer and depth, its screen copy, viewport
+//           and scissor) land in the scaled ones; a texture target keeps the
+//           full depth; the outline mask follows. FSR: closer to a full-size
+//           render than a bilinear stretch, no overshoot, flat stays flat, and
+//           RCAS sharpens. Reset in the middle of a redirect succeeds.
 //
 // Build + run: scripts\postfx_offline_test.bat
 #include "../src/postfx.cpp"
@@ -130,6 +136,270 @@ static bool Pass(IDirect3DDevice9* dev, bool aa, bool sharpen)
     bool drew = RunPass(dev, aa, sharpen);
     dev->EndScene();
     return drew;
+}
+
+// ------------------------------------------------------------- render scale
+// Geometry in clip space (fixed function, identity transforms), so the viewport
+// sizes it: a slanted dark region on a light ground, a thin diagonal bar, and a
+// flat strip at the top.
+struct ClipVtx { float x, y, z; DWORD c; };
+
+static void ClipQuad(IDirect3DDevice9* dev, float x0, float y0, float x1, float y1, float x2, float y2,
+                     float x3, float y3, float z, DWORD c)
+{
+    ClipVtx v[4] = { { x0, y0, z, c }, { x1, y1, z, c }, { x2, y2, z, c }, { x3, y3, z, c } };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v, sizeof(ClipVtx));
+}
+
+static void SceneShapes(IDirect3DDevice9* dev, bool depthTest)
+{
+    D3DMATRIX id = {};
+    id._11 = id._22 = id._33 = id._44 = 1;
+    dev->SetTransform(D3DTS_WORLD, &id);
+    dev->SetTransform(D3DTS_VIEW, &id);
+    dev->SetTransform(D3DTS_PROJECTION, &id);
+    dev->SetVertexShader(NULL);
+    dev->SetPixelShader(NULL);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, NULL);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, depthTest ? D3DZB_TRUE : D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    ClipQuad(dev, -1, 1, 1, 1, 1, -1, -1, -1, 0.9f, Grey(0.75f));
+    ClipQuad(dev, -1, -0.1f, 1, -0.45f, 1, -1, -1, -1, 0.5f, Grey(0.2f));          // slanted region
+    ClipQuad(dev, -0.8f, 0.0f, -0.74f, 0.0f, -0.14f, 0.7f, -0.2f, 0.7f, 0.5f, Grey(0.1f));   // thin bar
+    ClipQuad(dev, 0.2f, 0.6f, 0.7f, 0.6f, 0.7f, 0.1f, 0.2f, 0.1f, 0.3f, Grey(0.4f));          // near square
+    if (depthTest)          // farther, over the near square: must stay hidden there
+        ClipQuad(dev, 0.3f, 0.5f, 0.6f, 0.5f, 0.6f, 0.2f, 0.3f, 0.2f, 0.6f, Grey(1.0f));
+}
+
+static double MeanError(const float* a, const float* b)
+{
+    double s = 0;
+    for (UINT i = 0; i < W * H; ++i) s += fabs(a[i] - b[i]);
+    return s / (W * H);
+}
+
+static void Range(const float* a, double& lo, double& hi)
+{
+    lo = 1; hi = 0;
+    for (UINT i = 0; i < W * H; ++i) { lo = fmin(lo, (double)a[i]); hi = fmax(hi, (double)a[i]); }
+}
+
+static bool SurfaceSize(IDirect3DDevice9* dev, bool depth, UINT& w, UINT& h, IDirect3DSurface9** same)
+{
+    IDirect3DSurface9* s = NULL;
+    HRESULT hr = depth ? dev->GetDepthStencilSurface(&s) : dev->GetRenderTarget(0, &s);
+    if (FAILED(hr) || !s) return false;
+    D3DSURFACE_DESC d = {};
+    s->GetDesc(&d);
+    w = d.Width; h = d.Height;
+    if (same) *same = s;
+    s->Release();
+    return true;
+}
+
+static void Draw(IDirect3DDevice9* dev, bool depthTest)
+{
+    dev->BeginScene();
+    SceneShapes(dev, depthTest);
+    dev->EndScene();
+}
+
+static void ScaleChecks(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS pp)
+{
+    static float native[W * H], easu[W * H], sharp[W * H], linear[W * H];
+    g_tone = g_grade = g_bloom = g_exposure = 0;
+    g_sharpen = 0; g_outline = 0;
+
+    printf("render scale: the redirect\n");
+    Check("hooked", RenderScale_HookDevice(dev), 1);
+    IDirect3DSurface9* bb = NULL, *ds = NULL, *cur = NULL;
+    dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+    dev->GetDepthStencilSurface(&ds);
+    dev->BeginScene(); dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0); dev->EndScene();
+    Draw(dev, true);
+    Grab(dev, native);
+
+    RenderScale_SetScale(1.0f);
+    Check("100 %: nothing is redirected", !RenderScale_Begin(dev) && !RenderScale_Active(), 0);
+    RenderScale_SetScale(0.67f);
+    Check("redirected", RenderScale_Begin(dev), RenderScale_Active());
+    UINT w = 0, h = 0, dw = 0, dh = 0;
+    IDirect3DSurface9* scene = NULL, *sceneDepth = NULL;
+    SurfaceSize(dev, false, w, h, &scene);
+    SurfaceSize(dev, true, dw, dh, &sceneDepth);
+    Check("colour and depth are scaled", w == (UINT)(W * 0.67f + 0.5f) && dw == w && dh == h, w);
+    Check("RenderScale_IsWorldTarget: the scaled target", RenderScale_IsWorldTarget(dev, scene), 1);
+    Check("ClientDepth: the scaled depth maps to the client's", RenderScale_ClientDepth(sceneDepth) == ds, 0);
+
+    // the client puts its cached pointers back
+    dev->SetRenderTarget(0, bb);
+    dev->SetDepthStencilSurface(ds);
+    dev->GetRenderTarget(0, &cur);
+    Check("the client's back buffer gives the scaled target", cur == scene, 0);
+    cur->Release();
+    dev->GetDepthStencilSurface(&cur);
+    Check("and its depth the scaled depth", cur == sceneDepth, 0);
+    cur->Release();
+
+    // a texture target of the client's (shadow map, portrait): full depth stays
+    IDirect3DTexture9* tex = NULL;
+    IDirect3DSurface9* texS = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL);
+    tex->GetSurfaceLevel(0, &texS);
+    dev->SetRenderTarget(0, texS);
+    dev->SetDepthStencilSurface(ds);
+    dev->GetDepthStencilSurface(&cur);
+    Check("a texture target keeps the full depth", cur == ds, 0);
+    cur->Release();
+    dev->SetRenderTarget(0, bb);
+    dev->SetDepthStencilSurface(ds);
+
+    D3DVIEWPORT9 full = { 0, 0, W, H, 0.0f, 1.0f }, got = {};
+    RenderScale_ClientViewport(dev, &full);
+    dev->GetViewport(&got);
+    Check("the client's full viewport is scaled", got.Width == w && got.Height == h, got.Width);
+    D3DVIEWPORT9 part = { 64, 32, 128, 64, 0.0f, 1.0f };
+    RenderScale_ClientViewport(dev, &part);
+    dev->GetViewport(&got);
+    Check("and a part of it", got.X == 43 && got.Width == 86, got.Width);
+    RECT sc = { 0, 0, (LONG)W, (LONG)H }, scGot = {};
+    dev->SetScissorRect(&sc);
+    dev->GetScissorRect(&scGot);
+    Check("and its scissor rectangle", scGot.right == (LONG)w && scGot.bottom == (LONG)h, scGot.right);
+    RenderScale_ClientViewport(dev, &full);
+
+    Draw(dev, true);
+    // the client's screen copy: the whole "back buffer" into its own texture
+    dev->SetRenderTarget(0, bb);
+    Check("its screen copy succeeds", SUCCEEDED(dev->StretchRect(bb, &sc, texS, NULL, D3DTEXF_NONE)), 0);
+    dev->SetRenderTarget(0, texS);
+    dev->SetDepthStencilSurface(ds);
+    Grab(dev, linear);                                  // the scaled picture, stretched bilinearly
+    dev->SetRenderTarget(0, bb);
+    dev->SetDepthStencilSurface(ds);
+    Check("the copy holds the world", MeanError(linear, native) < 0.03, MeanError(linear, native));
+
+    printf("render scale: FSR\n");
+    g_sharpen = 0;
+    dev->BeginScene();
+    bool drew = Upscale(dev);
+    dev->EndScene();
+    Check("EASU drew", drew, drew);
+    Check("redirect ended", !RenderScale_Active(), 0);
+    dev->GetRenderTarget(0, &cur);
+    Check("back buffer is back", cur == bb, 0);
+    cur->Release();
+    dev->GetDepthStencilSurface(&cur);
+    Check("full depth is back", cur == ds, 0);
+    cur->Release();
+    Grab(dev, easu);
+    Check("EASU is closer to the full-size render than a bilinear stretch",
+          MeanError(easu, native) < MeanError(linear, native), MeanError(easu, native) / MeanError(linear, native));
+    double nlo, nhi, lo, hi;
+    Range(native, nlo, nhi);
+    Range(easu, lo, hi);
+    Check("EASU: no overshoot past the darkest and lightest input", lo >= nlo - 1.5 / 255 && hi <= nhi + 1.5 / 255,
+          fmax(nlo - lo, hi - nhi));
+    Check("EASU: the flat strip stays flat (<= 1/255)", MaxDiffRows(native, easu, 0, 20) <= 1.01 / 255.0,
+          MaxDiffRows(native, easu, 0, 20));
+    Check("depth test held in the scaled target (square dark at its middle)",
+          easu[(int)(H * 0.325f) * W + (int)(W * 0.725f)] < 0.45f, easu[(int)(H * 0.325f) * W + (int)(W * 0.725f)]);
+
+    g_sharpen = 1; g_sharpenAmount = 0.6f;
+    RenderScale_Begin(dev);
+    RenderScale_ClientViewport(dev, &full);
+    Draw(dev, true);
+    dev->BeginScene();
+    drew = Upscale(dev);
+    dev->EndScene();
+    Grab(dev, sharp);
+    Check("EASU + RCAS drew", drew && g_upTex != NULL, drew);
+    double eEasu = 0, eSharp = 0;                        // edge contrast: mean |step| to the right neighbour
+    for (UINT y = 0; y < H; ++y)
+        for (UINT x = 0; x + 1 < W; ++x) {
+            double a = easu[y * W + x + 1] - easu[y * W + x], b = sharp[y * W + x + 1] - sharp[y * W + x];
+            eEasu += a * a;
+            eSharp += b * b;
+        }
+    Check("RCAS sharpens (squared gradients up)", eSharp > eEasu * 1.02, eSharp / eEasu);
+    Range(sharp, lo, hi);
+    // (RCAS keeps inside 0..1, not inside the neighbours' range: a hard edge rings a little)
+    Check("RCAS: edge ringing stays small (< 0.1 past the input range)", lo >= nlo - 0.1 && hi <= nhi + 0.1,
+          fmax(nlo - lo, hi - nhi));
+    Check("RCAS: the flat strip stays flat (<= 1/255)", MaxDiffRows(native, sharp, 0, 20) <= 1.01 / 255.0,
+          MaxDiffRows(native, sharp, 0, 20));
+
+    printf("render scale: the post pass and the outline on the scaled frame\n");
+    g_tone = 1;
+    RenderScale_Begin(dev);
+    Draw(dev, true);
+    dev->BeginScene();
+    drew = RunPass(dev, true, false);
+    bool up = Upscale(dev);
+    dev->EndScene();
+    Check("pass on the scaled frame, then the upscale", drew && up && g_w == w, g_w);
+    g_tone = 0;
+    {
+        // a unit in the middle, drawn through the outline's batch hook while
+        // redirected: the mask is scaled, the line lands on the full-size frame
+        static float plain[W * H], lined[W * H];
+        const ClipVtx q[4] = { { -0.2f, 0.3f, 0.5f, Grey(0.5f) }, { 0.2f, 0.3f, 0.5f, Grey(0.5f) },
+                               { 0.2f, -0.3f, 0.5f, Grey(0.5f) }, { -0.2f, -0.3f, 0.5f, Grey(0.5f) } };
+        const WORD idx[6] = { 0, 1, 2, 0, 2, 3 };
+        IDirect3DVertexBuffer9* vb = NULL; IDirect3DIndexBuffer9* ib = NULL; void* m = NULL;
+        dev->CreateVertexBuffer(sizeof(q), 0, D3DFVF_XYZ | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &vb, NULL);
+        dev->CreateIndexBuffer(sizeof(idx), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, NULL);
+        vb->Lock(0, 0, &m, 0); memcpy(m, q, sizeof(q)); vb->Unlock();
+        ib->Lock(0, 0, &m, 0); memcpy(m, idx, sizeof(idx)); ib->Unlock();
+        for (int lines = 0; lines < 2; ++lines) {
+            RenderScale_Begin(dev);
+            Draw(dev, true);
+            dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+            dev->SetStreamSource(0, vb, 0, sizeof(ClipVtx));
+            dev->SetIndices(ib);
+            g_nextDrawIdx = (DrawIdx_t)(*(void***)dev)[kVtDrawIdx];
+            g_curClass = 0;
+            dev->BeginScene();
+            OutlineDraw(dev, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+            g_curClass = -1;
+            if (lines)
+                Check("outline: the mask is the scaled target's size", g_maskUsed && g_maskW == w && g_maskH == h,
+                      g_maskW);
+            Upscale(dev);
+            if (lines) OutlineComposite(dev);
+            dev->EndScene();
+            Grab(dev, lines ? lined : plain);
+            OutlineEndFrame();
+        }
+        double line = 0;
+        for (UINT x = 96; x < 104; ++x) line = fmax(line, (double)(lined[101 * W + x] - plain[101 * W + x]));   // (over the dark ground)
+        Check("outline: the line is drawn on the full-size frame, beside the unit", line > 0.2, line);
+        Check("outline: the unit's middle untouched", fabs(lined[80 * W + 128] - plain[80 * W + 128]) <= 1.0f / 255,
+              lined[80 * W + 128]);
+        dev->SetStreamSource(0, NULL, 0, 0); dev->SetIndices(NULL);
+        vb->Release(); ib->Release();
+    }
+
+    printf("render scale: left open, and Reset in the middle\n");
+    RenderScale_Begin(dev);
+    dev->BeginScene();
+    RenderScale_End(true);                               // the world left before its end
+    dev->EndScene();
+    Check("the fallback stretch ends the redirect", !RenderScale_Active(), 0);
+    RenderScale_Begin(dev);
+    bb->Release(); ds->Release(); texS->Release(); tex->Release();
+    HRESULT hr = dev->Reset(&pp);
+    Check("Reset succeeds in the middle of a redirect", SUCCEEDED(hr) && !RenderScale_Active(), hr);
+    Check("and the next world redirects again", RenderScale_Begin(dev), 1);
+    RenderScale_End(false);
+    RenderScale_SetScale(1.0f);
+    RenderScale_Begin(dev);                              // gives the targets back
+    Check("Reset after giving them back", SUCCEEDED(dev->Reset(&pp)), 0);
 }
 
 int main()
@@ -374,6 +644,8 @@ int main()
     dev->BeginScene(); SceneEdge(dev); dev->EndScene();
     drew = Pass(dev, true, true);
     Check("pass draws again after Reset", drew, drew);
+
+    ScaleChecks(dev, pp);
 
     ReleaseAll();
     dev->Release();

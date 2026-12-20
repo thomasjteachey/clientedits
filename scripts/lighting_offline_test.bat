@@ -17,7 +17,7 @@ call "%VCVARS%" >nul
 pushd "%~dp0.."
 if not exist out\lighting_test mkdir out\lighting_test
 cl /nologo /O2 /MT /W3 /EHsc /Fo:out\lighting_test\ /Fe:out\lighting_test\LightingOfflineTest.exe ^
-   scripts\lighting_offline_test.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
+   scripts\lighting_offline_test.cpp src\renderscale.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
 pushd out\lighting_test
 rem "bench" as the argument: GPU time per quality level instead of the checks
 if "%~1"=="bench" (

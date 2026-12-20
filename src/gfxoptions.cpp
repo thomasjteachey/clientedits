@@ -58,6 +58,7 @@ static Option g_opts[] = {
     { "centurionOutline",        "PostFX",   "Outline",          "1",   0, 0 },
     { "centurionBrightness",     "PostFX",   "Brightness",       "50",  0.0f, 100.0f },
     { "centurionContrast",       "PostFX",   "UserContrast",     "50",  0.0f, 100.0f },
+    { "centurionRenderScale",    "PostFX",   "RenderScale",      "100", 50.0f, 100.0f },
     { "centurionHeightFog",      "Atmosphere", "HeightFog",      "1",   0, 0 },
     { "centurionSoftParticles",  "Atmosphere", "SoftParticles",  "1",   0, 0 },
     { "centurionVolumetrics",    "Atmosphere", "Volumetrics",    "1",   0, 0 },

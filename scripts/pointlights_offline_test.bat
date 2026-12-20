@@ -17,7 +17,7 @@ call "%VCVARS%" >nul
 pushd "%~dp0.."
 if not exist out\pointlights_test mkdir out\pointlights_test
 cl /nologo /O2 /MT /W3 /EHsc /Fo:out\pointlights_test\ /Fe:out\pointlights_test\PointLightsOfflineTest.exe ^
-   scripts\pointlights_offline_test.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
+   scripts\pointlights_offline_test.cpp src\renderscale.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
 pushd out\pointlights_test
 .\PointLightsOfflineTest.exe
 set RC=!errorlevel!
