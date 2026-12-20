@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "materials",
+  "stage": "/tmp/materials-pub/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "694e10a593f3f7ba7b7d0126fe8a4e1a"
+  }
+}
