@@ -216,33 +216,27 @@ local distanceText = _G[distance:GetName().."Text"];
 local function DistanceLabel(value)
 	distanceText:SetText(format("View distance: %d yd", value));
 end
+-- These sliders share their CVars with the Effects page, and Effects keeps the
+-- value each one had when the window opened: its Okay and Cancel write that value
+-- back to the CVar for every control the player did not touch there (stock
+-- VideoOptionsPanel_Okay/_Cancel). So whenever ours changes a CVar, Effects has
+-- to take the new value as its own, or closing the window undoes the change.
+local function SyncStock(stockName, value)
+	local stock = _G["VideoOptionsEffectsPanel"..stockName];
+	if ( stock ) then
+		stock.value = value;
+		stock.newValue = nil;
+	end
+end
+
 distance:SetScript("OnValueChanged", function(self, value)
 	value = math.floor(value + 0.5);
 	DistanceLabel(value);
 	if ( not self.loading ) then
 		SetCVar("farclip", tostring(value));
+		SyncStock("ViewDistance", value);
 	end
 end);
-
--- The game's own sliders stop short (view distance 1277, grass 64 and 140,
--- detail 150%); give them the same reach, or pressing Okay on Effects would pull
--- a longer setting back.
-local function WidenStockSlider()
-	local stock = VideoOptionsEffectsPanelViewDistance;
-	if ( stock ) then
-		local lo = stock:GetMinMaxValues();
-		local hi = FarclipMax();
-		stock:SetMinMaxValues(lo, hi);
-		stock:SetValueStep((hi - lo) / 10);
-	end
-	for _, entry in ipairs(DETAIL) do
-		local slider = _G["VideoOptionsEffectsPanel"..entry.stock];
-		if ( slider ) then
-			local lo = slider:GetMinMaxValues();
-			slider:SetMinMaxValues(lo, entry.hi);
-		end
-	end
-end
 
 -- Ground clutter and object detail: also the game's own CVars, like the view
 -- distance, with a longer reach (gfxoptions.cpp raises the engine's limits; the
@@ -282,8 +276,29 @@ for _, entry in ipairs(DETAIL) do
 		DetailLabel(entry, value);
 		if ( not self.loading ) then
 			SetCVar(entry.cvar, tostring(value));
+			SyncStock(entry.stock, value);
 		end
 	end);
+end
+
+-- The game's own sliders stop short (view distance 1277, grass 64 and 140,
+-- detail 150%); give them the same reach so they can show a longer setting.
+-- (Below DETAIL: a function above it would see DETAIL as an unset global.)
+local function WidenStockSlider()
+	local stock = VideoOptionsEffectsPanelViewDistance;
+	if ( stock ) then
+		local lo = stock:GetMinMaxValues();
+		local hi = FarclipMax();
+		stock:SetMinMaxValues(lo, hi);
+		stock:SetValueStep((hi - lo) / 10);
+	end
+	for _, entry in ipairs(DETAIL) do
+		local slider = _G["VideoOptionsEffectsPanel"..entry.stock];
+		if ( slider ) then
+			local lo = slider:GetMinMaxValues();
+			slider:SetMinMaxValues(lo, entry.hi);
+		end
+	end
 end
 
 local function DetailRefresh()
