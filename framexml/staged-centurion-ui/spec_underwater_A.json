@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "underwater",
+  "stage": "/tmp/fogw/underwater/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionWorld.lua": "edaec427f2078c4e9e97c5e2d950a640"
+  }
+}
