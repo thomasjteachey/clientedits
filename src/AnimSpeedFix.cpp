@@ -59,6 +59,7 @@
 #include "lighting.h"
 #include "postfx.h"
 #include "atmosphere.h"
+#include "sky.h"
 #include "water.h"
 #include "materials.h"
 #include "gfxoptions.h"
@@ -602,6 +603,13 @@ static void Install(HMODULE self)
     // centurionGraphics CVar; [PostFX] AntiAlias / Sharpen switch each half.
     PostFx_LoadSettings(g_dir);
     PostFx_Install();
+
+    // The Forever-style sky (zone-coloured scattering sky, layered clouds,
+    // aerial perspective): chains onto lighting's frame hook before atmosphere
+    // does, so a frame runs lighting, the sky, then the height fog and shafts.
+    // [Sky] Enabled / Clouds / Haze, under the centurionGraphics switch.
+    Sky_LoadSettings(g_dir);
+    Sky_Install();
 
     // Height fog (thick low down, in the game's fog colour) after the solid
     // world, and soft particles (spell effects fade where they meet geometry).

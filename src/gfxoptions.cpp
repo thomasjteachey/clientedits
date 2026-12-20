@@ -76,6 +76,12 @@ static Option g_opts[] = {
     { "centurionMaterials",        "Materials", "Enabled",       "1",   0, 0 },
     { "centurionMaterialBumps",    "Materials", "Bumps",         "1.0", 0.0f, 2.0f },
     { "centurionMaterialShine",    "Materials", "Shine",         "1.0", 0.0f, 2.0f },
+    // the Sky page (framexml/CenturionSky.lua): sky.cpp
+    { "centurionSky",              "Sky",    "Enabled",          "1",   0, 0 },
+    { "centurionSkyClouds",        "Sky",    "Clouds",           "1",   0, 0 },
+    { "centurionSkyCloudCover",    "Sky",    "CloudCover",       "0.45", 0.0f, 1.0f },
+    { "centurionSkyHaze",          "Sky",    "Haze",             "1",   0, 0 },
+    { "centurionSkyHazeStrength",  "Sky",    "HazeMax",          "0.5", 0.0f, 1.0f },
 };
 static const int kOpts = sizeof(g_opts) / sizeof(g_opts[0]);
 

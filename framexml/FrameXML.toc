@@ -213,6 +213,7 @@ CENTURION_Options.lua
 CenturionEditMode.lua
 CenturionGraphics.lua
 CenturionWorld.lua
+CenturionSky.lua
 
 ## add new modules above here
 LocalizationPost.xml

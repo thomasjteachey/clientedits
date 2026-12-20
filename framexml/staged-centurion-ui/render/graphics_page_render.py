@@ -23,7 +23,7 @@ gr.W, gr.H = W, H
 
 # (name, indent): the category list as VideoOptionsFrame shows it
 CATEGORIES = [('Resolution', 0), ('Effects', 0), ('Centurion Graphics', 0),
-              ('Lighting', 1), ('Image', 1), ('World', 1)]
+              ('Lighting', 1), ('Image', 1), ('World', 1), ('Sky', 1)]
 
 
 def frame(c, selected):
@@ -159,7 +159,23 @@ def page_world(c, on):
     assert y + 28 <= PY + PH, 'right column runs off the panel: %d > %d' % (y + 28, PY + PH)
 
 
-PAGES = {'Centurion Graphics': page_main, 'Lighting': page_lighting, 'Image': page_image, 'World': page_world}
+
+def page_sky(c, on):
+    lx, rx, hy = top(c, 'Sky', 'The sky above and the air between you and the horizon. Needs Centurion graphics on.')
+    section(c, lx + 2, hy, 'Sky')
+    y = hy + 18
+    for label in ('Realistic sky', 'Clouds'):
+        checkbox(c, lx, y, label, True, enabled=on)
+        y += 28
+    slider(c, lx + 6, y + 16, 'Cloud amount', '', 'Low', 'High', enabled=on, w=160)
+    section(c, rx + 2, hy, 'Distance')
+    y = hy + 18
+    checkbox(c, rx, y, 'Distance haze', True, enabled=on)
+    y += 28
+    slider(c, rx + 6, y + 16, 'Haze strength', '', 'Low', 'High', enabled=on, w=160)
+
+
+PAGES = {'Centurion Graphics': page_main, 'Lighting': page_lighting, 'Image': page_image, 'World': page_world, 'Sky': page_sky}
 
 
 def render(out, selected, on=True):
@@ -179,3 +195,5 @@ if __name__ == '__main__':
     render(os.path.join(HERE, 'centurion_image_preview.png'), 'Image', True)
     render(os.path.join(HERE, 'centurion_world_preview.png'), 'World', True)
     render(os.path.join(HERE, 'centurion_world_off_preview.png'), 'World', False)
+    render(os.path.join(HERE, 'centurion_sky_preview.png'), 'Sky', True)
+    render(os.path.join(HERE, 'centurion_sky_off_preview.png'), 'Sky', False)
