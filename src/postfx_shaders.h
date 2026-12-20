@@ -1495,21 +1495,24 @@ const BYTE kPostFxPS[] =
       mul r0.w, r1.x, r0.w
       cmp r0.w, r1.w, c5.x, r0.w
       mul r1.xyz, r0.w, r2
-      mov_sat oC0.xyz, r1
+      mov_sat r1.xyz, r1
     else
       max r2.xyz, r0, c5.y
       log r0.x, r2.x
       log r0.y, r2.y
       log r0.z, r2.z
       mul r0.xyz, r0, c9.x
-      exp r2.x, r0.x
-      exp r2.y, r0.y
-      exp r2.z, r0.z
-      mov_sat oC0.xyz, r2
+      exp r1.x, r0.x
+      exp r1.y, r0.y
+      exp r1.z, r0.z
+      mov_sat r1.xyz, r1
     endif
+    add r0.xyz, r1, -c5.w
+    mad r0.xyz, r0, c4.z, c4.y
+    add_sat oC0.xyz, r0, c5.w
     mov oC0.w, c5.x
 
-// approximately 128 instruction slots used (8 texture, 120 arithmetic)
+// approximately 131 instruction slots used (8 texture, 123 arithmetic)
 #endif
 
 const BYTE kPostFxGradePS[] =
@@ -1876,7 +1879,7 @@ const BYTE kPostFxGradePS[] =
       0,   3,   1,   0,   7, 128, 
       0,   0, 255, 128,   2,   0, 
     228, 128,   1,   0,   0,   2, 
-      0,   8,  23, 128,   1,   0, 
+      1,   0,  23, 128,   1,   0, 
     228, 128,  42,   0,   0,   0, 
      11,   0,   0,   3,   2,   0, 
       7, 128,   0,   0, 228, 128, 
@@ -1890,17 +1893,26 @@ const BYTE kPostFxGradePS[] =
       0,   3,   0,   0,   7, 128, 
       0,   0, 228, 128,   9,   0, 
       0, 160,  14,   0,   0,   2, 
-      2,   0,   1, 128,   0,   0, 
+      1,   0,   1, 128,   0,   0, 
       0, 128,  14,   0,   0,   2, 
-      2,   0,   2, 128,   0,   0, 
+      1,   0,   2, 128,   0,   0, 
      85, 128,  14,   0,   0,   2, 
-      2,   0,   4, 128,   0,   0, 
+      1,   0,   4, 128,   0,   0, 
     170, 128,   1,   0,   0,   2, 
-      0,   8,  23, 128,   2,   0, 
+      1,   0,  23, 128,   1,   0, 
     228, 128,  43,   0,   0,   0, 
-      1,   0,   0,   2,   0,   8, 
-      8, 128,   5,   0,   0, 160, 
-    255, 255,   0,   0
+      2,   0,   0,   3,   0,   0, 
+      7, 128,   1,   0, 228, 128, 
+      5,   0, 255, 161,   4,   0, 
+      0,   4,   0,   0,   7, 128, 
+      0,   0, 228, 128,   4,   0, 
+    170, 160,   4,   0,  85, 160, 
+      2,   0,   0,   3,   0,   8, 
+     23, 128,   0,   0, 228, 128, 
+      5,   0, 255, 160,   1,   0, 
+      0,   2,   0,   8,   8, 128, 
+      5,   0,   0, 160, 255, 255, 
+      0,   0
 };
 #if 0
 //

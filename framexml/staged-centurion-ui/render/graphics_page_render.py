@@ -96,6 +96,8 @@ def page_image(c, on):
         checkbox(c, lx, y, label, True, enabled=on)
         y += 28
     slider(c, lx + 6, y + 16, 'Sharpening strength', '', 'Low', 'High', enabled=on, w=160)
+    slider(c, lx + 6, y + 60, 'Brightness', '', 'Low', 'High', enabled=on, w=160)
+    slider(c, lx + 6, y + 104, 'Contrast', '', 'Low', 'High', enabled=on, w=160)
     section(c, rx + 2, hy, 'Look')
     y = hy + 18
     for label in ('Filmic tone mapping', 'Color grading', 'Auto exposure', 'Bloom'):

@@ -17,6 +17,8 @@
 //                  lighting.cpp reads them) plus a little vibrance.
 //   tone curve     a soft shoulder over the knee (bloom/exposure past white roll
 //                  off and drift to white) and a contrast sigmoid around grey.
+//   brightness and   the player's two sliders, applied last on the finished
+//   contrast         picture: +-0.25 offset and 0.5x..1.5x around mid grey.
 //   All of it is one full-screen draw (PS_Grade) into a second frame copy that
 //   the AA pass reads, or straight into the back buffer when the AA half is off.
 //
@@ -39,7 +41,7 @@
 //   has its own [PostFX] key, set from Video > Effects > Centurion Graphics
 //   (gfxoptions.cpp writes the page's CVars to them; re-read when the ini
 //   changes): AntiAlias, Sharpen, SharpenAmount, ToneMap, ColorGrade, Bloom,
-//   BloomAmount, AutoExposure; tuning keys under ReadSettings. On a multisampled back buffer the AA half
+//   BloomAmount, AutoExposure, Brightness, UserContrast; tuning keys under ReadSettings. On a multisampled back buffer the AA half
 //   stays off (the hardware already did it); sharpening still runs.
 //   [PostFX] Hooks = 0 leaves the call site alone.
 //
@@ -108,6 +110,8 @@ static int   g_tone         = 1;       // the filmic curve
 static int   g_grade        = 1;       // split toning from the zone's light
 static int   g_bloom        = 1;
 static int   g_exposure     = 1;
+static float g_brightness   = 50.0f;   // the page's sliders, 0..100, 50 = as drawn
+static float g_userContrast = 50.0f;
 static float g_bloomAmount  = 0.5f;    // the page's slider (0..1.5)
 static float g_bloomThresh  = 0.55f;   // linear brightness where bloom starts
 static float g_bloomKnee    = 0.25f;
@@ -267,9 +271,12 @@ static void ReadSettings()
     g_expMax        = IniFloat("ExposureMax", 1.8f, 1.0f, 4.0f);
     g_expDarkSec    = IniFloat("ExposureDarkSeconds", 1.2f, 0.05f, 10.0f);
     g_expBrightSec  = IniFloat("ExposureBrightSeconds", 0.5f, 0.05f, 10.0f);
+    g_brightness    = IniFloat("Brightness", 50.0f, 0.0f, 100.0f);
+    g_userContrast  = IniFloat("UserContrast", 50.0f, 0.0f, 100.0f);
 }
 
-static bool GradeOn()   { return g_tone || g_grade || (g_bloom && g_bloomAmount > 0) || g_exposure; }
+static bool AdjustOn()  { return g_brightness != 50.0f || g_userContrast != 50.0f; }
+static bool GradeOn()   { return g_tone || g_grade || (g_bloom && g_bloomAmount > 0) || g_exposure || AdjustOn(); }
 static bool AnyOn()     { return g_aa || g_sharpen || GradeOn(); }
 
 void PostFx_LoadSettings(const char* dir)
@@ -647,7 +654,7 @@ static bool RunPass(IDirect3DDevice9* dev, bool aa, bool sharpen)
             amb[0], amb[1], amb[2], 0,
             dir[0], dir[1], dir[2], 0,
             g_contrast, g_shoulder, g_expStrength, log2f(g_expMin),
-            log2f(g_expMax), 0, 0, 0,
+            log2f(g_expMax), (g_brightness - 50.0f) * 0.005f, 1.0f + (g_userContrast - 50.0f) * 0.01f, 0,
         };
         dev->SetPixelShader(g_psGrade);
         dev->SetPixelShaderConstantF(0, c, 5);

@@ -127,7 +127,8 @@ function CenturionGraphics_NewPage(frameName, name, parent, titleText, subtitleT
 			slider.loading = true;
 			slider:SetValue(tonumber(Get(slider.cvar)) or 0);
 			slider.loading = nil;
-			if ( on and self.owners[slider]:GetChecked() ) then
+			local owner = self.owners[slider];
+			if ( on and (owner.cvar == MASTER or owner:GetChecked()) ) then
 				BlizzardOptionsPanel_Slider_Enable(slider);
 			else
 				BlizzardOptionsPanel_Slider_Disable(slider);
@@ -324,7 +325,8 @@ local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Imag
 	"How the finished frame looks: its edges, its contrast and colour, and its glow.",
 	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.60",
 	  centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
-	  centurionBloom = "1", centurionBloomAmount = "0.50" });
+	  centurionBloom = "1", centurionBloomAmount = "0.50",
+	  centurionBrightness = "50.00", centurionContrast = "50.00" });
 image.afterDefault = SyncGlow;
 
 -- Left column: edges
@@ -335,6 +337,14 @@ local sharpen = image:Check("Sharpen", "centurionSharpen", "Sharpening",
 	"Crisper textures, without bright or dark outlines around edges.", aa, 0, -2);
 image:Slider("SharpenAmount", "centurionSharpenAmount", "Sharpening strength",
 	"How strongly textures are sharpened.", 0, 1.5, 0.05, sharpen, 4, -18);
+
+-- Brightness and contrast have no box of their own: they follow the master
+-- switch only, and 50 leaves the picture as drawn.
+local brightness = image:Slider("Brightness", "centurionBrightness", "Brightness",
+	"Lighter or darker. The middle leaves the picture as it is.", 0, 100, 1, sharpen, 4, -62);
+local contrast = image:Slider("Contrast", "centurionContrast", "Contrast",
+	"How far apart dark and light are. The middle leaves the picture as it is.", 0, 100, 1, sharpen, 4, -106);
+image.owners[brightness], image.owners[contrast] = master, master;
 
 -- Right column: the look
 local look = image:Header("Look", edges, 200, 0);

@@ -272,6 +272,23 @@ int main()
           after[80 * W + 128]);
     g_expDarkSec = 1.2f;
 
+    printf("brightness and contrast alone\n");
+    g_exposure = 0;                    // left on by the check above
+    g_brightness = 90.0f;              // +0.2
+    dev->BeginScene(); BeginScene(dev, 0.4f); dev->EndScene();
+    Grab(dev, before);
+    drew = Pass(dev, false, false);
+    Grab(dev, after);
+    Check("pass drew", drew, drew);
+    Check("brightness 90 adds 0.2", fabs(after[80 * W + 128] - before[80 * W + 128] - 0.2f) <= 3.0f / 255,
+          after[80 * W + 128] - before[80 * W + 128]);
+    g_brightness = 50.0f; g_userContrast = 100.0f;     // 1.5x around 0.5
+    dev->BeginScene(); BeginScene(dev, 0.7f); dev->EndScene();
+    Pass(dev, false, false);
+    Grab(dev, after);
+    Check("contrast 100 takes 0.7 to 0.8", fabs(after[80 * W + 128] - 0.8f) <= 3.0f / 255, after[80 * W + 128]);
+    g_userContrast = 50.0f;
+
     printf("state restored (everything on)\n");
     g_tone = g_grade = g_bloom = g_exposure = 1; g_bloomAmount = 0.5f;
     dev->BeginScene(); SceneEdge(dev); dev->EndScene();

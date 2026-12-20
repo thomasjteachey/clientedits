@@ -150,7 +150,7 @@ float4 gFlags  : register(c0);   // x: tone curve on, y: grade strength (0 off),
 float4 gAmb    : register(c1);   // the zone's ambient light as a tint (luminance 1)
 float4 gDir    : register(c2);   // the zone's direct (sun/moon) light as a tint
 float4 gTone   : register(c3);   // x: contrast power, y: shoulder knee (linear), z: exposure strength, w: log2 min exposure
-float4 gTone2  : register(c4);   // x: log2 max exposure
+float4 gTone2  : register(c4);   // x: log2 max exposure, y: brightness offset, z: contrast gain (1 = none)
 
 static const float3 kLumaW = float3(0.2126, 0.7152, 0.0722);
 
@@ -204,6 +204,8 @@ float4 PS_Grade(float2 uv : TEXCOORD0) : COLOR
     } else {
         g = ToGamma(lin);
     }
+    // the player's brightness and contrast, on the finished picture
+    g = (saturate(g) - 0.5) * gTone2.z + 0.5 + gTone2.y;
     return float4(saturate(g), 1);
 }
 
