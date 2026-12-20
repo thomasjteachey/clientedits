@@ -17,6 +17,11 @@
 //   off      bumps 0, shine 0: unchanged everywhere.
 //   state    render states, depth buffer, target, shaders are back afterwards.
 //   reset    Reset succeeds (the colour copy is released by our Reset hook).
+//   maps     phase 2 (normalmaps.cpp, scripts\normalmaps_offline_part.cpp): names,
+//            BLP loading, generated maps, the shader patch, the G-buffer written
+//            by a wall drawn through the draw hooks' path, and the pass reading
+//            it: a FLAT grey wall whose texture has stripes gets the stripes'
+//            bumps from the map alone.
 //
 // Build + run: scripts\materials_offline_test.bat
 #include "../src/materials.cpp"
@@ -27,6 +32,15 @@ void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no clien
 #pragma comment(lib, "user32.lib")
 
 static const UINT W = 128, H = 64;
+typedef void (*CheckFn)(const char* what, bool ok, double v);
+bool NM_Setup(IDirect3DDevice9* dev, CheckFn check);
+void NM_NewFrame();
+bool NM_DrawWall(IDirect3DDevice9* dev, IDirect3DSurface9* rt, IDirect3DSurface9* ds, UINT W, UINT H, float zb,
+                 float grey, bool textured);
+void NM_ReadGbuf(IDirect3DDevice9* dev, UINT x, UINT y, float out[4]);
+bool NM_StateBack(IDirect3DDevice9* dev);
+void NM_Release();
+bool NM_GBufferReleased();
 static int g_failures = 0;
 
 static void Check(const char* what, bool ok, double v)
@@ -207,6 +221,52 @@ static void Tests(IDirect3DDevice9* dev)
         offDiff = fmaxf(offDiff, fabsf(ReadPixel(dev, g_rt, x, row) - Stripe(x)));
     Check("off: bumps 0 and shine 0 leave the frame unchanged", offDiff < 2.5f / 255.0f, offDiff);
 
+    printf("normal maps:\n");
+    if (NM_Setup(dev, Check)) {
+        float zb = g_in.depthA + g_in.depthB / 2.0f;
+        dev->SetRenderTarget(0, g_rt);
+        dev->SetDepthStencilSurface(g_ds);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF336699, 1.0f, 0);
+        NM_NewFrame();
+        bool hooked = NM_DrawWall(dev, g_rt, g_ds, W, H, zb, 0.45f, true);
+        Check("draw: an opaque world draw takes the G-buffer path", hooked, hooked);
+        Check("draw: RT1, the game's shader and s7 are back afterwards", NM_StateBack(dev), 0);
+        float gr[4], gf[4], gs[4];
+        NM_ReadGbuf(dev, 33, row, gr);
+        NM_ReadGbuf(dev, 49, row, gf);
+        NM_ReadGbuf(dev, W / 2, 2, gs);
+        Check("draw: G-buffer slope up where the texture brightens toward +x", gr[0] > 0.53f, gr[0]);
+        Check("draw: G-buffer slope down where it darkens", gf[0] < 0.47f, gf[0]);
+        Check("draw: no slope along y", fabsf(gr[1] - 0.5f) < 0.03f, gr[1]);
+        Check("draw: written (a = 1) on the wall, not in the sky", gr[3] > 0.99f && gs[3] < 0.01f, gs[3]);
+        float wall = ReadPixel(dev, g_rt, 33, row);
+        Check("draw: the colour is the game shader's (flat grey)", fabsf(wall - 0.45f) < 2.5f / 255.0f, wall);
+
+        // the pass on the flat wall: bumps from the map alone
+        g_bumps = 2.0f; g_shine = 0.0f;
+        SetLight(-0.6f, 0.0f, -0.8f);
+        Pass(dev);
+        float rg = 0, fg = 0;
+        for (UINT k = 0; k < 4; ++k) {
+            rg += ReadPixel(dev, g_rt, 32 * k + 1, row) / 0.45f;
+            fg += ReadPixel(dev, g_rt, 32 * k + 17, row) / 0.45f;
+        }
+        rg /= 4; fg /= 4;
+        Check("pass: a flat wall's map slope facing the light brightens", rg > 1.02f, rg);
+        Check("pass: the slope facing away darkens", fg < 0.98f, fg);
+        float skyM = ReadPixel(dev, g_rt, W / 2, 2, 0);
+        Check("pass: sky untouched", fabsf(skyM - 0x99 / 255.0f) < 0.5f / 255.0f, skyM);
+
+        // a draw without a map over it (zero variant) marks it unmapped again
+        dev->SetRenderTarget(0, g_rt);
+        dev->SetDepthStencilSurface(g_ds);
+        NM_DrawWall(dev, g_rt, g_ds, W, H, zb, 0.45f, false);
+        float gz[4];
+        NM_ReadGbuf(dev, 33, row, gz);
+        Check("draw: a draw without a map over it clears a (zero variant)", gz[3] < 0.01f, gz[3]);
+        NM_Release();
+    }
+
     dev->SetDepthStencilSurface(NULL);
     dev->SetRenderTarget(0, NULL);
     g_rt->Release(); g_rtTex->Release(); g_ds->Release(); g_intz->Release();
@@ -232,6 +292,7 @@ int main()
     printf("reset:\n");
     HRESULT hr = dev->Reset(&pp);
     Check("Reset succeeds (our colour copy released by the chained hook)", SUCCEEDED(hr) && !g_copyTex, hr);
+    Check("Reset releases the G-buffer and the generation target", NM_GBufferReleased(), 0);
     dev->Release();
     d3d->Release();
     printf(g_failures ? "\n%d FAILED\n" : "\nall passed\n", g_failures);

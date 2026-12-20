@@ -17,7 +17,7 @@ call "%VCVARS%" >nul
 pushd "%~dp0.."
 if not exist out\materials_test mkdir out\materials_test
 cl /nologo /O2 /MT /W3 /EHsc /Fo:out\materials_test\ /Fe:out\materials_test\MaterialsOfflineTest.exe ^
-   scripts\materials_offline_test.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
+   scripts\materials_offline_test.cpp scripts\normalmaps_offline_part.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
 pushd out\materials_test
 .\MaterialsOfflineTest.exe
 set RC=!errorlevel!

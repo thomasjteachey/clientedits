@@ -56,6 +56,7 @@
 #include "materials_shaders.h"
 #include "gfxoptions.h"
 #include "framecheck.h"
+#include "normalmaps.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteFrame        = 0x004F9138;
@@ -109,7 +110,17 @@ static float g_roughScale = 6.0f;      // local contrast (log luma) -> roughness
 static float g_maxGain    = 1.6f;      // the most the detail brightens (and 1/x darkens) a pixel
 static float g_fadeStart  = 40.0f;     // detail and sheen full up to here (yards)
 static float g_fadeEnd    = 120.0f;    // ...and gone from here
-static int   g_debug      = 0;         // 1 bumped normal, 2 sheen only, 3 roughness
+static int   g_debug      = 0;         // 1 bumped normal, 2 sheen only, 3 roughness, 4 G-buffer
+// phase 2: texture normal maps (normalmaps.cpp)
+static int   g_maps       = 1;         // [Materials] NormalMaps (centurionNormalMaps)
+static int   g_mapFiles   = 1;         // [Materials] NormalMapFiles: read <texture>_n.blp from the MPQs
+static int   g_mapGen     = 1;         // [Materials] GenerateMaps: else make one from the diffuse
+static float g_mapStrength = 1.0f;     // [Materials] MapStrength, times Bumps
+static float g_genStrength = 1.5f;     // [Materials] GenStrength: generated slope per unit log luma
+static int   g_genPerFrame = 4;        // [Materials] GenPerFrame: maps made at most per frame
+static int   g_genMaxSize  = 512;      // [Materials] GenMaxSize: generated maps at most this big
+static float g_mapFadeStart = 80.0f;   // [Materials] MapFadeStart / MapFadeEnd (yards)
+static float g_mapFadeEnd   = 250.0f;
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -238,6 +249,30 @@ static void ReadSettings()
     g_fadeEnd    = IniFloat("FadeEnd", 120.0f, 1.0f, 3000.0f);
     if (g_fadeEnd < g_fadeStart + 1.0f) g_fadeEnd = g_fadeStart + 1.0f;
     g_debug      = GetPrivateProfileIntA("Materials", "Debug", 0, g_ini);
+    g_maps        = GetPrivateProfileIntA("Materials", "NormalMaps", 1, g_ini) != 0;
+    g_mapFiles    = GetPrivateProfileIntA("Materials", "NormalMapFiles", 1, g_ini) != 0;
+    g_mapGen      = GetPrivateProfileIntA("Materials", "GenerateMaps", 1, g_ini) != 0;
+    g_mapStrength = IniFloat("MapStrength", 1.0f, 0.0f, 8.0f);
+    g_genStrength = IniFloat("GenStrength", 1.5f, 0.0f, 16.0f);
+    g_genPerFrame = (int)IniFloat("GenPerFrame", 4.0f, 0.0f, 64.0f);
+    g_genMaxSize  = (int)IniFloat("GenMaxSize", 512.0f, 16.0f, 512.0f);
+    g_mapFadeStart = IniFloat("MapFadeStart", 80.0f, 0.0f, 2000.0f);
+    g_mapFadeEnd   = IniFloat("MapFadeEnd", 250.0f, 1.0f, 3000.0f);
+    if (g_mapFadeEnd < g_mapFadeStart + 1.0f) g_mapFadeEnd = g_mapFadeStart + 1.0f;
+}
+
+// What normalmaps.cpp does this frame: only while this pass runs (it reads the G-buffer).
+static void ConfigureMaps(bool passOn)
+{
+    NormalMapSettings m;
+    m.on = passOn && g_maps && g_bumps > 0.0f && !g_failed;
+    m.loadFiles = g_mapFiles != 0;
+    m.generate = g_mapGen != 0;
+    m.genStrength = g_genStrength;
+    m.roughScale = g_roughScale;
+    m.perFrame = g_genPerFrame;
+    m.maxSize = g_genMaxSize;
+    NormalMaps_Configure(m);
 }
 
 void Materials_LoadSettings(const char* dir)
@@ -403,8 +438,18 @@ static bool RenderMaterials(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDi
     dev->SetPixelShader(g_ps);
     dev->SetTexture(0, depthTex);
     dev->SetTexture(1, g_copyTex);
+    IDirect3DTexture9* gbuf = NormalMaps_GBuffer(dd.Width, dd.Height);
+    if (gbuf) {
+        dev->SetSamplerState(2, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(2, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(2, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(2, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(2, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(2, D3DSAMP_SRGBTEXTURE, FALSE);
+        dev->SetTexture(2, gbuf);
+    }
 
-    float c[9][4] = {
+    float c[10][4] = {
         { (float)in.vp.X, (float)in.vp.Y, (float)in.vp.Width, (float)in.vp.Height },
         { 1.0f / dd.Width, 1.0f / dd.Height, 0, 0 },
         { in.proj[0], in.proj[5], in.proj[8], in.proj[9] },
@@ -414,13 +459,15 @@ static bool RenderMaterials(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDi
         { in.ambCol[0], in.ambCol[1], in.ambCol[2], Lum(in.ambCol) },
         { g_bumpScale * g_bumps, g_shine, g_fadeStart, 1.0f / (g_fadeEnd - g_fadeStart) },
         { g_roughScale, g_maxGain, (float)g_debug, 0 },
+        { gbuf ? 1.0f : 0.0f, g_bumps * g_mapStrength, g_mapFadeStart, 1.0f / (g_mapFadeEnd - g_mapFadeStart) },
     };
-    dev->SetPixelShaderConstantF(0, c[0], 9);
+    dev->SetPixelShaderConstantF(0, c[0], 10);
     static const float tri[3][4] = { { -1, -1, 0.5f, 1 }, { -1, 3, 0.5f, 1 }, { 3, -1, 0.5f, 1 } };
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
 
     dev->SetTexture(0, NULL);
     dev->SetTexture(1, NULL);
+    if (gbuf) dev->SetTexture(2, NULL);
     dev->SetDepthStencilSurface(depth);
     g_state->Apply();
     // set the game's shaders again through the device hooks, so their trackers match
@@ -627,23 +674,27 @@ static void RunPass(IDirect3DDevice9* dev)
 static void __cdecl Materials_Frame()
 {
     ++g_frame;
-    if (g_failed) return;
+    if (g_failed) { ConfigureMaps(false); NormalMaps_EndWorld(); return; }
     __try {
         GfxOptions_Poll();             // the page -> the ini (rate-limited; also from lighting / postfx)
         Poll();
-        if (!g_active || !g_on || (g_bumps <= 0.0f && g_shine <= 0.0f && !g_debug))
-            return;
-        BYTE* gx = kGxDevice;
-        IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
-        if (!dev || dev->TestCooperativeLevel() != D3D_OK)
-            return;
-        FrameCheck_Enter(dev, kFcMaterials);
-        RunPass(dev);
-        FrameCheck_Leave(dev, kFcMaterials);
+        bool run = g_active && g_on && (g_bumps > 0.0f || g_shine > 0.0f || g_debug);
+        ConfigureMaps(run);
+        if (run) {
+            BYTE* gx = kGxDevice;
+            IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
+            if (dev && dev->TestCooperativeLevel() == D3D_OK) {
+                FrameCheck_Enter(dev, kFcMaterials);
+                RunPass(dev);
+                FrameCheck_Leave(dev, kFcMaterials);
+            }
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
+        ConfigureMaps(false);
         Log("fault 0x%08lX in the pass: surface detail off for this session", GetExceptionCode());
     }
+    NormalMaps_EndWorld();             // the G-buffer is read: no world draw writes it again this frame
 }
 
 // Replaces the call at 0x4F9138 (another module's thunk, or `call 0x780640`):

@@ -24,6 +24,8 @@
 // atmosphere.cpp's particle hooks (not built here)
 bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }
 void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
+bool NormalMaps_BeforeDraw(IDirect3DDevice9*) { return false; }   // normalmaps.cpp (not under test here)
+void NormalMaps_AfterDraw(IDirect3DDevice9*) {}
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #include <d3dcommon.h>
 #pragma comment(lib, "d3d9.lib")

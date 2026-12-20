@@ -28,9 +28,20 @@
 //      (busy texture = rough, smooth texture = glossy).
 // Both fade out with distance (FadeStart..FadeEnd yd), where a pixel covers
 // many texels and the detail would only shimmer.
+//
+// Phase 2 (normalmaps.cpp): where the world's own draws wrote the surface's
+// texture normal map into the G-buffer (sGbuf: rg = the height's slope along
+// screen x / y, b = gloss, a = 1 written), step 2 takes its slopes instead of
+// the frame's luma: the detail then comes from the texture itself (a real
+// <tex>_n.blp, or one generated from the diffuse at load), mip-filtered, free
+// of the scene's light and shade, and it reaches farther (MapFadeStart..End).
+//
+// PS_GenNormal makes those generated maps: one mip level of a diffuse texture
+// -> tangent-space normal (height = log luma, as in step 2) and gloss.
 
 sampler2D sDepth : register(s0);    // INTZ, point
 sampler2D sColor : register(s1);    // the frame's colour as drawn so far, point
+sampler2D sGbuf  : register(s2);    // normalmaps.cpp's G-buffer (slopes, gloss, written), point
 
 float4 cViewport : register(c0);    // world viewport x, y, w, h (pixels)
 float4 cTarget   : register(c1);    // 1/w, 1/h of the depth / colour textures, 0, 0
@@ -40,7 +51,8 @@ float4 cLight    : register(c4);    // toward the light, view (xyz); specular we
 float4 cLightCol : register(c5);    // the direct light colour (rgb), its luminance (w)
 float4 cAmbient  : register(c6);    // the ambient colour (rgb), its luminance (w)
 float4 cMat      : register(c7);    // bump height (yd per unit log luma), shine, fade start, 1/(fade end - start)
-float4 cMat2     : register(c8);    // roughness scale, max diffuse gain, debug view (0 off, 1 normal, 2 specular, 3 roughness), 0
+float4 cMat2     : register(c8);    // roughness scale, max diffuse gain, debug view (0 off, 1 normal, 2 specular, 3 roughness, 4 G-buffer), 0
+float4 cMap      : register(c9);    // G-buffer on (x), map strength (y), map fade start (z), 1/(map fade end - start) (w)
 
 float4 VS(float4 pos : POSITION) : POSITION
 {
@@ -102,12 +114,24 @@ float4 PS_Material(float2 vpos : VPOS) : COLOR
 
     // fade with distance
     float fade = saturate(1.0 - (z - cMat.z) * cMat.w) * keep;
+    float scale = cMat.x;
+
+    // the texture's own normal map, where the G-buffer has it
+    float4 g = cMap.x > 0.5 ? tex2Dlod(sGbuf, float4(p * cTarget.xy, 0, 0)) : float4(0, 0, 0, 0);
+    bool mapped = g.a > 0.5;
+    if (mapped) {
+        float2 q = (g.xy - 0.5) * 4.0;          // slope (height per yard) along screen x, y
+        hx = q.x * length(dPdx);
+        hy = q.y * length(dPdy);
+        scale = cMap.y;
+        fade = saturate(1.0 - (z - cMap.z) * cMap.w) * keep;
+    }
 
     // Mikkelsen: surface gradient from the screen-space derivatives
     float3 r1 = cross(dPdy, N);
     float3 r2 = cross(N, dPdx);
     float det = dot(dPdx, r1);
-    float3 grad = sign(det) * (hx * r1 + hy * r2) * cMat.x * fade;
+    float3 grad = sign(det) * (hx * r1 + hy * r2) * scale * fade;
     float gl = length(grad), lim = abs(det) * 1.5;
     if (gl > lim) grad *= lim / gl;             // no steeper than about 56 degrees
     float3 Nb = normalize(abs(det) * N - grad);
@@ -125,7 +149,7 @@ float4 PS_Material(float2 vpos : VPOS) : COLOR
     float mean = (h + hl + hr + hu + hd) * 0.2;
     float var = ((h - mean) * (h - mean) + (hl - mean) * (hl - mean) + (hr - mean) * (hr - mean) +
                  (hu - mean) * (hu - mean) + (hd - mean) * (hd - mean)) * 0.2;
-    float rough = saturate(sqrt(var) * cMat2.x);
+    float rough = mapped ? saturate(1.0 - g.z) : saturate(sqrt(var) * cMat2.x);
     float power = exp2(lerp(6.0, 3.0, rough));  // 64 (glossy) .. 8 (rough)
 
     // specular: normalised Blinn-Phong, Schlick's Fresnel (F0 = 0.04)
@@ -135,7 +159,8 @@ float4 PS_Material(float2 vpos : VPOS) : COLOR
     float fres = 0.04 + 0.96 * pow(1.0 - vh, 5.0);
     float lum = dot(base.rgb, float3(0.299, 0.587, 0.114));
     float spec = (power + 8.0) / 25.1327 * pow(nh, power) * fres * nl1 * (1.0 - 0.7 * rough) *
-                 saturate(lum * 2.0 + 0.25) * cMat.y * cLight.w * saturate(1.0 - (z - cMat.z) * cMat.w);
+                 saturate(lum * 2.0 + 0.25) * cMat.y * cLight.w *
+                 (mapped ? saturate(1.0 - (z - cMap.z) * cMap.w) : saturate(1.0 - (z - cMat.z) * cMat.w));
     if (nl0 <= 0.0 && dot(N, L) < -0.1) spec = 0;   // the surface faces away from the light
     float3 add = cLightCol.rgb * spec;
 
@@ -143,7 +168,37 @@ float4 PS_Material(float2 vpos : VPOS) : COLOR
     if (cMat2.z > 0.5) {
         if (cMat2.z < 1.5)      outc = Nb * 0.5 + 0.5;
         else if (cMat2.z < 2.5) outc = add;
-        else                    outc = float3(rough, rough, rough);
+        else if (cMat2.z < 3.5) outc = float3(rough, rough, rough);
+        else                    outc = mapped ? float3(g.xy, 0) : float3(0, 0, 0.5);
     }
     return float4(outc, base.a);
+}
+
+// ------------------------------------------------------------ generated normal maps
+// One mip level of a generated normal map, from the diffuse texture in s0
+// (linear, wrap). Height = log luma, as in PS_Material's step 2; slope per
+// output texel times Strength; gloss from the local contrast.
+sampler2D sSrc : register(s0);
+float4 cGen  : register(c0);        // 1/w, 1/h of this level, source lod, strength (height in texels per unit log luma)
+float4 cGen2 : register(c1);        // roughness scale, 0, 0, 0
+
+float GenH(float2 uv)
+{
+    float3 c = tex2Dlod(sSrc, float4(uv, 0, cGen.z)).rgb;
+    return log(dot(c, float3(0.299, 0.587, 0.114)) + 0.02);
+}
+
+float4 PS_GenNormal(float2 vpos : VPOS) : COLOR
+{
+    float2 uv = (vpos + 0.5) * cGen.xy;
+    float h  = GenH(uv);
+    float hl = GenH(uv - float2(cGen.x, 0)), hr = GenH(uv + float2(cGen.x, 0));
+    float hu = GenH(uv - float2(0, cGen.y)), hd = GenH(uv + float2(0, cGen.y));
+    float2 slope = float2(hr - hl, hd - hu) * 0.5 * cGen.w;   // height per texel along +u, +v
+    float3 n = normalize(float3(-slope, 1.0));
+    float mean = (h + hl + hr + hu + hd) * 0.2;
+    float var = ((h - mean) * (h - mean) + (hl - mean) * (hl - mean) + (hr - mean) * (hr - mean) +
+                 (hu - mean) * (hu - mean) + (hd - mean) * (hd - mean)) * 0.2;
+    float gloss = 1.0 - saturate(sqrt(var) * cGen2.x);
+    return float4(n.xy * 0.5 + 0.5, 1.0, gloss);
 }

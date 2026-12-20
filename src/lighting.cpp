@@ -98,6 +98,7 @@
 #include "water.h"
 #include "renderscale.h"
 #include "framecheck.h"
+#include "normalmaps.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteCreateDevice   = 0x0068F4DE;
@@ -1490,6 +1491,11 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
         g_water.after(d, false, p, 0, 0, 0, start, count);
         return hr;
     }
+    if (!g_ownOn && !g_inPass && NormalMaps_BeforeDraw(d)) {     // an opaque world draw + G-buffer (normalmaps.cpp)
+        HRESULT hr = g_realDrawPrim(d, p, start, count);
+        NormalMaps_AfterDraw(d);
+        return hr;
+    }
     return g_realDrawPrim(d, p, start, count);
 }
 
@@ -1511,6 +1517,11 @@ static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, IN
     if (g_water.armed && g_water.armed() && g_water.before(d)) {
         HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
         g_water.after(d, true, p, base, minIndex, numVerts, start, count);
+        return hr;
+    }
+    if (!g_ownOn && !g_inPass && NormalMaps_BeforeDraw(d)) {
+        HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
+        NormalMaps_AfterDraw(d);
         return hr;
     }
     return g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);

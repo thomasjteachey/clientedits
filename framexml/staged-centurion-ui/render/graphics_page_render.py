@@ -97,6 +97,8 @@ def page_lighting(c, on):
     checkbox(c, rx, sy + 18, 'Surface detail', True, enabled=on)
     slider(c, rx + 6, sy + 18 + 28 + 16, 'Bump strength', '', 'Low', 'High', enabled=on, w=160)
     slider(c, rx + 6, sy + 18 + 28 + 60, 'Shine', '', 'Low', 'High', enabled=on, w=160)
+    # and Texture normal maps (src/normalmaps.cpp), 104 px under the Surface detail box
+    checkbox(c, rx, sy + 18 + 26 + 104, 'Texture normal maps', True, enabled=on)
 
 
 def page_image(c, on):

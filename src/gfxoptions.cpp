@@ -76,6 +76,7 @@ static Option g_opts[] = {
     { "centurionMaterials",        "Materials", "Enabled",       "1",   0, 0 },
     { "centurionMaterialBumps",    "Materials", "Bumps",         "1.0", 0.0f, 2.0f },
     { "centurionMaterialShine",    "Materials", "Shine",         "1.0", 0.0f, 2.0f },
+    { "centurionNormalMaps",       "Materials", "NormalMaps",    "1",   0, 0 },
     // the Sky page (framexml/CenturionSky.lua): sky.cpp
     { "centurionSky",              "Sky",    "Enabled",          "1",   0, 0 },
     { "centurionSkyClouds",        "Sky",    "Clouds",           "1",   0, 0 },

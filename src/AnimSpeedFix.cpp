@@ -62,6 +62,7 @@
 #include "sky.h"
 #include "water.h"
 #include "materials.h"
+#include "normalmaps.h"
 #include "gfxoptions.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
@@ -631,6 +632,9 @@ static void Install(HMODULE self)
     // frame hook at 0x4F9138 AHEAD of lighting's pass, so after the others.
     Materials_LoadSettings(g_dir);
     Materials_Install();
+    // ...and its texture normal maps (phase 2): names on the game's textures, maps
+    // from <texture>_n.blp or generated, a normal G-buffer from the opaque world draws.
+    NormalMaps_Install(g_dir);
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
