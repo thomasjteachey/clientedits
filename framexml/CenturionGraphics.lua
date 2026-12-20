@@ -117,7 +117,7 @@ function CenturionGraphics_NewPage(frameName, name, parent, titleText, subtitleT
 		for _, check in ipairs(self.checks) do
 			check:SetChecked(Get(check.cvar) == "1");
 			if ( check.cvar ~= MASTER ) then
-				if ( on and (not check.owner or check.owner:GetChecked()) ) then
+				if ( on ) then
 					BlizzardOptionsPanel_CheckButton_Enable(check, true);
 				else
 					BlizzardOptionsPanel_CheckButton_Disable(check);
@@ -329,7 +329,7 @@ local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "2.00", centurionGI = "0", centurionMaterials = "0",
 	  centurionPointLights = "0", centurionPointLightStrength = "2.00",
-	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45", centurionModelBumps = "0" });
+	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -399,15 +399,8 @@ if ( Get("centurionMaterials") ) then
 		"Off gives the game's own flat shading back.", surfaces, -2, -6);
 	lighting:Slider("MaterialBumps", "centurionMaterialBumps", "Bump strength",
 		"How deep the grooves and raised edges of surfaces look.", 0, 2, 0.05, detail, 4, -18);
-	local shine = lighting:Slider("MaterialShine", "centurionMaterialShine", "Shine",
+	lighting:Slider("MaterialShine", "centurionMaterialShine", "Shine",
 		"How strongly smooth surfaces shine where the sun catches them.", 0, 2, 0.05, detail, 4, -62);
-	-- Bumps on characters and creatures (normalmaps.cpp), on a DLL that has it.
-	if ( Get("centurionModelBumps") ) then
-		local units = lighting:Check("ModelBumps", "centurionModelBumps", "On characters and creatures",
-			"Bumps on players, NPCs, creatures and what they wear and hold too.\n\n"..
-			"Off keeps them smooth; the ground, buildings and scenery keep their bumps.", shine, -4, -18);
-		units.owner = detail;
-	end
 	-- Texture normal maps (normalmaps.cpp) are part of Surface detail, with no
 	-- box of their own since 2026-12-20 (always on).
 end

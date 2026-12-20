@@ -28,9 +28,6 @@ struct NormalMapSettings {
     float mapScale;          // the map bumps' strength (Bumps x MapStrength), for other passes
     float fadeStart;         // the map bumps fade out between these (yards)
     float fadeEnd;
-    bool  unitBumps;         // [Materials] ModelBumps: bumps on characters, creatures and
-                             // their gear too; off = they draw flat (still mapped, so the
-                             // screen-space detail does not take over there either)
 };
 void NormalMaps_Configure(const NormalMapSettings& s);
 

@@ -113,7 +113,6 @@ static float g_fadeEnd    = 120.0f;    // ...and gone from here
 static int   g_debug      = 0;         // 1 bumped normal, 2 sheen only, 3 roughness, 4 G-buffer
 // phase 2: texture normal maps (normalmaps.cpp)
 static const int g_maps   = 1;         // always on with Surface detail (owner, 2026-12-20): no box, no ini key
-static int   g_unitBumps  = 0;         // [Materials] ModelBumps: bumps on characters and creatures too
 static int   g_mapFiles   = 1;         // [Materials] NormalMapFiles: read <texture>_n.blp from the MPQs
 static int   g_mapGen     = 1;         // [Materials] GenerateMaps: else make one from the diffuse
 static float g_mapStrength = 1.0f;     // [Materials] MapStrength, times Bumps
@@ -251,7 +250,6 @@ static void ReadSettings()
     if (g_fadeEnd < g_fadeStart + 1.0f) g_fadeEnd = g_fadeStart + 1.0f;
     g_debug      = GetPrivateProfileIntA("Materials", "Debug", 0, g_ini);
     g_mapFiles    = GetPrivateProfileIntA("Materials", "NormalMapFiles", 1, g_ini) != 0;
-    g_unitBumps   = GetPrivateProfileIntA("Materials", "ModelBumps", 0, g_ini) != 0;
     g_mapGen      = GetPrivateProfileIntA("Materials", "GenerateMaps", 1, g_ini) != 0;
     g_mapStrength = IniFloat("MapStrength", 1.0f, 0.0f, 8.0f);
     g_genStrength = IniFloat("GenStrength", 1.5f, 0.0f, 16.0f);
@@ -276,7 +274,6 @@ static void ConfigureMaps(bool passOn)
     m.mapScale = g_bumps * g_mapStrength;
     m.fadeStart = g_mapFadeStart;
     m.fadeEnd = g_mapFadeEnd;
-    m.unitBumps = g_unitBumps != 0;
     NormalMaps_Configure(m);
 }
 

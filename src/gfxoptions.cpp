@@ -78,7 +78,6 @@ static Option g_opts[] = {
     { "centurionMaterials",        "Materials", "Enabled",       "0",   0, 0 },
     { "centurionMaterialBumps",    "Materials", "Bumps",         "0.4", 0.0f, 2.0f },
     { "centurionMaterialShine",    "Materials", "Shine",         "0.45", 0.0f, 2.0f },
-    { "centurionModelBumps",       "Materials", "ModelBumps",    "0",   0, 0 },
     // Texture normal maps have no CVar: always on with Surface detail (owner,
     // 2026-12-20), so an old [Materials] NormalMaps = 0 is ignored too.
     // the Sky page (framexml/CenturionSky.lua): sky.cpp
