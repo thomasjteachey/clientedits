@@ -25,12 +25,16 @@ struct NormalMapSettings {
     float roughScale;        // local contrast -> roughness (as the screen-space path)
     int   perFrame;          // maps loaded / generated per frame at most
     int   maxSize;           // generated maps no larger than this (texels, <= 512)
+    float mapScale;          // the map bumps' strength (Bumps x MapStrength), for other passes
+    float fadeStart;         // the map bumps fade out between these (yards)
+    float fadeEnd;
 };
 void NormalMaps_Configure(const NormalMapSettings& s);
 
 // lighting.cpp's DrawPrimitive / DrawIndexedPrimitive hooks, around the real
-// draw: an opaque world draw gets its patched shader, its normal map in s7 and
-// the G-buffer as render target 1; AfterDraw puts the game's back.
+// draw: an opaque world draw gets its patched shader, the maps of the textures
+// it reads (stage K's at stage 8 + K) and the G-buffer as render target 1;
+// AfterDraw puts the game's back.
 bool NormalMaps_BeforeDraw(IDirect3DDevice9* dev);
 void NormalMaps_AfterDraw(IDirect3DDevice9* dev);
 
@@ -39,3 +43,8 @@ void NormalMaps_AfterDraw(IDirect3DDevice9* dev);
 // the next frame.
 IDirect3DTexture9* NormalMaps_GBuffer(UINT w, UINT h);
 void NormalMaps_EndWorld();
+
+// For lighting.cpp's point lights and bounce light, later in the same frame:
+// the G-buffer (or NULL) and its shader constant (on, strength, fade start,
+// 1 / (fade end - fade start)).
+IDirect3DTexture9* NormalMaps_GBufferInfo(UINT w, UINT h, float c[4]);

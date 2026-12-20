@@ -25,12 +25,17 @@
 //   3. The G-buffer. Opaque world draws (z on, no blending, the frame's world
 //      target with lighting.cpp's INTZ depth bound) run with a patched copy of
 //      their pixel shader and an A8R8G8B8 render target 1:
-//        full (ps_3_0, a texld from s0 off an input register, at most three
-//             samplers, i.e. models and buildings, not terrain): samples the
-//             normal map in s7 with the diffuse's own coordinates and writes
-//             rg = its height slope along screen x / y (the normal's slope
-//             along the texture's u and v, turned by the screen-space
-//             derivatives of the coordinates), b = gloss, a = 1;
+//        full (ps_3_0 with plain texlds from 2D samplers K < 8 off input
+//             registers): each such read also samples stage K's normal map,
+//             bound at stage 8 + K, at the same coordinates, and turns it into
+//             a height slope along screen x / y (the normal's slope along the
+//             texture's u and v, turned by the screen-space derivatives of the
+//             coordinates) + gloss. Those follow the shader's own movs and lrps,
+//             so terrain (Terrain1..3: up to four layers lrp'd by the alpha
+//             texture) gets its layers' slopes mixed exactly as their colours;
+//             a model or building gets its diffuse's (stage 0). rg = the slope
+//             * 0.25 + 0.5, b = gloss, a = 1. A layer without a map (yet) reads
+//             a flat 1x1 map; a texture that is not a BLP never gets one;
 //        zero (everything else, or no map): a = 0, so materials.cpp falls back
 //             to the screen-space detail there, and a surface in front of a
 //             mapped one never shows the one behind.
@@ -95,7 +100,7 @@ static const GUID kGuidMap  = { 0x6c1e7a53, 0x3b0d, 0x4f8e, { 0x9a, 0x51, 0x2c, 
 
 // ------------------------------------------------------------------ state
 static char  g_dir[MAX_PATH];
-static NormalMapSettings g_set = { false, true, true, 1.5f, 6.0f, 4, 512 };
+static NormalMapSettings g_set = { false, true, true, 1.5f, 6.0f, 4, 512, 1.0f, 80.0f, 250.0f };
 static bool  g_installed = false, g_namesOk = false, g_fileOk = false, g_failed = false;
 static TexCreate_t g_texCreate = (TexCreate_t)kTexCreate;
 static IDirect3DDevice9*       g_dev     = NULL;
@@ -106,6 +111,7 @@ static bool                    g_gbClear = false;     // cleared this frame
 static bool                    g_newFrame = true, g_afterWorld = false;
 static int                     g_budget = 4;
 static IDirect3DTexture9*      g_none    = NULL;      // "this texture has no map"
+static IDirect3DTexture9*      g_flat    = NULL;      // bound for a layer without a map: flat, gloss 0.5
 static IDirect3DTexture9*      g_scratch = NULL;      // generation: one level at a time
 static IDirect3DSurface9*      g_scratchSurf = NULL;
 static IDirect3DSurface9*      g_readback = NULL;
@@ -120,7 +126,8 @@ static DWORD     g_frames = 0;
 static bool      g_indepMask = false, g_indepDepth = false;   // D3DPMISCCAPS_INDEPENDENTWRITEMASKS / MRTINDEPENDENTBITDEPTHS
 // counters for the log
 static unsigned g_nTagged = 0, g_nLoaded = 0, g_nGenerated = 0, g_nNone = 0, g_nFull = 0, g_nZero = 0,
-                g_nPsFull = 0, g_nPsZero = 0, g_nPsBad = 0, g_nPs2 = 0, g_nPs3 = 0;
+                g_nPsFull = 0, g_nPsZero = 0, g_nPsBad = 0, g_nPs2 = 0, g_nPs3 = 0, g_nPsLayered = 0,
+                g_nLayered = 0;
 
 static void Log(const char* fmt, ...)
 {
@@ -360,6 +367,11 @@ static IDirect3DTexture9* LoadMapFile(IDirect3DDevice9* dev, const char* diffuse
     strcpy_s(name + n - 4, sizeof(name) - (n - 4), "_n.blp");
     DWORD size = 0;
     BYTE* data = ReadGameFile(name, size);
+    if (!data && n > 6 && _stricmp(diffuse + n - 6, "_s.blp") == 0) {
+        // a terrain layer's specular texture (Foo_s.blp): its map is Foo_n.blp
+        strcpy_s(name + n - 6, sizeof(name) - (n - 6), "_n.blp");
+        data = ReadGameFile(name, size);
+    }
     if (!data) return NULL;
     IDirect3DTexture9* t = LoadBlp(dev, data, size);
     free(data);
@@ -500,7 +512,7 @@ static IDirect3DTexture9* Generate(IDirect3DDevice9* dev, IDirect3DTexture9* src
 
 // The normal map hung on a texture (AddRef'd; the caller releases), making it
 // if this is the first time (within the frame's budget). NULL: none (yet).
-static IDirect3DTexture9* MapFor(IDirect3DDevice9* dev, IDirect3DBaseTexture9* base)
+static IDirect3DTexture9* MapFor(IDirect3DDevice9* dev, IDirect3DBaseTexture9* base, bool anyTexture)
 {
     if (!base || base->GetType() != D3DRTYPE_TEXTURE)
         return NULL;
@@ -510,13 +522,19 @@ static IDirect3DTexture9* MapFor(IDirect3DDevice9* dev, IDirect3DBaseTexture9* b
         if (u == (IUnknown*)g_none) { u->Release(); return NULL; }
         return (IDirect3DTexture9*)u;
     }
+    char name[MAX_PATH + 8];
+    DWORD ns = sizeof(name) - 1;
+    bool named = SUCCEEDED(base->GetPrivateData(kGuidName, name, &ns)) && ns > 0;
+    if (!named && !anyTexture) {
+        // not a BLP (a terrain alpha map, a render target, a generated texture): never one
+        base->SetPrivateData(kGuidMap, (IUnknown*)g_none, sizeof(IUnknown*), D3DSPD_IUNKNOWN);
+        return NULL;
+    }
     if (g_budget <= 0 || !g_none)
         return NULL;
     --g_budget;
     IDirect3DTexture9* map = NULL;
-    char name[MAX_PATH + 8];
-    DWORD ns = sizeof(name) - 1;
-    if (g_set.loadFiles && SUCCEEDED(base->GetPrivateData(kGuidName, name, &ns)) && ns > 0) {
+    if (g_set.loadFiles && named) {
         name[ns < sizeof(name) ? ns : sizeof(name) - 1] = 0;
         map = LoadMapFile(dev, name);
         if (map) ++g_nLoaded;
@@ -545,18 +563,19 @@ static DWORD Src(int type, int num, DWORD swz = 0xE4, bool neg = false)
 }
 static DWORD Ins(int op, int len) { return (DWORD)op | ((DWORD)len << 24); }
 enum { kRT = 0, kRIn = 1, kRC = 2, kRTex = 3, kRColorOut = 8, kRSamp = 10 };
-enum { kOpMov = 1, kOpAdd = 2, kOpMad = 4, kOpMul = 5, kOpRsq = 7, kOpMax = 11, kOpDcl = 0x1F, kOpTexld = 0x42,
-       kOpDef = 0x51, kOpDsx = 0x5B, kOpDsy = 0x5C };
+enum { kOpMov = 1, kOpAdd = 2, kOpMad = 4, kOpMul = 5, kOpRsq = 7, kOpMax = 11, kOpLrp = 0x12, kOpCall = 0x19,
+       kOpCallNz = 0x1A, kOpLoop = 0x1B, kOpRet = 0x1C, kOpEndLoop = 0x1D, kOpLabel = 0x1E, kOpDcl = 0x1F,
+       kOpRep = 0x26, kOpEndRep = 0x27, kOpIf = 0x28, kOpIfc = 0x29, kOpElse = 0x2A, kOpEndIf = 0x2B,
+       kOpTexld = 0x42, kOpDef = 0x51, kOpDsx = 0x5B, kOpDsy = 0x5C };
 static const DWORD kX = 0x00, kY = 0x55, kZ = 0xAA, kW = 0xFF;
+static const int   kMapStage = 8;      // the map of texture stage K is bound at stage 8 + K (K < 8)
 
 struct PsScan {
     DWORD ver;
     int   maxTemp;
     bool  constUsed[224];
-    int   samplers;
-    bool  s7, oC1, relConst;
-    bool  hasUV;
-    DWORD uvTok;          // the source token of the first texld from s0 (an input register)
+    DWORD sampType[16];  // dcl type (2 = 2D, 3 = cube, 4 = volume), 0 = not declared
+    bool  oC1, relConst, labels;
     UINT  end;            // index of the end token
 };
 
@@ -566,7 +585,6 @@ static bool ScanPs(const DWORD* c, UINT words, PsScan& s)
     s.maxTemp = -1;
     s.ver = c[0];
     if (s.ver != 0xFFFF0300 && s.ver != 0xFFFF0200) return false;
-    bool v3 = s.ver == 0xFFFF0300;
     for (UINT i = 1; i < words;) {
         DWORD t = c[i];
         if (t == 0x0000FFFF) { s.end = i; return true; }
@@ -575,13 +593,12 @@ static bool ScanPs(const DWORD* c, UINT words, PsScan& s)
         UINT n = (t >> 24) & 0xF;
         if (i + n >= words) return false;
         if (op == kOpDcl) {
-            if (n >= 2 && RegType(c[i + 2]) == kRSamp) {
-                ++s.samplers;
-                if (RegNum(c[i + 2]) == 7) s.s7 = true;
-            }
+            if (n >= 2 && RegType(c[i + 2]) == kRSamp && RegNum(c[i + 2]) < 16)
+                s.sampType[RegNum(c[i + 2])] = (c[i + 1] >> 27) & 0xF;
         } else if (op == kOpDef) {
             if (n >= 1 && RegType(c[i + 1]) == kRC && RegNum(c[i + 1]) < 224) s.constUsed[RegNum(c[i + 1])] = true;
         } else if (op != 0x30 && op != 0x2F) {
+            if (op == kOpLabel || op == kOpCall || op == kOpCallNz) s.labels = true;
             for (UINT k = 1; k <= n; ++k) {
                 DWORD tok = c[i + k];
                 int ty = RegType(tok), num = RegNum(tok);
@@ -593,15 +610,6 @@ static bool ScanPs(const DWORD* c, UINT words, PsScan& s)
                 if (ty == kRColorOut && num == 1) s.oC1 = true;
                 if (tok & 0x2000) ++k;           // a relative address token follows
             }
-            if (op == kOpTexld && !s.hasUV && ((t >> 16) & 0xFF) == 0 && n >= 3) {
-                DWORD uv = c[i + 2], samp = c[i + 3];
-                int uvType = RegType(uv);
-                if (RegType(samp) == kRSamp && RegNum(samp) == 0 && ((uv >> 24) & 0xF) == 0 && !(uv & 0x2000) &&
-                    (v3 ? uvType == kRIn : uvType == kRTex)) {
-                    s.hasUV = true;
-                    s.uvTok = uv;
-                }
-            }
         }
         i += 1 + n;
     }
@@ -610,96 +618,206 @@ static bool ScanPs(const DWORD* c, UINT words, PsScan& s)
 
 static DWORD FloatBits(float f) { DWORD d; memcpy(&d, &f, 4); return d; }
 
-// full = false: the zero variant (oC1 = 0). Returns the token count, 0 = can't.
-static UINT BuildPs(const DWORD* c, const PsScan& s, bool full, DWORD* out, UINT cap)
+// A texture read the full variant follows: plain texld at the top level, from a
+// 2D sampler K < 8, at an input register's coordinates.
+static int LayerSampler(const DWORD* ins, const PsScan& s, bool v3)
+{
+    DWORD t = ins[0];
+    if ((t & 0xFFFF) != kOpTexld || ((t >> 16) & 0xFF) != 0 || ((t >> 24) & 0xF) < 3) return -1;
+    DWORD dst = ins[1], uv = ins[2], samp = ins[3];
+    if (RegType(dst) != kRT || RegType(samp) != kRSamp) return -1;
+    int k = RegNum(samp);
+    int uvType = RegType(uv);
+    if (k >= 8 || s.sampType[k] != 2 || ((uv >> 24) & 0xF) != 0 || (uv & 0x2000) ||
+        !(v3 ? uvType == kRIn : uvType == kRTex))
+        return -1;
+    return k;
+}
+
+static bool IdentitySrc(DWORD tok) { return RegType(tok) == kRT && ((tok >> 16) & 0xFF) == 0xE4 &&
+                                            ((tok >> 24) & 0xF) == 0 && !(tok & 0x2000); }
+
+// full = false: the zero variant (oC1 = 0). full = true: the map variant, *mask
+// = the texture stages whose maps it reads (at stage 8 + K). Returns the token
+// count, 0 = can't.
+//
+// The full variant follows the texture reads through the shader: each layer
+// read gets a "shadow" register holding that texture's slope along screen x / y
+// (from its normal map at the same coordinates), gloss and 1; a mov copies the
+// shadow, a lrp blends the shadows with the shader's own weight (the terrain's
+// layers), anything else writing the register drops it. oC1 is the last blend,
+// or else the read of stage 0 (or the first read): so terrain gets its layers'
+// maps mixed as its colours are, and models / buildings their diffuse's map.
+static UINT BuildPs(const DWORD* c, const PsScan& s, bool full, DWORD* out, UINT cap, DWORD* mask = NULL)
 {
     bool v3 = s.ver == 0xFFFF0300;
     int maxConst = v3 ? 224 : 32, maxTemps = v3 ? 32 : 12;
     if (s.oC1 || s.relConst) return 0;
-    int k0 = -1, k1 = -1;
-    for (int i = maxConst - 1; i >= 0 && k1 < 0; --i)
-        if (!s.constUsed[i]) { if (k0 < 0) k0 = i; else k1 = i; }
-    if (k1 < 0) return 0;
-    if (full && (!v3 || !s.hasUV || s.s7 || s.samplers > 3 || s.maxTemp + 4 >= maxTemps)) return 0;
+    int k[3] = { -1, -1, -1 }, nk = 0;
+    for (int i = maxConst - 1; i >= 0 && nk < 3; --i)
+        if (!s.constUsed[i]) k[nk++] = i;
+    if (nk < 3) return 0;
+    int k0 = k[0], k1 = k[1], k2 = k[2];
+    if (mask) *mask = 0;
     UINT o = 0;
-    DWORD tmp[160];
-    // header: version, (dcl s7), defs
-    tmp[o++] = s.ver;
-    if (full) {
-        tmp[o++] = Ins(kOpDcl, 2); tmp[o++] = 0x90000000; tmp[o++] = Dst(kRSamp, 7);
-        tmp[o++] = Ins(kOpDef, 5); tmp[o++] = Dst(kRC, k0);
-        tmp[o++] = FloatBits(2.0f); tmp[o++] = FloatBits(-1.0f); tmp[o++] = FloatBits(0.25f); tmp[o++] = FloatBits(0.5f);
-        tmp[o++] = Ins(kOpDef, 5); tmp[o++] = Dst(kRC, k1);
-        tmp[o++] = FloatBits(0.09f); tmp[o++] = FloatBits(1e-12f); tmp[o++] = FloatBits(0.0f); tmp[o++] = FloatBits(1.0f);
-    } else {
-        tmp[o++] = Ins(kOpDef, 5); tmp[o++] = Dst(kRC, k0);
-        tmp[o++] = 0; tmp[o++] = 0; tmp[o++] = 0; tmp[o++] = 0;
-    }
-    UINT head = o;
-    // body: the original instructions (without version / end)
-    UINT body = s.end - 1;
-    if (head + body + 140 > cap) return 0;
-    memcpy(out, tmp, head * 4);
-    memcpy(out + head, c + 1, body * 4);
-    o = head + body;
-    DWORD* p = out + o;
-    UINT q = 0;
     if (!full) {
-        p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRColorOut, 1); p[q++] = Src(kRC, k0);
-    } else {
-        int A = s.maxTemp + 1, B = A + 1, C = A + 2, D = A + 3;
-        DWORD uv = s.uvTok;
-        // texld rA, uv, s7
-        p[q++] = Ins(kOpTexld, 3); p[q++] = Dst(kRT, A); p[q++] = uv; p[q++] = Src(kRSamp, 7);
-        // mad rA.xy, rA, k0.x, k0.y   (n.xy)
-        p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, A, 0x3); p[q++] = Src(kRT, A); p[q++] = Src(kRC, k0, kX);
-        p[q++] = Src(kRC, k0, kY);
-        // dsx rB.xy, uv ; dsy rC.xy, uv
-        p[q++] = Ins(kOpDsx, 2); p[q++] = Dst(kRT, B, 0x3); p[q++] = uv;
-        p[q++] = Ins(kOpDsy, 2); p[q++] = Dst(kRT, C, 0x3); p[q++] = uv;
-        // rD.x = 1 / max(sqrt(1 - x^2 - y^2), 0.3)
-        p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, A, kX); p[q++] = Src(kRT, A, kX);
-        p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, A, kY); p[q++] = Src(kRT, A, kY);
-        p[q++] = Src(kRT, D, kX);
-        p[q++] = Ins(kOpAdd, 3); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRC, k1, kW); p[q++] = Src(kRT, D, kX, true);
-        p[q++] = Ins(kOpMax, 3); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, D, kX); p[q++] = Src(kRC, k1, kX);
-        p[q++] = Ins(kOpRsq, 2); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, D, kX);
-        // rA.xy = slope = -n.xy / n.z
-        p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, A, 0x3); p[q++] = Src(kRT, A); p[q++] = Src(kRT, D, kX, true);
-        // rB.xy, rC.xy normalised
-        for (int r = 0; r < 2; ++r) {
-            int R = r ? C : B;
-            DWORD m = r ? 0x4 : 0x2, sw = r ? kZ : kY;
-            p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, D, m); p[q++] = Src(kRT, R, kX); p[q++] = Src(kRT, R, kX);
-            p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, m); p[q++] = Src(kRT, R, kY); p[q++] = Src(kRT, R, kY);
-            p[q++] = Src(kRT, D, sw);
-            p[q++] = Ins(kOpMax, 3); p[q++] = Dst(kRT, D, m); p[q++] = Src(kRT, D, sw); p[q++] = Src(kRC, k1, kY);
-            p[q++] = Ins(kOpRsq, 2); p[q++] = Dst(kRT, D, m); p[q++] = Src(kRT, D, sw);
-            p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, R, 0x3); p[q++] = Src(kRT, R); p[q++] = Src(kRT, D, sw);
-        }
-        // rD.x = slope . dir x ; rD.y = slope . dir y
-        p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, A, kX); p[q++] = Src(kRT, B, kX);
-        p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, A, kY); p[q++] = Src(kRT, B, kY);
-        p[q++] = Src(kRT, D, kX);
-        p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, D, 0x2); p[q++] = Src(kRT, A, kX); p[q++] = Src(kRT, C, kX);
-        p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, 0x2); p[q++] = Src(kRT, A, kY); p[q++] = Src(kRT, C, kY);
-        p[q++] = Src(kRT, D, kY);
-        // rD.xy = sat(q * 0.25 + 0.5); rD.z = gloss; rD.w = 1; oC1 = rD
-        p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, 0x3, true); p[q++] = Src(kRT, D); p[q++] = Src(kRC, k0, kZ);
-        p[q++] = Src(kRC, k0, kW);
-        p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, D, 0x4); p[q++] = Src(kRT, A, kW);
-        p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, D, 0x8); p[q++] = Src(kRC, k1, kW);
-        p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRColorOut, 1); p[q++] = Src(kRT, D);
+        if (s.end + 16 > cap) return 0;
+        out[o++] = s.ver;
+        out[o++] = Ins(kOpDef, 5); out[o++] = Dst(kRC, k0);
+        out[o++] = 0; out[o++] = 0; out[o++] = 0; out[o++] = 0;
+        memcpy(out + o, c + 1, (s.end - 1) * 4);
+        o += s.end - 1;
+        out[o++] = Ins(kOpMov, 2); out[o++] = Dst(kRColorOut, 1); out[o++] = Src(kRC, k0);
+        out[o++] = 0x0000FFFF;
+        return o;
     }
-    p[q++] = 0x0000FFFF;
-    return o + q;
+
+    if (!v3 || s.labels || s.maxTemp < 0) return 0;
+    int B = s.maxTemp + 1;                       // shadow of rX = r(B + X)
+    int S1 = 2 * B, S2 = S1 + 1, S3 = S1 + 2, S4 = S1 + 3, TOUT = S1 + 4;
+    if (TOUT >= maxTemps) return 0;
+    // which stages' maps it reads
+    DWORD layers = 0;
+    int depth = 0;
+    for (UINT i = 1; i < s.end;) {
+        DWORD t = c[i], op = t & 0xFFFF;
+        if (op == 0xFFFE) { i += 1 + ((t >> 16) & 0x7FFF); continue; }
+        UINT n = (t >> 24) & 0xF;
+        if (op == kOpIf || op == kOpIfc || op == kOpLoop || op == kOpRep) ++depth;
+        else if (op == kOpEndIf || op == kOpEndLoop || op == kOpEndRep) --depth;
+        else if (depth == 0) {
+            int kk = LayerSampler(c + i, s, v3);
+            if (kk >= 0 && !s.sampType[kMapStage + kk]) layers |= 1u << kk;
+        }
+        i += 1 + n;
+    }
+    if (!layers) return 0;
+
+    // header: version, the maps' samplers, the constants
+    out[o++] = s.ver;
+    for (int kk = 0; kk < 8; ++kk)
+        if (layers & (1u << kk)) {
+            out[o++] = Ins(kOpDcl, 2); out[o++] = 0x90000000; out[o++] = Dst(kRSamp, kMapStage + kk);
+        }
+    out[o++] = Ins(kOpDef, 5); out[o++] = Dst(kRC, k0);
+    out[o++] = FloatBits(2.0f); out[o++] = FloatBits(-1.0f); out[o++] = FloatBits(0.25f); out[o++] = FloatBits(0.5f);
+    out[o++] = Ins(kOpDef, 5); out[o++] = Dst(kRC, k1);
+    out[o++] = FloatBits(0.09f); out[o++] = FloatBits(1e-12f); out[o++] = FloatBits(0.0f); out[o++] = FloatBits(1.0f);
+    out[o++] = Ins(kOpDef, 5); out[o++] = Dst(kRC, k2);      // a texture without a map: flat, gloss 0.5
+    out[o++] = FloatBits(0.0f); out[o++] = FloatBits(0.0f); out[o++] = FloatBits(0.5f); out[o++] = FloatBits(1.0f);
+
+    bool shadow[32] = {};
+    bool outSet = false, outFromBlend = false;
+    int outStage = -1;
+    depth = 0;
+    for (UINT i = 1; i < s.end;) {
+        DWORD t = c[i], op = t & 0xFFFF;
+        UINT n = (op == 0xFFFE) ? ((t >> 16) & 0x7FFF) : ((t >> 24) & 0xF);
+        if (o + n + 120 > cap) return 0;
+        DWORD* p = out + o;
+        UINT q = 0;
+        int writes = -1;                         // the temp this instruction writes (conservatively)
+        if (op != 0xFFFE && op != kOpDcl && op != kOpDef && n >= 1 && RegType(c[i + 1]) == kRT)
+            writes = RegNum(c[i + 1]);
+        if (op == kOpIf || op == kOpIfc || op == kOpLoop || op == kOpRep) {
+            ++depth;
+            writes = -1;
+        } else if (op == kOpEndIf || op == kOpEndLoop || op == kOpEndRep || op == kOpElse) {
+            if (op != kOpElse) --depth;
+            writes = -1;
+        } else if (depth == 0 && op != 0xFFFE) {
+            int kk = LayerSampler(c + i, s, v3);
+            if (kk >= 0 && (layers & (1u << kk)) && writes >= 0) {
+                int D = B + writes;
+                DWORD uv = c[i + 2];
+                // texld S1, uv, s(8+K); n.xy = 2 tex - 1
+                p[q++] = Ins(kOpTexld, 3); p[q++] = Dst(kRT, S1); p[q++] = uv; p[q++] = Src(kRSamp, kMapStage + kk);
+                p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, S1, 0x3); p[q++] = Src(kRT, S1);
+                p[q++] = Src(kRC, k0, kX); p[q++] = Src(kRC, k0, kY);
+                p[q++] = Ins(kOpDsx, 2); p[q++] = Dst(kRT, S2, 0x3); p[q++] = uv;
+                p[q++] = Ins(kOpDsy, 2); p[q++] = Dst(kRT, S3, 0x3); p[q++] = uv;
+                // S4.x = 1 / max(sqrt(1 - x^2 - y^2), 0.3)
+                p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, S4, 0x1); p[q++] = Src(kRT, S1, kX); p[q++] = Src(kRT, S1, kX);
+                p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, S4, 0x1); p[q++] = Src(kRT, S1, kY);
+                p[q++] = Src(kRT, S1, kY); p[q++] = Src(kRT, S4, kX);
+                p[q++] = Ins(kOpAdd, 3); p[q++] = Dst(kRT, S4, 0x1); p[q++] = Src(kRC, k1, kW);
+                p[q++] = Src(kRT, S4, kX, true);
+                p[q++] = Ins(kOpMax, 3); p[q++] = Dst(kRT, S4, 0x1); p[q++] = Src(kRT, S4, kX); p[q++] = Src(kRC, k1, kX);
+                p[q++] = Ins(kOpRsq, 2); p[q++] = Dst(kRT, S4, 0x1); p[q++] = Src(kRT, S4, kX);
+                // S1.xy = slope = -n.xy / n.z
+                p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, S1, 0x3); p[q++] = Src(kRT, S1);
+                p[q++] = Src(kRT, S4, kX, true);
+                // S2.xy, S3.xy: the coordinates' screen steps, normalised
+                for (int r = 0; r < 2; ++r) {
+                    int R = r ? S3 : S2;
+                    DWORD m = r ? 0x4 : 0x2, sw = r ? kZ : kY;
+                    p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, S4, m); p[q++] = Src(kRT, R, kX); p[q++] = Src(kRT, R, kX);
+                    p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, S4, m); p[q++] = Src(kRT, R, kY);
+                    p[q++] = Src(kRT, R, kY); p[q++] = Src(kRT, S4, sw);
+                    p[q++] = Ins(kOpMax, 3); p[q++] = Dst(kRT, S4, m); p[q++] = Src(kRT, S4, sw); p[q++] = Src(kRC, k1, kY);
+                    p[q++] = Ins(kOpRsq, 2); p[q++] = Dst(kRT, S4, m); p[q++] = Src(kRT, S4, sw);
+                    p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, R, 0x3); p[q++] = Src(kRT, R); p[q++] = Src(kRT, S4, sw);
+                }
+                // shadow = (slope . step x, slope . step y, gloss, 1)
+                p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, S1, kX); p[q++] = Src(kRT, S2, kX);
+                p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, 0x1); p[q++] = Src(kRT, S1, kY);
+                p[q++] = Src(kRT, S2, kY); p[q++] = Src(kRT, D, kX);
+                p[q++] = Ins(kOpMul, 3); p[q++] = Dst(kRT, D, 0x2); p[q++] = Src(kRT, S1, kX); p[q++] = Src(kRT, S3, kX);
+                p[q++] = Ins(kOpMad, 4); p[q++] = Dst(kRT, D, 0x2); p[q++] = Src(kRT, S1, kY);
+                p[q++] = Src(kRT, S3, kY); p[q++] = Src(kRT, D, kY);
+                p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, D, 0x4); p[q++] = Src(kRT, S1, kW);
+                p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, D, 0x8); p[q++] = Src(kRC, k1, kW);
+                if (!outSet || (!outFromBlend && kk == 0 && outStage != 0)) {
+                    p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, TOUT); p[q++] = Src(kRT, D);
+                    outSet = true;
+                    outStage = kk;
+                }
+                writes = -2;                     // shadowed after this instruction
+            } else if (op == kOpMov && writes >= 0 && n == 2 && ((c[i + 1] >> 16) & 0xF) == 0xF &&
+                       !(c[i + 1] & 0x00F00000) && IdentitySrc(c[i + 2]) && shadow[RegNum(c[i + 2])]) {
+                p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, B + writes); p[q++] = Src(kRT, B + RegNum(c[i + 2]));
+                shadow[writes] = true;
+                writes = -2;
+            } else if (op == kOpLrp && writes >= 0 && n == 4 && !(c[i + 2] & 0x2000) && IdentitySrc(c[i + 3]) &&
+                       IdentitySrc(c[i + 4]) && (shadow[RegNum(c[i + 3])] || shadow[RegNum(c[i + 4])])) {
+                int a = RegNum(c[i + 3]), b = RegNum(c[i + 4]), D = B + writes;
+                p[q++] = Ins(kOpLrp, 4); p[q++] = Dst(kRT, D); p[q++] = c[i + 2];
+                p[q++] = shadow[a] ? Src(kRT, B + a) : Src(kRC, k2);
+                p[q++] = shadow[b] ? Src(kRT, B + b) : Src(kRC, k2);
+                p[q++] = Ins(kOpMov, 2); p[q++] = Dst(kRT, TOUT); p[q++] = Src(kRT, D);
+                outSet = outFromBlend = true;
+                shadow[writes] = true;
+                writes = -2;
+            }
+        }
+        o += q;
+        memcpy(out + o, c + i, (1 + n) * 4);
+        o += 1 + n;
+        if (writes >= 0 && writes < 32) shadow[writes] = false;
+        else if (writes == -2) {
+            int w = RegNum(c[i + 1]);
+            if (w < 32) shadow[w] = true;
+        }
+        i += 1 + n;
+    }
+    if (!outSet) return 0;
+    if (o + 20 > cap) return 0;
+    // oC1 = (saturate(slope * 0.25 + 0.5), gloss, 1)
+    out[o++] = Ins(kOpMad, 4); out[o++] = Dst(kRT, S4, 0x3, true); out[o++] = Src(kRT, TOUT);
+    out[o++] = Src(kRC, k0, kZ); out[o++] = Src(kRC, k0, kW);
+    out[o++] = Ins(kOpMov, 2); out[o++] = Dst(kRT, S4, 0x4); out[o++] = Src(kRT, TOUT, kZ);
+    out[o++] = Ins(kOpMov, 2); out[o++] = Dst(kRT, S4, 0x8); out[o++] = Src(kRC, k1, kW);
+    out[o++] = Ins(kOpMov, 2); out[o++] = Dst(kRColorOut, 1); out[o++] = Src(kRT, S4);
+    out[o++] = 0x0000FFFF;
+    if (mask) *mask = layers;
+    return o;
 }
 
-struct PsEntry { IDirect3DPixelShader9* orig; IDirect3DPixelShader9* full; IDirect3DPixelShader9* zero; };
+struct PsEntry { IDirect3DPixelShader9* orig; IDirect3DPixelShader9* full; IDirect3DPixelShader9* zero; DWORD layers; };
 static const int kPsCache = 2048;
 static PsEntry g_ps[kPsCache];
 static int     g_psCount = 0;
-static DWORD   g_codeBuf[16384], g_outBuf[16384 + 256];
+static DWORD   g_codeBuf[16384], g_outBuf[16384 + 4096];
 
 static void DropShaders()
 {
@@ -728,8 +846,13 @@ static PsEntry* PatchedFor(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps)
         PsScan s;
         if (!ScanPs(g_codeBuf, size / 4, s)) { ++g_nPsBad; return &e; }
         if (s.ver == 0xFFFF0300) ++g_nPs3; else ++g_nPs2;
-        UINT n = BuildPs(g_codeBuf, s, true, g_outBuf, sizeof(g_outBuf) / 4);
-        if (n && SUCCEEDED(dev->CreatePixelShader(g_outBuf, &e.full))) ++g_nPsFull;
+        DWORD layers = 0;
+        UINT n = BuildPs(g_codeBuf, s, true, g_outBuf, sizeof(g_outBuf) / 4, &layers);
+        if (n && SUCCEEDED(dev->CreatePixelShader(g_outBuf, &e.full))) {
+            e.layers = layers;
+            ++g_nPsFull;
+            if (layers & ~1u) ++g_nPsLayered;
+        }
         n = BuildPs(g_codeBuf, s, false, g_outBuf, sizeof(g_outBuf) / 4);
         if (n && SUCCEEDED(dev->CreatePixelShader(g_outBuf, &e.zero))) ++g_nPsZero;
         if (!e.zero) ++g_nPsBad;
@@ -781,7 +904,7 @@ static bool UseDevice(IDirect3DDevice9* dev)
     if (dev == g_dev) return true;
     // a new device: everything of the old one is gone with it
     memset(g_ps, 0, sizeof(g_ps)); g_psCount = 0;
-    g_gbTex = NULL; g_gbSurf = NULL; g_gbW = g_gbH = 0; g_none = NULL; g_scratch = NULL; g_scratchSurf = NULL;
+    g_gbTex = NULL; g_gbSurf = NULL; g_gbW = g_gbH = 0; g_none = NULL; g_flat = NULL; g_scratch = NULL; g_scratchSurf = NULL;
     g_readback = NULL; g_scratchSize = 0; g_decl = NULL; g_vs = NULL; g_psGen = NULL; g_genState = NULL;
     D3DCAPS9 caps;
     if (FAILED(dev->GetDeviceCaps(&caps)) || caps.NumSimultaneousRTs < 2 ||
@@ -795,10 +918,15 @@ static bool UseDevice(IDirect3DDevice9* dev)
         g_failed = true;
         return false;
     }
-    if (FAILED(dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_none, NULL))) {
+    D3DLOCKED_RECT lr;
+    if (FAILED(dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_none, NULL)) ||
+        FAILED(dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_flat, NULL)) ||
+        FAILED(g_flat->LockRect(0, &lr, NULL, 0))) {
         g_failed = true;
         return false;
     }
+    *(DWORD*)lr.pBits = 0x80808080;      // n = (0, 0, 1), gloss 0.5
+    g_flat->UnlockRect(0);
     g_indepMask = (caps.PrimitiveMiscCaps & D3DPMISCCAPS_INDEPENDENTWRITEMASKS) != 0;
     g_indepDepth = (caps.PrimitiveMiscCaps & D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS) != 0;
     g_dev = dev;
@@ -836,10 +964,10 @@ static bool EnsureGBuffer(IDirect3DDevice9* dev, UINT w, UINT h)
 struct Saved {
     bool active;
     IDirect3DPixelShader9* ps;
-    IDirect3DBaseTexture9* tex7;
-    DWORD ss[6];
+    DWORD layers;                         // the stages whose maps are bound at 8 + K
+    IDirect3DBaseTexture9* tex[8];
+    DWORD ss[8][6];
     DWORD mask1;
-    bool  map;
 };
 static Saved g_saved;
 static const D3DSAMPLERSTATETYPE kSs[6] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU,
@@ -875,33 +1003,42 @@ static bool BeforeDraw(IDirect3DDevice9* dev)
     if (!e || !e->zero) return false;
     if (!EnsureGBuffer(dev, rd.Width, rd.Height)) return false;
 
-    IDirect3DPixelShader9* use = e->zero;
-    IDirect3DTexture9* map = NULL;
+    // the maps of the textures the full variant reads (a layer without one: flat)
+    IDirect3DTexture9* maps[8] = {};
+    int found = 0;
     if (e->full) {
-        IDirect3DBaseTexture9* t0 = NULL;
-        if (SUCCEEDED(dev->GetTexture(0, &t0)) && t0) {
-            map = MapFor(dev, t0);
-            t0->Release();
+        for (int k = 0; k < 8; ++k) {
+            if (!(e->layers & (1u << k))) continue;
+            IDirect3DBaseTexture9* t = NULL;
+            if (SUCCEEDED(dev->GetTexture(k, &t)) && t) {
+                maps[k] = MapFor(dev, t, k == 0 && !g_namesOk);
+                t->Release();
+                if (maps[k]) ++found;
+            }
         }
-        if (map) use = e->full;
     }
     g_saved.ps = ps;
-    g_saved.map = map != NULL;
-    if (map) {
-        dev->GetTexture(7, &g_saved.tex7);
-        for (int i = 0; i < 6; ++i) dev->GetSamplerState(7, kSs[i], &g_saved.ss[i]);
-        DWORD au = D3DTADDRESS_WRAP, av = D3DTADDRESS_WRAP;
-        dev->GetSamplerState(0, D3DSAMP_ADDRESSU, &au);
-        dev->GetSamplerState(0, D3DSAMP_ADDRESSV, &av);
-        dev->SetTexture(7, map);
-        map->Release();                  // the device holds it while bound; the diffuse keeps it
-        dev->SetSamplerState(7, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
-        dev->SetSamplerState(7, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
-        dev->SetSamplerState(7, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
-        dev->SetSamplerState(7, D3DSAMP_ADDRESSU, au);
-        dev->SetSamplerState(7, D3DSAMP_ADDRESSV, av);
-        dev->SetSamplerState(7, D3DSAMP_SRGBTEXTURE, FALSE);
+    g_saved.layers = found ? e->layers : 0;
+    if (found) {
+        for (int k = 0; k < 8; ++k) {
+            if (!(e->layers & (1u << k))) continue;
+            int st = kMapStage + k;
+            dev->GetTexture(st, &g_saved.tex[k]);
+            for (int i = 0; i < 6; ++i) dev->GetSamplerState(st, kSs[i], &g_saved.ss[k][i]);
+            DWORD au = D3DTADDRESS_WRAP, av = D3DTADDRESS_WRAP;
+            dev->GetSamplerState(k, D3DSAMP_ADDRESSU, &au);
+            dev->GetSamplerState(k, D3DSAMP_ADDRESSV, &av);
+            dev->SetTexture(st, maps[k] ? maps[k] : g_flat);
+            if (maps[k]) maps[k]->Release();   // the device holds it while bound; the diffuse keeps it
+            dev->SetSamplerState(st, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(st, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(st, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(st, D3DSAMP_ADDRESSU, au);
+            dev->SetSamplerState(st, D3DSAMP_ADDRESSV, av);
+            dev->SetSamplerState(st, D3DSAMP_SRGBTEXTURE, FALSE);
+        }
         ++g_nFull;
+        if (e->layers & ~1u) ++g_nLayered;
     } else {
         ++g_nZero;
     }
@@ -910,7 +1047,7 @@ static bool BeforeDraw(IDirect3DDevice9* dev)
         dev->SetRenderState(D3DRS_COLORWRITEENABLE1, 0xF);
     }
     dev->SetRenderTarget(1, g_gbSurf);
-    dev->SetPixelShader(use);
+    dev->SetPixelShader(found ? e->full : e->zero);
     g_saved.active = true;
     return true;
 }
@@ -935,11 +1072,13 @@ void NormalMaps_AfterDraw(IDirect3DDevice9* dev)
         dev->SetRenderTarget(1, NULL);
         if (g_indepMask) dev->SetRenderState(D3DRS_COLORWRITEENABLE1, g_saved.mask1);
         dev->SetPixelShader(g_saved.ps);
-        if (g_saved.map) {
-            dev->SetTexture(7, g_saved.tex7);
-            if (g_saved.tex7) g_saved.tex7->Release();
-            g_saved.tex7 = NULL;
-            for (int i = 0; i < 6; ++i) dev->SetSamplerState(7, kSs[i], g_saved.ss[i]);
+        for (int k = 0; k < 8; ++k) {
+            if (!(g_saved.layers & (1u << k))) continue;
+            int st = kMapStage + k;
+            dev->SetTexture(st, g_saved.tex[k]);
+            if (g_saved.tex[k]) g_saved.tex[k]->Release();
+            g_saved.tex[k] = NULL;
+            for (int i = 0; i < 6; ++i) dev->SetSamplerState(st, kSs[i], g_saved.ss[k][i]);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
@@ -952,16 +1091,27 @@ IDirect3DTexture9* NormalMaps_GBuffer(UINT w, UINT h)
     return g_gbTex;
 }
 
+IDirect3DTexture9* NormalMaps_GBufferInfo(UINT w, UINT h, float c[4])
+{
+    IDirect3DTexture9* t = NormalMaps_GBuffer(w, h);
+    float range = g_set.fadeEnd - g_set.fadeStart;
+    c[0] = t ? 1.0f : 0.0f;
+    c[1] = g_set.mapScale;
+    c[2] = g_set.fadeStart;
+    c[3] = 1.0f / (range > 1.0f ? range : 1.0f);
+    return t;
+}
+
 void NormalMaps_EndWorld()
 {
     g_afterWorld = true;
     static DWORD lastLog = 0;
     if (g_set.on && !g_failed && g_frames - lastLog >= 3600) {
         lastLog = g_frames;
-        Log("frame %lu: textures named %u; maps loaded %u, generated %u, none %u; world draws with a map %u, "
-            "without %u; shaders ps_3_0 %u / ps_2_0 %u, patched full %u / zero %u, not patchable %u",
-            g_frames, g_nTagged, g_nLoaded, g_nGenerated, g_nNone, g_nFull, g_nZero, g_nPs3, g_nPs2, g_nPsFull,
-            g_nPsZero, g_nPsBad);
+        Log("frame %lu: textures named %u; maps loaded %u, generated %u, none %u; world draws with maps %u "
+            "(layered %u), without %u; shaders ps_3_0 %u / ps_2_0 %u, patched full %u (layered %u) / zero %u, "
+            "not patchable %u", g_frames, g_nTagged, g_nLoaded, g_nGenerated, g_nNone, g_nFull, g_nLayered,
+            g_nZero, g_nPs3, g_nPs2, g_nPsFull, g_nPsLayered, g_nPsZero, g_nPsBad);
     }
 }
 

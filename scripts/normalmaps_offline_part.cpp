@@ -12,6 +12,10 @@
 //             G-buffer (slopes along screen x where the texture rises and falls,
 //             a = 1), the device state is back afterwards, and a zero-variant draw
 //             over it clears a.
+//   layers    a terrain-like shader (two layers lrp'd by a weight texture, the
+//             second layer's coordinates mirrored): the G-buffer follows the
+//             blend - weight 0 gives layer 0's slope, weight 1 layer 1's (the
+//             opposite sign); the unnamed weight texture gets no map.
 #include "../src/normalmaps.cpp"
 #include <d3dcompiler.h>
 
@@ -27,6 +31,9 @@ static IDirect3DPixelShader9*  g_tPsTex = NULL;     // ps_3_0: flat colour (c0) 
 static IDirect3DPixelShader9*  g_tPsFlat = NULL;    // ps_3_0: c0 only
 static IDirect3DTexture9*      g_tStripes = NULL;   // 64x64, brightness rising and falling along u
 static IDirect3DVertexDeclaration9* g_tDecl = NULL;
+static IDirect3DVertexShader9* g_tVsLayer = NULL;   // uv, mirrored uv, uv
+static IDirect3DPixelShader9*  g_tPsLayer = NULL;   // lerp(s0, s1, s2.x) * c0
+static IDirect3DTexture9*      g_tWeight = NULL;    // 1x1, unnamed
 
 static ID3DBlob* Compile(const char* src, const char* target)
 {
@@ -47,6 +54,15 @@ static const char kVsSrc[] =
 static const char kPsTexSrc[] =
     "sampler2D s0 : register(s0); float4 cFlat : register(c0);\n"
     "float4 main(float2 uv : TEXCOORD0) : COLOR { return float4(cFlat.rgb + tex2D(s0, uv).rgb * 0.0001, 1); }\n";
+static const char kVsLayerSrc[] =
+    "struct O { float4 p : POSITION; float2 a : TEXCOORD0; float2 b : TEXCOORD1; float2 c : TEXCOORD2; };\n"
+    "O main(float4 p : POSITION, float2 uv : TEXCOORD0) { O o; o.p = p; o.a = uv; o.b = float2(1 - uv.x, uv.y);"
+    " o.c = uv; return o; }\n";
+static const char kPsLayerSrc[] =
+    "sampler2D s0 : register(s0); sampler2D s1 : register(s1); sampler2D s2 : register(s2);"
+    " float4 cTint : register(c0);\n"
+    "float4 main(float2 a : TEXCOORD0, float2 b : TEXCOORD1, float2 c : TEXCOORD2) : COLOR {"
+    " float4 m = lerp(tex2D(s0, a), tex2D(s1, b), tex2D(s2, c).x); return float4(m.rgb * cTint.rgb, 1); }\n";
 static const char kPsFlatSrc[] =
     "float4 cFlat : register(c0);\n"
     "float4 main() : COLOR { return cFlat; }\n";
@@ -143,9 +159,10 @@ static void TestPatch(CheckFn check)
     }
     PsScan s;
     bool scan3 = ScanPs((const DWORD*)b3->GetBufferPointer(), (UINT)b3->GetBufferSize() / 4, s);
-    check("patch: ps_3_0 world shader scanned, texld s0 off an input found", scan3 && s.hasUV && s.samplers == 1,
-          s.maxTemp);
-    UINT n = BuildPs((const DWORD*)b3->GetBufferPointer(), s, true, g_outBuf, sizeof(g_outBuf) / 4);
+    DWORD layers = 0;
+    UINT n = BuildPs((const DWORD*)b3->GetBufferPointer(), s, true, g_outBuf, sizeof(g_outBuf) / 4, &layers);
+    check("patch: ps_3_0 world shader scanned, its texld s0 off an input followed", scan3 && layers == 1,
+          (double)layers);
     IDirect3DPixelShader9* ps = NULL;
     check("patch: its full variant is a valid shader", n && SUCCEEDED(g_dev->CreatePixelShader(g_outBuf, &ps)), n);
     if (ps) ps->Release(), ps = NULL;
@@ -162,7 +179,7 @@ static void TestPatch(CheckFn check)
 
     bool scanf = ScanPs((const DWORD*)bf->GetBufferPointer(), (UINT)bf->GetBufferSize() / 4, s);
     nf = BuildPs((const DWORD*)bf->GetBufferPointer(), s, true, g_outBuf, sizeof(g_outBuf) / 4);
-    check("patch: a shader without a texture: no full variant", scanf && !s.hasUV && !nf, nf);
+    check("patch: a shader without a texture: no full variant", scanf && !nf, nf);
 
     g_dev->CreatePixelShader((const DWORD*)b3->GetBufferPointer(), &g_tPsTex);
     g_dev->CreatePixelShader((const DWORD*)bf->GetBufferPointer(), &g_tPsFlat);
@@ -212,6 +229,52 @@ bool NM_DrawWall(IDirect3DDevice9* dev, IDirect3DSurface9* rt, IDirect3DSurface9
     return hooked;
 }
 
+// The wall with the two-layer shader: stage 0 the stripes, stage 1 the stripes
+// mirrored, blended by `weight` (stage 2, unnamed).
+bool NM_DrawLayered(IDirect3DDevice9* dev, IDirect3DSurface9* rt, IDirect3DSurface9* ds, UINT W, UINT H, float zb,
+                    float weight)
+{
+    D3DLOCKED_RECT lr;
+    g_tWeight->LockRect(0, &lr, NULL, 0);
+    int w = (int)(weight * 255.0f + 0.5f);
+    *(DWORD*)lr.pBits = D3DCOLOR_ARGB(255, w, w, w);
+    g_tWeight->UnlockRect(0);
+    dev->SetRenderTarget(0, rt);
+    dev->SetDepthStencilSurface(ds);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    dev->SetViewport(&vp);
+    dev->SetVertexDeclaration(g_tDecl);
+    dev->SetVertexShader(g_tVsLayer);
+    dev->SetPixelShader(g_tPsLayer);
+    for (DWORD st = 0; st < 3; ++st) {
+        dev->SetTexture(st, st < 2 ? (IDirect3DBaseTexture9*)g_tStripes : g_tWeight);
+        dev->SetSamplerState(st, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(st, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(st, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+    }
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    float c[4] = { 1, 1, 1, 1 };
+    dev->SetPixelShaderConstantF(0, c, 1);
+    float top = 1.0f - 2.0f * 0.25f;
+    TVtx q[4] = { { -1, top, zb, 1, 0, 0 }, { 1, top, zb, 1, 1, 0 }, { -1, -1, zb, 1, 0, 1 }, { 1, -1, zb, 1, 1, 1 } };
+    dev->BeginScene();
+    bool hooked = NormalMaps_BeforeDraw(dev);
+    IDirect3DPixelShader9* bound = NULL;
+    dev->GetPixelShader(&bound);
+    bool full = false;
+    PsEntry* e = PatchedFor(dev, g_tPsLayer);
+    if (e) full = bound == e->full && e->layers == 7;
+    if (bound) bound->Release();
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(TVtx));
+    if (hooked) NormalMaps_AfterDraw(dev);
+    dev->EndScene();
+    for (DWORD st = 1; st < 3; ++st) dev->SetTexture(st, NULL);
+    return hooked && full;
+}
+
 void NM_ReadGbuf(IDirect3DDevice9* dev, UINT x, UINT y, float out[4])
 {
     out[0] = out[1] = out[2] = out[3] = -1;
@@ -238,7 +301,7 @@ bool NM_StateBack(IDirect3DDevice9* dev)
     IDirect3DPixelShader9* ps = NULL;
     dev->GetPixelShader(&ps);
     IDirect3DBaseTexture9* t7 = NULL;
-    dev->GetTexture(7, &t7);
+    dev->GetTexture(kMapStage, &t7);
     bool ok = !rt1 && ps == g_tPsTex && !t7;
     if (rt1) rt1->Release();
     if (ps) ps->Release();
@@ -275,18 +338,24 @@ bool NM_Setup(IDirect3DDevice9* dev, CheckFn check)
     dev->CreateVertexDeclaration(el, &g_tDecl);
     ID3DBlob* vs = Compile(kVsSrc, "vs_3_0");
     if (vs) { dev->CreateVertexShader((const DWORD*)vs->GetBufferPointer(), &g_tVs); vs->Release(); }
+    vs = Compile(kVsLayerSrc, "vs_3_0");
+    if (vs) { dev->CreateVertexShader((const DWORD*)vs->GetBufferPointer(), &g_tVsLayer); vs->Release(); }
+    ID3DBlob* pl = Compile(kPsLayerSrc, "ps_3_0");
+    if (pl) { dev->CreatePixelShader((const DWORD*)pl->GetBufferPointer(), &g_tPsLayer); pl->Release(); }
+    dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_tWeight, NULL);
 
     TestNames(check);
     TestBlp(check);
     TestGenerate(check);
     // the generated map hangs on the stripes now? (MapFor makes it on the first draw)
     TestPatch(check);
-    return g_tVs && g_tPsTex && g_tPsFlat;
+    return g_tVs && g_tPsTex && g_tPsFlat && g_tVsLayer && g_tPsLayer && g_tWeight;
 }
 
 void NM_Release()
 {
     RELEASE(g_tVs); RELEASE(g_tPsTex); RELEASE(g_tPsFlat); RELEASE(g_tStripes); RELEASE(g_tDecl);
+    RELEASE(g_tVsLayer); RELEASE(g_tPsLayer); RELEASE(g_tWeight);
 }
 
 bool NM_GBufferReleased() { return g_gbTex == NULL && g_scratch == NULL; }

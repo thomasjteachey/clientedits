@@ -124,6 +124,44 @@ float3 NormalAt(float2 pixel, float3 p, out float slope)
     return dot(n, p) > 0 ? -n : n;      // face the camera
 }
 
+// The texture's own bumps on that normal, where normalmaps.cpp's G-buffer has
+// them (rg = the height's slope along screen x / y * 0.25 + 0.5, a = written):
+// the same surface-gradient bump as materials.cpp's pass, with the pixel's
+// neighbours taken on the plane of n through p (no more depth reads).
+sampler2D sGbuf : register(s7);
+float4 cGbuf    : register(c53);  // G-buffer on, strength, fade start, 1 / (fade end - fade start)
+
+float3 ViewRay(float2 pixel)
+{
+    float2 ndc = PixelToNdc(pixel);
+    return float3((ndc.x - cProj.z) / cProj.x, (ndc.y - cProj.w) / cProj.y, 1.0);
+}
+
+float3 DetailNormal(float2 pixel, float3 p, float3 n)
+{
+    if (cGbuf.x < 0.5)
+        return n;
+    float4 g = tex2Dlod(sGbuf, float4(pixel * cDepthSize.zw, 0, 0));
+    float fade = saturate(1.0 - (p.z - cGbuf.z) * cGbuf.w);
+    if (g.a < 0.5 || fade <= 0)
+        return n;
+    float np = dot(n, p);
+    float3 rx = ViewRay(pixel + float2(1, 0)), ry = ViewRay(pixel + float2(0, 1));
+    float dx = dot(n, rx), dy = dot(n, ry);
+    if (abs(dx) < 1e-4 || abs(dy) < 1e-4)
+        return n;                       // seen edge on
+    float3 dPdx = rx * (np / dx) - p;
+    float3 dPdy = ry * (np / dy) - p;
+    float2 q = (g.xy - 0.5) * 4.0;
+    float hx = q.x * length(dPdx), hy = q.y * length(dPdy);
+    float3 r1 = cross(dPdy, n), r2 = cross(n, dPdx);
+    float det = dot(dPdx, r1);
+    float3 grad = sign(det) * (hx * r1 + hy * r2) * cGbuf.y * fade;
+    float gl = length(grad), lim = abs(det) * 1.5;
+    if (gl > lim) grad *= lim / gl;     // no steeper than about 56 degrees
+    return abs(det) > 1e-12 ? normalize(abs(det) * n - grad) : n;
+}
+
 // The full-size depth texel a small-target texel stands for. Its centre, not
 // (low + 0.5) / scale: at scale 0.5 that lands exactly on a boundary between two
 // depth texels, point sampling flips between them as the floats round, and the
@@ -511,7 +549,7 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
         return float4(0, 0, 0, 1);
     float3 p = ViewAt(pixel, d);
     float slope;
-    float3 n = NormalAt(pixel, p, slope);
+    float3 n = DetailNormal(pixel, p, NormalAt(pixel, p, slope));
     float3 sum = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
         float4 lp = cPointPos[i];
@@ -560,7 +598,7 @@ float4 PS_GI(float2 vpos : VPOS) : COLOR
     if (p.z >= cFades.y)
         return float4(0, 0, 0, 1);
     float slope;
-    float3 n = NormalAt(pixel, p, slope);
+    float3 n = DetailNormal(pixel, p, NormalAt(pixel, p, slope));
     float radius = cGI.x;
     float reach = clamp(radius / p.z * cProj.y * 0.5 * cViewport.w, 4.0, 0.3 * cViewport.w);
     float2 cell = fmod(floor(vpos), 4.0);

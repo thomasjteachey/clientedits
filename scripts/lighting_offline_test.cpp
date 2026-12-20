@@ -34,6 +34,7 @@ bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }
 void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
 bool NormalMaps_BeforeDraw(IDirect3DDevice9*) { return false; }   // normalmaps.cpp (not under test here)
 void NormalMaps_AfterDraw(IDirect3DDevice9*) {}
+IDirect3DTexture9* NormalMaps_GBufferInfo(UINT, UINT, float c[4]) { c[0] = c[1] = c[2] = c[3] = 0; return NULL; }
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #include <d3dcommon.h>     // ID3DBlob, for compiling the test's geometry shaders
 #pragma comment(lib, "d3d9.lib")

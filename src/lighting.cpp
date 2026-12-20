@@ -3414,11 +3414,26 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         g_cqSlot = (slot + 1) % kCountRing;
     }
 
+    // the texture normal maps' G-buffer (normalmaps.cpp), for passes 3 and 4's normals
+    float gbc[4] = {};
+    IDirect3DTexture9* gbuf = NormalMaps_GBufferInfo(dd.Width, dd.Height, gbc);
+    dev->SetPixelShaderConstantF(53, gbc, 1);
+    if (gbuf) {
+        dev->SetTexture(7, gbuf);
+        dev->SetSamplerState(7, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(7, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(7, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(7, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(7, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(7, D3DSAMP_SRGBTEXTURE, FALSE);
+    }
+
     // pass 3: point lights (the state of pass 2 stands: viewport, depth in s0)
     RenderPointLights(dev, in, &c[0][0]);
 
     // pass 4: bounce light, gathered from the frame with all of the above in it
     RenderBounceLight(dev, in, rt);
+    if (gbuf) dev->SetTexture(7, NULL);
 
     // put everything back
     dev->SetTexture(0, NULL);

@@ -26,6 +26,7 @@ bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }
 void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
 bool NormalMaps_BeforeDraw(IDirect3DDevice9*) { return false; }   // normalmaps.cpp (not under test here)
 void NormalMaps_AfterDraw(IDirect3DDevice9*) {}
+IDirect3DTexture9* NormalMaps_GBufferInfo(UINT, UINT, float c[4]) { c[0] = c[1] = c[2] = c[3] = 0; return NULL; }
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #include <d3dcommon.h>
 #pragma comment(lib, "d3d9.lib")
@@ -336,6 +337,47 @@ int main()
     Check("ground beyond the radius is untouched", farD < 0.01f, farD);
     float skyD = fabsf(after[2][0] - before[2][0]) + fabsf(after[2][1] - before[2][1]) + fabsf(after[2][2] - before[2][2]);
     Check("the sky is untouched", skyD < 0.01f, skyD);
+
+    // texture normal maps (normalmaps.cpp's G-buffer at s7, c53): a slope rising
+    // toward screen right tilts the ground's normals left, so ground left of the
+    // light (screen) turns from it and darkens, ground right of it brightens
+    printf("texture normal maps\n");
+    {
+        int lx, ly, rx2, ry2;
+        ToPixel(Vec{ 10, 2, 0 }, lx, ly);       // screen left of the light
+        ToPixel(Vec{ 10, -2, 0 }, rx2, ry2);    // screen right
+        g_plDebug = 1;
+        const float off[4] = { 0, 0, 0, 0 };
+        dev->SetPixelShaderConstantF(53, off, 1);
+        runPass();
+        float l0[3], r0[3], l1[3], r1[3];
+        Pixel(dev, scene, lx, ly, l0);
+        Pixel(dev, scene, rx2, ry2, r0);
+        IDirect3DTexture9* gb = NULL;
+        dev->CreateTexture(W, H, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &gb, NULL);
+        D3DLOCKED_RECT lr;
+        gb->LockRect(0, &lr, NULL, 0);
+        for (UINT y = 0; y < H; ++y)
+            for (UINT x = 0; x < W; ++x)
+                ((DWORD*)((BYTE*)lr.pBits + y * lr.Pitch))[x] = 0xFFBF8080;   // slope x +1, gloss 0.5, written
+        gb->UnlockRect(0);
+        dev->SetTexture(7, gb);
+        dev->SetSamplerState(7, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(7, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(7, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        const float on[4] = { 1, 1, 80, 1.0f / 170 };
+        dev->SetPixelShaderConstantF(53, on, 1);
+        runPass();
+        Pixel(dev, scene, lx, ly, l1);
+        Pixel(dev, scene, rx2, ry2, r1);
+        printf("  left %.3f -> %.3f, right %.3f -> %.3f\n", l0[0], l1[0], r0[0], r1[0]);
+        Check("maps: ground sloping away from the light darkens", l1[0] < l0[0] - 0.006f, l1[0] - l0[0]);
+        Check("maps: ground sloping toward it brightens", r1[0] > r0[0] + 0.006f, r1[0] - r0[0]);
+        dev->SetTexture(7, NULL);
+        dev->SetPixelShaderConstantF(53, off, 1);
+        gb->Release();
+        g_plDebug = 0;
+    }
 
     printf("next frame\n");
     dev->Present(NULL, NULL, NULL, NULL);

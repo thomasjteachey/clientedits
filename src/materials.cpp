@@ -272,6 +272,9 @@ static void ConfigureMaps(bool passOn)
     m.roughScale = g_roughScale;
     m.perFrame = g_genPerFrame;
     m.maxSize = g_genMaxSize;
+    m.mapScale = g_bumps * g_mapStrength;
+    m.fadeStart = g_mapFadeStart;
+    m.fadeEnd = g_mapFadeEnd;
     NormalMaps_Configure(m);
 }
 

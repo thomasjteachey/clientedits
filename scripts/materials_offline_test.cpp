@@ -39,6 +39,8 @@ bool NM_DrawWall(IDirect3DDevice9* dev, IDirect3DSurface9* rt, IDirect3DSurface9
                  float grey, bool textured);
 void NM_ReadGbuf(IDirect3DDevice9* dev, UINT x, UINT y, float out[4]);
 bool NM_StateBack(IDirect3DDevice9* dev);
+bool NM_DrawLayered(IDirect3DDevice9* dev, IDirect3DSurface9* rt, IDirect3DSurface9* ds, UINT W, UINT H, float zb,
+                    float weight);
 void NM_Release();
 bool NM_GBufferReleased();
 static int g_failures = 0;
@@ -230,7 +232,7 @@ static void Tests(IDirect3DDevice9* dev)
         NM_NewFrame();
         bool hooked = NM_DrawWall(dev, g_rt, g_ds, W, H, zb, 0.45f, true);
         Check("draw: an opaque world draw takes the G-buffer path", hooked, hooked);
-        Check("draw: RT1, the game's shader and s7 are back afterwards", NM_StateBack(dev), 0);
+        Check("draw: RT1, the game's shader and the map stage are back afterwards", NM_StateBack(dev), 0);
         float gr[4], gf[4], gs[4];
         NM_ReadGbuf(dev, 33, row, gr);
         NM_ReadGbuf(dev, 49, row, gf);
@@ -264,6 +266,19 @@ static void Tests(IDirect3DDevice9* dev)
         float gz[4];
         NM_ReadGbuf(dev, 33, row, gz);
         Check("draw: a draw without a map over it clears a (zero variant)", gz[3] < 0.01f, gz[3]);
+
+        // terrain-like layers: the G-buffer follows the shader's own blend
+        float g0[4], g1[4], gh[4];
+        bool layered = NM_DrawLayered(dev, g_rt, g_ds, W, H, zb, 0.0f);
+        Check("layers: a two-layer lrp shader runs its full variant (3 stages' maps)", layered, layered);
+        NM_ReadGbuf(dev, 33, row, g0);
+        NM_DrawLayered(dev, g_rt, g_ds, W, H, zb, 1.0f);
+        NM_ReadGbuf(dev, 33, row, g1);
+        NM_DrawLayered(dev, g_rt, g_ds, W, H, zb, 0.5f);
+        NM_ReadGbuf(dev, 33, row, gh);
+        Check("layers: weight 0 gives layer 0's slope (up)", g0[0] > 0.53f && g0[3] > 0.99f, g0[0]);
+        Check("layers: weight 1 gives layer 1's (mirrored: down)", g1[0] < 0.47f && g1[3] > 0.99f, g1[0]);
+        Check("layers: half and half cancel out", fabsf(gh[0] - 0.5f) < 0.03f, gh[0]);
         NM_Release();
     }
 
