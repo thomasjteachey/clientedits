@@ -93,6 +93,7 @@
 #include <string.h>
 #include "lighting.h"
 #include "lighting_shaders.h"
+#include "atmosphere.h"
 #include "gfxoptions.h"
 #include "water.h"
 
@@ -1392,6 +1393,11 @@ void Lighting_SetWaterHooks(const WaterHooks& h) { g_water = h; }
 
 static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, UINT start, UINT count)
 {
+    if (Atmosphere_BeforeDraw(d)) {    // a particle / ribbon draw, softened (atmosphere.cpp)
+        HRESULT hr = g_realDrawPrim(d, p, start, count);
+        Atmosphere_AfterDraw(d);
+        return hr;
+    }
     if (g_lightSpace) {                // the game's shadow scene: recorded, not drawn
         CaptureLightDraw(d, false, p, 0, 0, 0, start, count);
         return D3D_OK;
@@ -1410,6 +1416,11 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
 static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, INT base, UINT minIndex,
                                      UINT numVerts, UINT start, UINT count)
 {
+    if (Atmosphere_BeforeDraw(d)) {
+        HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
+        Atmosphere_AfterDraw(d);
+        return hr;
+    }
     if (g_lightSpace) {
         CaptureLightDraw(d, true, p, base, minIndex, numVerts, start, count);
         return D3D_OK;

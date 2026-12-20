@@ -1,0 +1,444 @@
+// atmosphere_offline_test.cpp - runs atmosphere.cpp's real patcher, shaders and
+// passes on a real Direct3D 9 device (hidden window), no game needed.
+//
+// Checks:
+//   patch    every permutation of the game's particle shaders (vs_2_0 / vs_3_0
+//            CDiffuse_T1 + Color_T1, ps_2_0 / ps_3_0 Combiners_Mod; copied out of
+//            the client's MPQs by atmosphere_fixtures.py) patches, and the
+//            runtime accepts every patched shader.
+//   soft     the game's own Color_T1 #0 + Combiners_Mod #0 (shader model 3 and
+//            2) draw a white "particle" at view z 0.5 over a depth copy holding
+//            1.0 (left) and 0.75 (right), SoftRange 1: additive and alpha blends
+//            come out at the fade (0.5 / 0.25), modulate fades toward white;
+//            outside a particle pass, or with soft particles off, nothing changes.
+//   restore  after the draw the game's shaders, the pixel constants, the
+//            texture and sampler states we borrowed are back.
+//   depth    the depth copy holds the view z the INTZ depth stands for, and
+//            "nothing drawn" for the cleared (sky) part.
+//   fog      ground below the camera gets fogged, ground level with the camera
+//            far less, the sky not at all; the colour is the game's fog colour.
+//
+// Build + run: scripts\atmosphere_offline_test.bat
+#include "../src/atmosphere.cpp"
+#include <vector>
+#pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "user32.lib")
+
+static const UINT W = 128, H = 64;
+static int g_failures = 0;
+
+static void Check(const char* what, bool ok, double v)
+{
+    printf("  [%s] %-66s v=%.3f\n", ok ? "PASS" : "FAIL", what, v);
+    if (!ok) ++g_failures;
+}
+
+// ------------------------------------------------------------ .bls permutations
+static std::vector<std::vector<DWORD>> LoadBls(const char* path)
+{
+    std::vector<std::vector<DWORD>> out;
+    FILE* f = NULL;
+    if (fopen_s(&f, path, "rb") || !f) return out;
+    std::vector<BYTE> b;
+    BYTE buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) b.insert(b.end(), buf, buf + n);
+    fclose(f);
+    for (size_t i = 4; i + 4 <= b.size(); i += 4) {
+        DWORD t = *(DWORD*)&b[i];
+        if (t != 0xFFFE0200 && t != 0xFFFE0300 && t != 0xFFFF0200 && t != 0xFFFF0300) continue;
+        DWORD size = *(DWORD*)&b[i - 4];
+        if (size < 8 || size % 4 || i + size > b.size()) continue;
+        if (*(DWORD*)&b[i + size - 4] != 0x0000FFFF) continue;
+        out.push_back(std::vector<DWORD>((DWORD*)&b[i], (DWORD*)&b[i + size]));
+        i += size - 4;
+    }
+    return out;
+}
+
+static void PatchAll(IDirect3DDevice9* dev, const char* dir)
+{
+    const char* files[] = { "vs_2_0_CDiffuse_T1.bls", "vs_2_0_Color_T1.bls", "vs_3_0_CDiffuse_T1.bls",
+                            "vs_3_0_Color_T1.bls", "ps_2_0_Combiners_Mod.bls", "ps_3_0_Combiners_Mod.bls" };
+    for (const char* name : files) {
+        char path[MAX_PATH];
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", dir, name);
+        auto perms = LoadBls(path);
+        bool vertex = name[0] == 'v';
+        int patched = 0, created = 0, origOk = 0;
+        for (auto& code : perms) {
+            UINT words = 0;
+            PsPatch p;
+            bool ok = vertex ? PatchVs(code.data(), (UINT)code.size(), g_outBuf, sizeof(g_outBuf) / 4, words)
+                             : PatchPs(code.data(), (UINT)code.size(), g_outBuf, sizeof(g_outBuf) / 4, words, p);
+            IUnknown* o = NULL;
+            bool oo = vertex ? SUCCEEDED(dev->CreateVertexShader(code.data(), (IDirect3DVertexShader9**)&o))
+                             : SUCCEEDED(dev->CreatePixelShader(code.data(), (IDirect3DPixelShader9**)&o));
+            if (o) o->Release();
+            if (oo) ++origOk;
+            if (!ok) continue;
+            ++patched;
+            IUnknown* s = NULL;
+            bool made = vertex ? SUCCEEDED(dev->CreateVertexShader(g_outBuf, (IDirect3DVertexShader9**)&s))
+                               : SUCCEEDED(dev->CreatePixelShader(g_outBuf, (IDirect3DPixelShader9**)&s));
+            if (s) s->Release();
+            if (made) ++created;
+        }
+        char what[160];
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "patch %s: %d of %d patched, %d created (originals %d)", name,
+                    patched, (int)perms.size(), created, origOk);
+        Check(what, !perms.empty() && patched == (int)perms.size() && created == origOk, patched);
+    }
+}
+
+// ------------------------------------------------------------ soft particles
+struct PVtx { float x, y, z; DWORD c; float u, v; };
+
+static float ReadPixel(IDirect3DDevice9* dev, IDirect3DSurface9* rt, UINT x, UINT y, int ch = 2)
+{
+    D3DSURFACE_DESC d;
+    rt->GetDesc(&d);
+    IDirect3DSurface9* sys = NULL;
+    dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL);
+    dev->GetRenderTargetData(rt, sys);
+    D3DLOCKED_RECT lr;
+    float v = -1;
+    if (SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
+        BYTE* row = (BYTE*)lr.pBits + y * lr.Pitch;
+        if (d.Format == D3DFMT_R32F) v = ((float*)row)[x];
+        else v = row[x * 4 + ch] / 255.0f;   // B G R A
+        sys->UnlockRect();
+    }
+    sys->Release();
+    return v;
+}
+
+static IDirect3DVertexShader9* MakeVs(IDirect3DDevice9* dev, const char* path)
+{
+    auto perms = LoadBls(path);
+    IDirect3DVertexShader9* s = NULL;
+    if (!perms.empty()) dev->CreateVertexShader(perms[0].data(), &s);
+    return s;
+}
+static IDirect3DPixelShader9* MakePs(IDirect3DDevice9* dev, const char* path)
+{
+    auto perms = LoadBls(path);
+    IDirect3DPixelShader9* s = NULL;
+    if (!perms.empty()) dev->CreatePixelShader(perms[0].data(), &s);
+    return s;
+}
+
+// One particle draw the way the game makes it: its shaders and constants set,
+// through the hook pair lighting.cpp calls.
+static void DrawParticle(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs, IDirect3DPixelShader9* ps,
+                         IDirect3DVertexDeclaration9* decl, IDirect3DTexture9* white, DWORD src, DWORD dst,
+                         DWORD color, bool viaHooks, bool* restored)
+{
+    float c[34][4] = {};
+    c[0][0] = 1;
+    c[2][0] = 1; c[3][1] = 1; c[4][2] = 0.5f; c[5][2] = 1;    // clip = (x, y, z/2, z)
+    c[6][0] = 1; c[7][1] = 1;                                  // texcoords as given
+    c[30][0] = 0; c[30][1] = 1; c[30][2] = 1;                  // fog factor 1 (none)
+    c[31][0] = 1; c[32][1] = 1; c[33][2] = 1;                  // view = world
+    dev->SetVertexShaderConstantF(0, c[0], 34);
+    float pc[3][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };   // ps c2: fog colour
+    dev->SetPixelShaderConstantF(0, pc[0], 3);
+    dev->SetVertexDeclaration(decl);
+    dev->SetVertexShader(vs);
+    dev->SetPixelShader(ps);
+    dev->SetTexture(0, white);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, src);
+    dev->SetRenderState(D3DRS_DESTBLEND, dst);
+    // sentinel values where the fade will borrow a sampler / constants
+    float sentinel[4] = { 7, 8, 9, 10 };
+    for (int i = 0; i < 224; ++i) dev->SetPixelShaderConstantF(i, sentinel, 1);
+    dev->SetPixelShaderConstantF(0, pc[0], 3);
+    dev->SetSamplerState(15, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetTexture(15, white);
+    const float z = 0.5f;
+    PVtx v[4] = {
+        { -z, -z, z, color, 0, 0 }, { -z, z, z, color, 0, 0 }, { z, -z, z, color, 0, 0 }, { z, z, z, color, 0, 0 },
+    };
+    if (viaHooks) {
+        bool soft = Atmosphere_BeforeDraw(dev);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(PVtx));
+        if (soft) Atmosphere_AfterDraw(dev);
+    } else {
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(PVtx));
+    }
+    if (restored) {
+        IDirect3DVertexShader9* cvs = NULL; IDirect3DPixelShader9* cps = NULL; IDirect3DBaseTexture9* t15 = NULL;
+        dev->GetVertexShader(&cvs); dev->GetPixelShader(&cps); dev->GetTexture(15, &t15);
+        DWORD mag = 0;
+        dev->GetSamplerState(15, D3DSAMP_MAGFILTER, &mag);
+        bool constsOk = true;
+        for (int i = 3; i < 224; ++i) {
+            float f[4];
+            dev->GetPixelShaderConstantF(i, f, 1);
+            if (memcmp(f, sentinel, 16)) constsOk = false;
+        }
+        *restored = cvs == vs && cps == ps && t15 == white && mag == D3DTEXF_LINEAR && constsOk;
+        if (cvs) cvs->Release(); if (cps) cps->Release(); if (t15) t15->Release();
+    }
+    dev->SetTexture(15, NULL);
+}
+
+static void SoftTests(IDirect3DDevice9* dev, const char* dir, int sm)
+{
+    char p[MAX_PATH];
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\vs_%d_0_Color_T1.bls", dir, sm);
+    IDirect3DVertexShader9* vs = MakeVs(dev, p);
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\ps_%d_0_Combiners_Mod.bls", dir, sm);
+    IDirect3DPixelShader9* ps = MakePs(dev, p);
+    if (!vs || !ps) { Check("load the game's particle shaders", false, sm); return; }
+    static const D3DVERTEXELEMENT9 el[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 12, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0 },
+        { 0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+        D3DDECL_END()
+    };
+    IDirect3DVertexDeclaration9* decl = NULL;
+    dev->CreateVertexDeclaration(el, &decl);
+    IDirect3DTexture9* white = NULL;
+    dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &white, NULL);
+    D3DLOCKED_RECT lr;
+    white->LockRect(0, &lr, NULL, 0); *(DWORD*)lr.pBits = 0xFFFFFFFF; white->UnlockRect(0);
+    IDirect3DTexture9* rtTex = NULL; IDirect3DSurface9* rt = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtTex, NULL);
+    rtTex->GetSurfaceLevel(0, &rt);
+
+    // the depth copy: 1.0 on the left, 0.75 on the right
+    g_failed = false;
+    EnsureObjects(dev, W, H);
+    dev->SetRenderTarget(0, g_zSurf);
+    D3DRECT left = { 0, 0, (LONG)W / 2, (LONG)H }, right = { (LONG)W / 2, 0, (LONG)W, (LONG)H };
+    dev->Clear(1, &left, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 255, 255, 255), 1, 0);
+    dev->Clear(1, &right, D3DCLEAR_TARGET, D3DCOLOR_ARGB(255, 191, 191, 191), 1, 0);
+    float zl = ReadPixel(dev, g_zSurf, 10, 10), zr = ReadPixel(dev, g_zSurf, W - 10, 10);
+    g_zValid = true; g_zFrame = g_frame; g_active = true; g_soft = 1; g_partOk = true; g_softRange = 1.0f;
+    float fl = (zl - 0.5f) / 1.0f, fr = (zr - 0.5f) / 1.0f;
+    dev->SetRenderTarget(0, rt);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    dev->SetViewport(&vp);
+    dev->BeginScene();
+    char what[160];
+
+    struct Case { const char* name; DWORD src, dst, color, clear; float wantL, wantR; } cases[] = {
+        { "additive", D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, 0xFF000000, fl, fr },
+        { "alpha", D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, 0xFFFFFFFF, 0xFF000000, fl, fr },
+        { "modulate", D3DBLEND_DESTCOLOR, D3DBLEND_ZERO, 0xFF000000, 0xFF808080,
+          0.502f * (1 - fl), 0.502f * (1 - fr) },
+        { "modulate 2x", D3DBLEND_DESTCOLOR, D3DBLEND_SRCCOLOR, 0xFF000000, 0xFF808080,
+          0.502f * (1 - fl), 0.502f * (1 - fr) },
+    };
+    for (auto& cs : cases) {
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, cs.clear, 1, 0);
+        g_inParticles = 1;
+        bool restored = false;
+        unsigned before = g_spSoft;
+        DrawParticle(dev, vs, ps, decl, white, cs.src, cs.dst, cs.color, true, &restored);
+        g_inParticles = 0;
+        float l = ReadPixel(dev, rt, W / 4, H / 2), r = ReadPixel(dev, rt, 3 * W / 4, H / 2);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sm%d %s: left fades to %.3f (got %.3f), right to %.3f", sm,
+                    cs.name, cs.wantL, l, cs.wantR);
+        Check(what, g_spSoft == before + 1 && fabsf(l - cs.wantL) < 0.03f && fabsf(r - cs.wantR) < 0.03f, r);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sm%d %s: shaders, constants, sampler 15 put back", sm, cs.name);
+        Check(what, restored, restored);
+    }
+    // outside a particle pass: untouched
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+    g_inParticles = 0;
+    DrawParticle(dev, vs, ps, decl, white, D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, true, NULL);
+    float l = ReadPixel(dev, rt, W / 4, H / 2);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "sm%d outside a particle pass: full brightness", sm);
+    Check(what, l > 0.98f, l);
+    // soft particles off: untouched
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+    g_inParticles = 1; g_soft = 0;
+    DrawParticle(dev, vs, ps, decl, white, D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, true, NULL);
+    g_inParticles = 0; g_soft = 1;
+    l = ReadPixel(dev, rt, W / 4, H / 2);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "sm%d soft particles off: full brightness", sm);
+    Check(what, l > 0.98f, l);
+    // a stale depth copy (last frame's): untouched
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1, 0);
+    g_inParticles = 1; ++g_frame;
+    DrawParticle(dev, vs, ps, decl, white, D3DBLEND_ONE, D3DBLEND_ONE, 0xFFFFFFFF, true, NULL);
+    g_inParticles = 0; g_zFrame = g_frame;
+    l = ReadPixel(dev, rt, W / 4, H / 2);
+    _snprintf_s(what, sizeof(what), _TRUNCATE, "sm%d no depth copy this frame: full brightness", sm);
+    Check(what, l > 0.98f, l);
+    dev->EndScene();
+
+    rt->Release(); rtTex->Release(); white->Release(); decl->Release();
+    vs->Release(); ps->Release();
+}
+
+// ------------------------------------------------------------ depth copy + fog
+struct QVtx { float x, y, z, rhw; };
+
+static void DepthAndFog(IDirect3DDevice9* dev, IDirect3D9* d3d)
+{
+    IDirect3DTexture9* intz = NULL; IDirect3DSurface9* ds = NULL;
+    if (FAILED(dev->CreateTexture(W, H, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &intz, NULL))) {
+        Check("INTZ depth texture (needed for the pass)", false, 0);
+        return;
+    }
+    intz->GetSurfaceLevel(0, &ds);
+    IDirect3DTexture9* rtTex = NULL; IDirect3DSurface9* rt = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtTex, NULL);
+    rtTex->GetSurfaceLevel(0, &rt);
+    dev->SetRenderTarget(0, rt);
+    dev->SetDepthStencilSurface(ds);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    dev->SetViewport(&vp);
+
+    // a GL-style projection (rows): ndc.x = vx/vz * p0, z_ndc = p10 + p14 / vz
+    const float n = 0.5f, f = 1000.0f;
+    float proj[16] = {};
+    proj[0] = 1.0f; proj[5] = 2.0f; proj[10] = (f + n) / (f - n); proj[11] = 1; proj[14] = -2 * f * n / (f - n);
+    AtmosInputs in = {};
+    in.vp = vp;
+    memcpy(in.proj, proj, sizeof(proj));
+    in.depthA = (1 + proj[10]) * 0.5f;
+    in.depthB = proj[14] * 0.5f;
+    in.farLimit = 1e5f;
+    // camera looking along world +x (view z), world z up = view y
+    in.worldZ[0] = 0; in.worldZ[1] = 1; in.worldZ[2] = 0;
+    in.camZ = 100;
+    in.fogColor = 0xFF4080C0;
+    in.fogEnd = 800;
+    in.outdoor = 1;
+
+    // depth: top half cleared (sky); bottom-left quarter at view z 200 (the
+    // ground far below the camera: view y = -150 there), bottom-right at view z 200 too
+    auto win = [&](float vz) { return in.depthA + in.depthB / vz; };
+    dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
+    dev->SetVertexShader(NULL); dev->SetPixelShader(NULL);
+    dev->SetFVF(D3DFVF_XYZRHW);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->BeginScene();
+    float zb = win(200.0f);
+    QVtx q[4] = { { 0, H / 2.0f, zb, 1 }, { (float)W, H / 2.0f, zb, 1 }, { 0, (float)H, zb, 1 }, { (float)W, (float)H, zb, 1 } };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(QVtx));
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);   // the game's state, to see it come back
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF202020, 1.0f, 0);
+
+    g_failed = false; g_fog = 1; g_fogDensity = 0.006f; g_fogFalloff = 20; g_fogStart = 20; g_fogMax = 0.6f;
+    D3DSURFACE_DESC dd;
+    ds->GetDesc(&dd);
+    // base level with a pixel row's ground: the bottom row looks down 1/2 of its distance
+    bool ok = RenderAtmosphere(dev, ds, intz, dd, rt, in, true, in.camZ - 6.0f);
+    dev->EndScene();
+    Check("pass objects made, pass ran", ok, ok);
+
+    float zBottom = ReadPixel(dev, g_zSurf, W / 2, H - 2);
+    float zSky = ReadPixel(dev, g_zSurf, W / 2, 2);
+    Check("depth copy: ground holds view z 200", fabsf(zBottom - 200.0f) < 0.5f, zBottom);
+    Check("depth copy: the sky holds 'nothing drawn'", zSky > 1e5f, zSky);
+
+    // the bottom row is ~80 yd below the camera (view y = -vz / p5 * ndc.y), the
+    // row just under the horizon about level with it
+    float below = ReadPixel(dev, rt, W / 2, H - 2, 0), level = ReadPixel(dev, rt, W / 2, H / 2 + 1, 0);
+    float sky = ReadPixel(dev, rt, W / 2, 2, 0);
+    float base = 0x20 / 255.0f;
+    Check("fog: the sky is untouched", fabsf(sky - base) < 0.01f, sky);
+    Check("fog: ground level with the camera gets a little", level > base + 0.01f && level < base + 0.35f, level);
+    Check("fog: ground far below gets much more", below > level + 0.05f, below);
+    float redBelow = ReadPixel(dev, rt, W / 2, H - 2, 2);
+    Check("fog: in the game's fog colour (blue rises more than red)", below > redBelow + 0.1f, redBelow);
+
+    // the state block put the game's state back
+    DWORD z = 0, blend = 1;
+    dev->GetRenderState(D3DRS_ZENABLE, &z);
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+    IDirect3DSurface9* curDs = NULL; IDirect3DSurface9* curRt = NULL;
+    dev->GetDepthStencilSurface(&curDs); dev->GetRenderTarget(0, &curRt);
+    Check("state: z test, blend, depth buffer and target back", z == TRUE && blend == FALSE && curDs == ds && curRt == rt, z);
+    if (curDs) curDs->Release(); if (curRt) curRt->Release();
+
+    // fog off: nothing drawn over the frame, the depth copy still made
+    dev->BeginScene();
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF202020, 1.0f, 0);
+    RenderAtmosphere(dev, ds, intz, dd, rt, in, false, in.camZ - 6.0f);
+    dev->EndScene();
+    below = ReadPixel(dev, rt, W / 2, H - 2);
+    Check("fog off: frame unchanged, depth copy still valid", fabsf(below - base) < 0.01f && g_zValid, below);
+    // under water (fog ends 40 yd away): no height fog
+    in.fogEnd = 40;
+    dev->BeginScene();
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF202020, 1.0f, 0);
+    RenderAtmosphere(dev, ds, intz, dd, rt, in, true, in.camZ - 6.0f);
+    dev->EndScene();
+    below = ReadPixel(dev, rt, W / 2, H - 2);
+    Check("fog: none when the game's fog ends close (under water)", fabsf(below - base) < 0.01f, below);
+
+    dev->SetDepthStencilSurface(NULL);
+    rt->Release(); rtTex->Release(); ds->Release(); intz->Release();
+}
+
+static void BaseTests()
+{
+    g_baseInit = false; g_fogBelow = 6; g_fogRise = 3;
+    float cam[3] = { 0, 0, 100 };
+    float b0 = FogBase(100, cam);
+    cam[2] = 50;
+    float b1 = FogBase(50, cam);
+    Check("fog base: starts 6 yd under the camera", fabsf(b0 - 94) < 0.01f, b0);
+    Check("fog base: follows the camera down at once", fabsf(b1 - 44) < 0.01f, b1);
+    g_lastTick = GetTickCount() - 1000;
+    cam[2] = 100;
+    float b2 = FogBase(100, cam);
+    Check("fog base: climbs back slowly (3 yd in a second)", b2 > 44.5f && b2 < 47.5f, b2);
+    cam[0] = 500;
+    float b3 = FogBase(100, cam);
+    Check("fog base: a teleport resets it", fabsf(b3 - 94) < 0.01f, b3);
+}
+
+int main(int argc, char** argv)
+{
+    const char* dir = argc > 1 ? argv[1] : "fixtures";
+    strcpy_s(g_dir, sizeof(g_dir), ".\\");
+    IDirect3D9* d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d) { printf("no Direct3D 9\n"); return 2; }
+    HWND wnd = CreateWindowA("STATIC", "atmos", WS_OVERLAPPEDWINDOW, 0, 0, W, H, NULL, NULL, NULL, NULL);
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE; pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.BackBufferWidth = W; pp.BackBufferHeight = H; pp.hDeviceWindow = wnd;
+    IDirect3DDevice9* dev = NULL;
+    if (FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp,
+                                 &dev))) {
+        printf("no device\n");
+        return 2;
+    }
+    printf("patch:\n");
+    PatchAll(dev, dir);
+    printf("soft particles:\n");
+    SoftTests(dev, dir, 3);
+    SoftTests(dev, dir, 2);
+    printf("depth copy + height fog:\n");
+    DepthAndFog(dev, d3d);
+    printf("fog base height:\n");
+    BaseTests();
+    printf("reset:\n");
+    HRESULT hr = dev->Reset(&pp);
+    Check("Reset succeeds (our depth copy released by the chained hook)", SUCCEEDED(hr) && !g_zTex, hr);
+    DropCache();
+    ReleaseFrameObjects();
+    dev->Release();
+    d3d->Release();
+    printf(g_failures ? "\n%d FAILED\n" : "\nall passed\n", g_failures);
+    return g_failures ? 1 : 0;
+}

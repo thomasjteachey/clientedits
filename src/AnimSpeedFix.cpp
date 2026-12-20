@@ -58,6 +58,7 @@
 #include "gamepad.h"
 #include "lighting.h"
 #include "postfx.h"
+#include "atmosphere.h"
 #include "water.h"
 #include "gfxoptions.h"
 
@@ -600,6 +601,13 @@ static void Install(HMODULE self)
     // centurionGraphics CVar; [PostFX] AntiAlias / Sharpen switch each half.
     PostFx_LoadSettings(g_dir);
     PostFx_Install();
+
+    // Height fog (thick low down, in the game's fog colour) after the solid
+    // world, and soft particles (spell effects fade where they meet geometry).
+    // Chains onto lighting's frame hook and draw hooks, so after Lighting_Install.
+    // [Atmosphere] HeightFog / SoftParticles, under the centurionGraphics switch.
+    Atmosphere_LoadSettings(g_dir);
+    Atmosphere_Install();
 
     // Forever-style water over the client's own liquid (refraction, depth colour,
     // reflections, foam, sun glint): the centurionWater switch on the Centurion
