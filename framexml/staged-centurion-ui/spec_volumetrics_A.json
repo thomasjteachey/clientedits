@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "volumetrics",
+  "stage": "/tmp/fogw/volumetrics/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionWorld.lua": "bd7227c576e1225da9039b9989759144"
+  }
+}
