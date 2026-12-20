@@ -163,8 +163,8 @@ float4 Ripples(float3 rel)
 //              slopes level off;
 //   fresnel    fr = (1 - N.V)^2 drives everything below;
 //   colour     the zone's shallow -> deep colour (and the light's shallow ->
-//              deep opacity, 0.5 -> 1 river, 0.75 -> 1 ocean) lit by the
-//              ambient + the sun as far as it is up, laid over the refraction;
+//              deep opacity, 0.5 -> 1 river, 0.75 -> 1 ocean) laid over the
+//              refraction;
 //   refraction the floor, pushed by the normal as far as the water is deep
 //              relative to its distance;
 //   reflection 0.1 + 0.5 fr of a reflection that is itself 60 % water colour;
@@ -229,14 +229,15 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     fr *= fr;
 
     // the water's own colour: the zone's shallow colour turning to its deep
-    // one with depth, and the light's opacity with it; lit by the ambient and
-    // the sun as far as it is up. Without the zone's colours, the client's frame.
+    // one with depth, and the light's opacity with it. Forever multiplies its
+    // colour by ambient + sun; 3.3.5's light bands already change with the
+    // time of day, so that would darken them twice (night water near black).
+    // Without the zone's colours, the client's frame.
     float own = cLiquid[0].w;
     float depthK = 1 - exp(-vert * (ocean > 0.5 ? 0.12 : 0.25));
     float3 shallowC = ocean > 0.5 ? cLiquid[0].rgb : cLiquid[2].rgb;
     float3 deepC    = ocean > 0.5 ? cLiquid[1].rgb : cLiquid[3].rgb;
-    float3 lit = saturate(cAmb.rgb + cSunCol.rgb * sunUp);
-    float3 waterC = own > 0.5 ? lerp(shallowC, deepC, depthK) * lit : stock;
+    float3 waterC = own > 0.5 ? lerp(shallowC, deepC, depthK) : stock;
     float opacity = lerp(ocean > 0.5 ? 0.75 : 0.5, 1.0, depthK);
 
     // refraction: the floor, pushed by the normal as far as the water is deep

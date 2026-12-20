@@ -132,7 +132,7 @@ plus 0.2 grey, plus the highlight.
 | Waves | one 2-layer bump map, 4 samples; fine near, coarse far (`0.2 + d/1000`); squashed by a double normalise | procedural slope texture, 3 turned layers + a 211 yd roughness layer, summed | same texture and layers, arranged as Forever's fine / coarse pairs with its distance blend and the squash |
 | Fresnel | `(1 - N.V)^2`, used as `0.1 + 0.5 fr` | Schlick `0.02 + 0.98 (1 - N.V)^5`, up to 0.8 / 0.9 | Forever's (from a half-strength normal, kept from the camo fix) |
 | Reflection | 1-tap SSR at 128 yd, <= 60 deg from level, else sky colour; then 60 % water colour | 22-step SSR march, else the sky along the top of the screen; mirror-like | our march kept; Forever's angle limit and the 60 % lean to the water colour |
-| Depth colour | depth texture -> shallow / deep colour and opacity (light data), lit by ambient + sun | `1 - exp(-thickness x 0.09 / 0.2)` -> shallow / deep colour, unlit, lerped over a tinted refraction | vertical depth -> shallow / deep colour lit by ambient + sun, at the light's opacity (0.5 / 0.75 -> 1) |
+| Depth colour | depth texture -> shallow / deep colour and opacity (light data), lit by ambient + sun | `1 - exp(-thickness x 0.09 / 0.2)` -> shallow / deep colour, unlit, lerped over a tinted refraction | vertical depth -> shallow / deep colour at the light's opacity (0.5 / 0.75 -> 1); not multiplied by ambient + sun (below) |
 | Refraction | screen push `0.1 k N.xy`, k from relative depth; dropped if in front | `slope x 45 px`, scaled by depth/1.5 and distance | Forever's |
 | Sun | `pow 90` + calm sheen, times fr; diffuse on W | `pow 450 x 2.2`, pin-point sparkles | Forever's |
 | Foam | foam texture added in the band `D (1 - V.z) < 2.5 (0.2 + 0.5 fr)`, to 150 yd | threshold on noise in a band `vertical < 0.4 / 0.8 yd`, pulsing, blended to light colour, to 90 yd | Forever's band, strength (0.5 lake, 1 ocean) and fade; our noise as the foam texture, added (lit, so it does not glow at night) |
@@ -149,6 +149,10 @@ plus 0.2 grey, plus the highlight.
   vertical depth from the depth buffer stands in (`1 - exp(-depth x 0.25)`
   river, `x 0.12` ocean).
 - **The ripple simulation**: our analytic rings do the same job for units.
+- **Lighting the water colour by ambient + sun**: 3.3.5's light-band water
+  colours already follow the time of day (the old client shows them as they
+  are), so the multiply darkened them twice; rendered at night with Waves 2
+  the water went near black. The sun's diffuse term on the colour is kept.
 - **The second light on the reflection** and the vertex colour: 3.3.5 has
   no such inputs for us.
 - **Forever's exact strengths** (normal, diffuse, specular, foam scale): the
