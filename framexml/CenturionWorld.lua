@@ -231,7 +231,7 @@ if ( HAS_MIST ) then
 end
 if ( HAS_VOLUMETRICS ) then
 	DEFAULTS.centurionVolumetrics = "1";
-	DEFAULTS.centurionVolumetricStrength = "2.00";
+	DEFAULTS.centurionVolumetricStrength = "1.00";
 end
 
 if ( HAS_WEATHER ) then

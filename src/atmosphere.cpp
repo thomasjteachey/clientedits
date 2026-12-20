@@ -428,7 +428,7 @@ static void ReadSettings()
     g_mistReach    = IniFloat("MistReach", 45.0f, 5.0f, 200.0f);
     g_mistMax      = IniFloat("MistMax", 0.5f, 0.0f, 1.0f);
     g_volOn       = GetPrivateProfileIntA("Atmosphere", "Volumetrics", 1, g_ini) != 0;
-    g_volStrength = IniFloat("VolumetricStrength", 2.0f, 0.0f, 2.0f);
+    g_volStrength = IniFloat("VolumetricStrength", 1.0f, 0.0f, 2.0f);
     g_volDensity  = IniFloat("VolumetricDensity", 0.012f, 0.0f, 0.2f);
     g_volFalloff  = IniFloat("VolumetricFalloff", 30.0f, 1.0f, 500.0f);
     g_volFloor    = IniFloat("VolumetricFloor", 0.25f, 0.0f, 1.0f);
