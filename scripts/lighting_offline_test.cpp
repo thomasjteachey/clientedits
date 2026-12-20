@@ -230,6 +230,7 @@ int main(int argc, char** argv)
         g_spSm[0].w[0] = 110.0f; g_spSm[0].w[1] = 20.0f; g_spSm[0].w[2] = 5.0f;
         g_spSm[0].col[0] = g_spSm[0].col[1] = g_spSm[0].col[2] = 1.0f; g_spSm[0].r = 6.0f;
         bool spOk = g_spOk; g_spOk = true;
+        int spOn = g_spOn; g_spOn = 1;         // off by default: these checks turn it on
         PlUse use[4];
         int n = SpPrepare(fi, use, 0, 4);
         Check("spell light: placed in the view (10 right, 20 ahead, 5 up)",
@@ -239,7 +240,7 @@ int main(int argc, char** argv)
         Check("spell light: falls to 2% at its radius", n && fabsf(fall - 0.02f) < 0.002f, fall);
         g_spSm[0].w[1] = -20.0f;                             // behind the camera
         Check("spell light: behind the camera is left out", SpPrepare(fi, use, 0, 4) == 0, 0.0f);
-        g_spSmN = 0; g_spOk = spOk;
+        g_spSmN = 0; g_spOk = spOk; g_spOn = spOn;
 
         // a sparkly shoulder emitter: on one frame, off the next, its centre
         // jumping half a yard. Held over time, the light stays steady.

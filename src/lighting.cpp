@@ -211,7 +211,7 @@ static float g_plStrength    = 1.0f;
 static int   g_plMax         = 32;      // lights drawn per frame, nearest first (8 per draw)
 static float g_plRadius      = 40.0f;   // no light reaches further (yards)
 static int   g_plDebug       = 0;       // 1 = the light gain as grey
-static int   g_spOn          = 1;       // spell and fire light from glowing particles
+static int   g_spOn          = 0;       // spell and fire light from glowing particles (off: authored lights only)
 static float g_spStrength    = 1.0f;
 // Sun shadow quality (centurionShadowQuality, ShadowQuality): 1 = Low, the two
 // cascades with their fixed 3x3 filter, sized by the ShadowMapSize / ShadowSplit /
@@ -455,7 +455,7 @@ static void ReadSettings()
     g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
     g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
     g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);
-    g_spOn          = IniInt  ("SpellLights",     1,     0, 1);
+    g_spOn          = IniInt  ("SpellLights",     0,     0, 1);
     g_spStrength    = IniFloat("SpellLightStrength", 1.0f, 0.0f, 3.0f);
     g_giOn          = IniInt  ("GI",              1,     0, 1);
     g_giStrength    = IniFloat("GIStrength",      1.0f,  0.0f, 4.0f);
@@ -1409,7 +1409,10 @@ static void PlHarvest()
 // with the view in force at the write. Particles
 // draw after our pass, so a frame lights with the previous frame's emitters
 // (kept in the world-fixed frame, so a turning camera does not drag them).
-// [Lighting] SpellLights / SpellLightStrength; follows PointLights.
+// [Lighting] SpellLights (default 0) / SpellLightStrength; follows PointLights.
+// OFF by default since 12-20: lights guessed from particles flickered (glowing
+// shoulders, a list jumping 48 -> 0 -> 31 a frame), so point lights come only
+// from the lights the game itself gives models and buildings, as in Forever.
 // The descriptor's dwords: [0] next position, [2] next colour, [8] vertices
 // written; [esi+0x8c] of the emitter is vertices per particle.
 struct SpLight { float w[3], col[3], r; };
