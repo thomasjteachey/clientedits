@@ -180,12 +180,14 @@ row:SetScript("OnEvent", function(self, event, unit)
 end)
 
 -- The setting, on the Centurion options page CenturionNameTags.lua builds
--- (it loads earlier in FrameXML.toc). Under the name marker checkbox.
+-- (it loads earlier in FrameXML.toc). Under the outline checkbox (or, on a
+-- page without it, the name marker checkbox).
 local panel = CenturionOptionsPanel
 if panel then
 	local header = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-	if CenturionNameTagsCheck then
-		header:SetPoint("TOPLEFT", CenturionNameTagsCheck, "BOTTOMLEFT", 2, -36)
+	local above = CenturionOutlineCheck or CenturionNameTagsCheck
+	if above then
+		header:SetPoint("TOPLEFT", above, "BOTTOMLEFT", 2, -36)
 	else
 		header:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -90)
 	end

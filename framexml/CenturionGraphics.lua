@@ -4,7 +4,7 @@
 --
 --   Centurion Graphics   the master switch, view distance, grass and detail
 --     Lighting           ambient occlusion, sun and contact shadows, bounced and point lights (src/lighting.cpp)
---     Image              edges, render scale, the look of the frame and unit outlines (src/postfx.cpp)
+--     Image              edges, render scale, the look of the frame (src/postfx.cpp)
 --     World              water, fog, weather (CenturionWorld.lua, loaded after this file)
 --     Sky                sky, clouds, distance haze (CenturionSky.lua, loaded after World)
 --
@@ -411,7 +411,7 @@ local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Imag
 	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.80",
 	  centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
 	  centurionBloom = "1", centurionBloomAmount = "1.50",
-	  centurionBrightness = "51.00", centurionContrast = "50.00", centurionOutline = "1",
+	  centurionBrightness = "51.00", centurionContrast = "50.00",
 	  centurionRenderScale = "100.00" });
 image.afterDefault = SyncGlow;
 
@@ -467,10 +467,8 @@ local bloom = image:Check("Bloom", "centurionBloom", "Bloom",
 image:Slider("BloomAmount", "centurionBloomAmount", "Bloom strength",
 	"How strongly bright light glows.", 0, 1.5, 0.05, bloom, 4, -18);
 
-local units = image:Header("Units", bloom, 2, -48);
-image:Check("Outline", "centurionOutline", "Outline target and mouseover",
-	"A thin line around your target and the unit under the cursor, on the parts you can see (never "..
-	"through walls).", units, -2, -6);
+-- The target / mouseover outline moved to Interface > Game > Centurion
+-- (CenturionNameTags.lua) on 2026-12-20.
 
 -- Top level first (it lands right below Effects, the last stock entry), then its pages.
 OptionsFrame_AddCategory(VideoOptionsFrame, main);

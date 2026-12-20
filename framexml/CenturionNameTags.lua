@@ -7,6 +7,10 @@
 --
 -- A client without the DLL has no such CVar; the box is then shown greyed out
 -- rather than pretending to do something.
+--
+-- Below it: the outline around your target and the unit under the cursor
+-- (centurionOutline, src/postfx.cpp), on Video > Centurion Graphics > Image
+-- until 2026-12-20.
 
 local CVAR = "centurionNameTags";
 
@@ -43,6 +47,24 @@ note:SetJustifyH("LEFT");
 note:SetJustifyV("TOP");
 note:SetHeight(24); -- a FontString only wraps when it has a height
 
+local OUTLINE = "centurionOutline";
+local outline = CreateFrame("CheckButton", "CenturionOutlineCheck", panel, "InterfaceOptionsCheckButtonTemplate");
+outline:SetPoint("TOPLEFT", check, "BOTTOMLEFT", 0, -36);
+CenturionOutlineCheckText:SetText("Outline your target and the unit under the cursor");
+
+local outlineNote = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall");
+outlineNote:SetPoint("TOPLEFT", outline, "BOTTOMLEFT", 26, -2);
+outlineNote:SetPoint("RIGHT", panel, "RIGHT", -32, 0);
+outlineNote:SetJustifyH("LEFT");
+outlineNote:SetJustifyV("TOP");
+outlineNote:SetHeight(24);
+
+outline:SetScript("OnClick", function(self)
+	local on = self:GetChecked() and "1" or "0";
+	SetCVar(OUTLINE, on);
+	PlaySound(on == "1" and "igMainMenuOptionCheckBoxOn" or "igMainMenuOptionCheckBoxOff");
+end);
+
 check:SetScript("OnClick", function(self)
 	local on = self:GetChecked() and "1" or "0";
 	SetCVar(CVAR, on);
@@ -65,6 +87,19 @@ panel:SetScript("OnShow", function()
 		CenturionNameTagsCheckText:SetFontObject("GameFontHighlight");
 		check:SetChecked(value ~= "0");
 		note:SetText("Which kind of character each player is. Takes effect at once and is remembered.");
+	end
+	local ok, value = pcall(GetCVar, OUTLINE);
+	if ( not ok or value == nil ) then
+		outline:SetChecked(false);
+		outline:Disable();
+		CenturionOutlineCheckText:SetFontObject("GameFontDisable");
+		outlineNote:SetText("Needs the Centurion client tweaks (dinput8.dll), which this client is not running.");
+	else
+		outline:Enable();
+		CenturionOutlineCheckText:SetFontObject("GameFontHighlight");
+		outline:SetChecked(value ~= "0");
+		outlineNote:SetText("A thin line around them, on the parts you can see (never through walls). "..
+			"Needs Centurion graphics on (Video Options).");
 	end
 end);
 
