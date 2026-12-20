@@ -71,6 +71,10 @@ static Option g_opts[] = {
     { "centurionWaterWaves",       "Water",  "Waves",            "1.0", 0.0f, 2.0f },
     { "centurionWakes",            "Water",  "Wakes",            "1",   0, 0 },
     { "centurionUnderwater",       "Water",  "Underwater",       "1",   0, 0 },
+    // materials.cpp: surface detail (bumps) and the specular sheen
+    { "centurionMaterials",        "Materials", "Enabled",       "1",   0, 0 },
+    { "centurionMaterialBumps",    "Materials", "Bumps",         "1.0", 0.0f, 2.0f },
+    { "centurionMaterialShine",    "Materials", "Shine",         "1.0", 0.0f, 2.0f },
 };
 static const int kOpts = sizeof(g_opts) / sizeof(g_opts[0]);
 

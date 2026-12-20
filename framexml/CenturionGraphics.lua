@@ -308,9 +308,10 @@ end
 
 -- ------------------------------------------------------------------- Lighting
 local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel", "Lighting", PARENT, "Lighting",
-	"Shadows and occlusion from the sun, the moon and everything nearby.",
+	"Shadows, occlusion and surface detail from the sun, the moon and everything nearby.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
-	  centurionShadowQuality = "2.00", centurionGI = "1" });
+	  centurionShadowQuality = "2.00", centurionGI = "1", centurionMaterials = "1",
+	  centurionMaterialBumps = "1.00", centurionMaterialShine = "1.00" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -337,13 +338,34 @@ if ( Get("centurionShadowQuality") ) then
 end
 
 -- Right column: bounce light (lighting.cpp), on a DLL that has it.
+local lightLast = nil;          -- the right column's last control
 if ( Get("centurionGI") ) then
 	local light = lighting:Header("Light", shadows, 200, 0);
 	light:ClearAllPoints();
 	light:SetPoint("TOPLEFT", shadows, "TOPLEFT", 200, 0);
-	lighting:Check("BounceLight", "centurionGI", "Bounced light",
+	lightLast = lighting:Check("BounceLight", "centurionGI", "Bounced light",
 		"Light bounces: a sunlit wall warms the ground beside it, and colours carry onto what stands near them.\n\n"..
 		"Costs some frame rate.", light, -2, -6);
+end
+
+-- Right column, below it: surface detail and sheen (materials.cpp), on a DLL
+-- that has it.
+if ( Get("centurionMaterials") ) then
+	local surfaces = lighting:Header("Surfaces", shadows, 200, 0);
+	surfaces:ClearAllPoints();
+	if ( lightLast ) then
+		surfaces:SetPoint("TOPLEFT", lightLast, "BOTTOMLEFT", 2, -14);
+	else
+		surfaces:SetPoint("TOPLEFT", shadows, "TOPLEFT", 200, 0);
+	end
+	local detail = lighting:Check("Materials", "centurionMaterials", "Surface detail",
+		"Stone, bark, cobbles, scales and cloth catch the light pixel by pixel: their grooves shade, their "..
+		"edges light up, and smooth surfaces shine in the sun.\n\n"..
+		"Off gives the game's own flat shading back.", surfaces, -2, -6);
+	lighting:Slider("MaterialBumps", "centurionMaterialBumps", "Bump strength",
+		"How deep the grooves and raised edges of surfaces look.", 0, 2, 0.05, detail, 4, -18);
+	lighting:Slider("MaterialShine", "centurionMaterialShine", "Shine",
+		"How strongly smooth surfaces shine where the sun catches them.", 0, 2, 0.05, detail, 4, -62);
 end
 
 -- ---------------------------------------------------------------------- Image

@@ -80,7 +80,7 @@ def page_main(c, on):
 
 
 def page_lighting(c, on):
-    lx, rx, hy = top(c, 'Lighting', 'Shadows and occlusion from the sun, the moon and everything nearby.')
+    lx, rx, hy = top(c, 'Lighting', 'Shadows, occlusion and surface detail from the sun, the moon and everything nearby.')
     section(c, lx + 2, hy, 'Shadows')
     y = hy + 18
     for label in ('Ambient occlusion', 'Sun shadows', 'Contact shadows'):
@@ -90,6 +90,12 @@ def page_lighting(c, on):
     slider(c, lx + 6, y + 16, 'Sun shadow quality', 'High', 'Low', 'Ultra', enabled=on, w=160)
     section(c, rx + 2, hy, 'Light')
     checkbox(c, rx, hy + 18, 'Bounced light', True, enabled=on)
+    # below it: Surfaces (src/materials.cpp), header 14 px under the box
+    sy = hy + 18 + 26 + 14
+    section(c, rx + 2, sy, 'Surfaces')
+    checkbox(c, rx, sy + 18, 'Surface detail', True, enabled=on)
+    slider(c, rx + 6, sy + 18 + 28 + 16, 'Bump strength', '', 'Low', 'High', enabled=on, w=160)
+    slider(c, rx + 6, sy + 18 + 28 + 60, 'Shine', '', 'Low', 'High', enabled=on, w=160)
 
 
 def page_image(c, on):

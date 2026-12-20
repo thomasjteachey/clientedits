@@ -60,6 +60,7 @@
 #include "postfx.h"
 #include "atmosphere.h"
 #include "water.h"
+#include "materials.h"
 #include "gfxoptions.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
@@ -615,6 +616,13 @@ static void Install(HMODULE self)
     // lighting.cpp's device hooks, so it installs after Lighting_Install.
     Water_LoadSettings(g_dir);
     Water_Install();
+
+    // Surface detail and a specular sheen on the solid world (bumps from the
+    // textures' own light and dark, shine in the sun's colour): the
+    // centurionMaterials switch on the Centurion Graphics > Lighting page. Chains onto the
+    // frame hook at 0x4F9138 AHEAD of lighting's pass, so after the others.
+    Materials_LoadSettings(g_dir);
+    Materials_Install();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
