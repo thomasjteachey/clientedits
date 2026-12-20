@@ -404,7 +404,7 @@ static bool MakeWaves(IDirect3DDevice9* dev)
     unsigned seed = 12345u;
     auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.0f / 16777216.0f); };
     for (int i = 0; i < NW; ++i) {
-        float a = rnd() * 6.2831853f, km = 1.5f * powf(9.0f, rnd());     // 1.5 .. 13.5 waves per tile
+        float a = rnd() * 6.2831853f, km = 1.5f * powf(6.0f, rnd());     // 1.5 .. 9 waves per tile
         int kx = (int)floorf(km * cosf(a) + 0.5f), ky = (int)floorf(km * sinf(a) + 0.5f);
         if (!kx && !ky) kx = 2;
         float k = sqrtf((float)(kx * kx + ky * ky));

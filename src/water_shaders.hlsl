@@ -190,9 +190,9 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float4 wc = tex2D(sWave, WaveC(wp.xy) * (1.0 / 41.0) + t * float2(0.007, -0.009));
     float4 wm = tex2D(sWave, wp.xy * (1.0 / 211.0) + t * float2(0.0011, 0.0007));
     float4 wf = tex2D(sWave, wp.xy * 0.45 + t * float2(0.045, 0.028));
-    float rough = 0.45 + 1.1 * wm.b;
+    float rough = 0.8 + 0.4 * wm.b;
     float amp = cOpt.y * (ocean > 0.5 ? 1.25 : magma > 0.5 ? 0.25 : 0.9) * saturate(1.4 - dist / 350.0);
-    float2 slope = ((wa.xy * 2 - 1) * 0.45 * rough + (wb.xy * 2 - 1) * 0.32 * rough + (wc.xy * 2 - 1) * 0.4) * amp;
+    float2 slope = ((wa.xy * 2 - 1) * 0.5 * rough + (wb.xy * 2 - 1) * 0.35 * rough + (wc.xy * 2 - 1) * 0.15) * amp;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
         rip = Ripples(float3(dot(cV2W[0].xyz, pW), dot(cV2W[1].xyz, pW), dot(cV2W[2].xyz, pW)));
@@ -219,9 +219,9 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float own = cLiquid[0].w;
     float3 shallowC = ocean > 0.5 ? cLiquid[0].rgb : cLiquid[2].rgb;
     float3 deepC    = ocean > 0.5 ? cLiquid[1].rgb : cLiquid[3].rgb;
-    float3 waterC = lerp(shallowC, deepC, deep);
-    // the waves shade it a little, so the deep is not one flat colour
-    waterC *= saturate(1.0 + dot(n - upV, cSun.xyz) * (0.6 + 0.6 * cSun.w));
+    // two thirds of the way to the deep colour: the client's water (its texture
+    // and highlights over it) reads lighter than the bare deep band
+    float3 waterC = lerp(shallowC, deepC, deep * 0.65);
     float3 base = own > 0.5 ? waterC : stock;
     float3 hue = own > 0.5 ? shallowC : stock;
     float3 tint = lerp(float3(1, 1, 1), hue / max(Luma(hue), 0.04), 0.45);
@@ -251,7 +251,11 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
             s *= 1.22;
         }
     }
-    float NdotV = saturate(dot(n, V));
+    // how much is reflected: from a gentler copy of the waves, or the slopes
+    // swing it between sky and deep water in big dark / light patches
+    float3 nwF = normalize(float3(-slope * 0.25, 1));
+    float3 nF = normalize(float3(dot(cW2V[0].xyz, nwF), dot(cW2V[1].xyz, nwF), dot(cW2V[2].xyz, nwF)));
+    float NdotV = saturate(dot(nF, V));
     float F = 0.02 + 0.98 * pow(1 - NdotV, 5);
     float reflW = magma > 0.5 ? F * 0.15 : F * (ocean > 0.5 ? 0.9 : 0.8);
     float3 col = lerp(body, refl, reflW);
