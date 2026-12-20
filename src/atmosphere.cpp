@@ -1,6 +1,19 @@
-// atmosphere.cpp - height fog and soft particles for the 3.3.5a world: the
-// "Height fog" and "Soft particles" switches on Video > Effects > Centurion
-// Graphics. [Atmosphere]; both follow the centurionGraphics master switch.
+// atmosphere.cpp - height fog, volumetric light and soft particles for the
+// 3.3.5a world: the "Height fog", "Sun shafts and glow" and "Soft particles"
+// controls on Video Options > Centurion Graphics > World. [Atmosphere]; all
+// follow the centurionGraphics master switch.
+//
+// VOLUMETRIC LIGHT (god rays and light in the air)
+//   After the height fog: a half-size march along each view ray
+//   (atmosphere_shaders.hlsl PS_Volume) adds the sunlight scattered toward the
+//   eye wherever lighting.cpp's sun shadow atlas says the air is lit, and each
+//   nearby point light's glow (integrated exactly, not marched); a depth-aware
+//   4 x 4 filter screen-blends it over the frame. The inputs come from the
+//   lighting pass of the same frame (Lighting_TakeVolume, lighting.h): the
+//   shafts need Sun shadows (or Contact shadows, which keep the map), the glow
+//   needs Point lights. The air follows the height fog's profile (same base
+//   height) with a floor higher up; the shafts fade indoors, under water and at
+//   night, the glow does not.
 //
 // HEIGHT FOG
 //   Once a frame, after the solid world (and lighting.cpp's AO / shadows) and
@@ -74,6 +87,7 @@
 #include <string.h>
 #include "atmosphere.h"
 #include "atmosphere_shaders.h"
+#include "lighting.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteFrame        = 0x004F9138;
@@ -130,6 +144,15 @@ static int   g_hooks       = 1;
 static int   g_enabled     = 0;        // [Lighting] Enabled until the CVar is there
 static int   g_fog         = 1;        // [Atmosphere] HeightFog
 static int   g_soft        = 1;        // [Atmosphere] SoftParticles
+static int   g_volOn       = 1;        // [Atmosphere] Volumetrics
+static float g_volStrength = 1.0f;     // [Atmosphere] VolumetricStrength (the page's slider)
+static float g_volDensity  = 0.012f;   // per yard at the fog's base height
+static float g_volFalloff  = 30.0f;    // yards for it to thin toward its floor
+static float g_volFloor    = 0.25f;    // of the density left high up
+static float g_volDistance = 150.0f;   // the march ends here
+static float g_volAniso    = 0.6f;     // how tightly the sun's glow sits around the sun
+static float g_volPhase    = 0.12f;    // the sun term's gain
+static float g_volGlow     = 0.035f;   // the point lights' gain
 static float g_fogDensity  = 0.003f;   // per yard, at the fog's base height
 static float g_fogFalloff  = 20.0f;    // yards for the density to fall to 1/e
 static float g_fogStart    = 20.0f;    // no height fog this close (yards)
@@ -163,6 +186,12 @@ static IDirect3DPixelShader9*       g_psFog   = NULL;
 static IDirect3DTexture9*           g_zTex    = NULL;   // linear view z, R32F (or R16F)
 static IDirect3DSurface9*           g_zSurf   = NULL;
 static IDirect3DStateBlock9*        g_state   = NULL;
+static IDirect3DPixelShader9*       g_psVol     = NULL;
+static IDirect3DPixelShader9*       g_psVolComp = NULL;
+static IDirect3DTexture9*           g_volTex    = NULL;   // half size, A16B16G16R16F: light, view z
+static IDirect3DSurface9*           g_volSurf   = NULL;
+static bool  g_volBad = false;         // no such target or shader on this device
+static unsigned g_volFrames = 0;
 static UINT  g_zW = 0, g_zH = 0;
 static Reset_t g_realReset = NULL;
 
@@ -276,6 +305,15 @@ static void ReadSettings()
     g_fogBelow   = IniFloat("FogBelow", 6.0f, -200.0f, 200.0f);
     g_fogRise    = IniFloat("FogRise", 3.0f, 0.0f, 1000.0f);
     g_softRange  = IniFloat("SoftRange", 1.2f, 0.05f, 20.0f);
+    g_volOn       = GetPrivateProfileIntA("Atmosphere", "Volumetrics", 1, g_ini) != 0;
+    g_volStrength = IniFloat("VolumetricStrength", 1.0f, 0.0f, 2.0f);
+    g_volDensity  = IniFloat("VolumetricDensity", 0.012f, 0.0f, 0.2f);
+    g_volFalloff  = IniFloat("VolumetricFalloff", 30.0f, 1.0f, 500.0f);
+    g_volFloor    = IniFloat("VolumetricFloor", 0.25f, 0.0f, 1.0f);
+    g_volDistance = IniFloat("VolumetricDistance", 150.0f, 10.0f, 500.0f);
+    g_volAniso    = IniFloat("VolumetricAnisotropy", 0.6f, 0.0f, 0.95f);
+    g_volPhase    = IniFloat("VolumetricSun", 0.12f, 0.0f, 2.0f);
+    g_volGlow     = IniFloat("VolumetricGlow", 0.035f, 0.0f, 1.0f);
 }
 
 void Atmosphere_LoadSettings(const char* dir)
@@ -763,6 +801,8 @@ static void SafeRelease(IUnknown*& p)
 
 static void ReleaseFrameObjects()
 {
+    RELEASE(g_volSurf);
+    RELEASE(g_volTex);
     RELEASE(g_zSurf);
     RELEASE(g_zTex);
     RELEASE(g_state);
@@ -796,6 +836,7 @@ static bool EnsureObjects(IDirect3DDevice9* dev, UINT w, UINT h)
     if (dev != g_dev) {
         g_zTex = NULL; g_zSurf = NULL; g_state = NULL; g_decl = NULL; g_vs = NULL;
         g_psDepth = NULL; g_psFog = NULL; g_zW = g_zH = 0; g_zValid = false;
+        g_psVol = NULL; g_psVolComp = NULL; g_volTex = NULL; g_volSurf = NULL; g_volBad = false;
         g_vsN = g_psN = 0;             // their device is gone
         D3DDEVICE_CREATION_PARAMETERS cp;
         if (SUCCEEDED(dev->GetCreationParameters(&cp)) && (cp.BehaviorFlags & D3DCREATE_PUREDEVICE))
@@ -822,7 +863,9 @@ static bool EnsureObjects(IDirect3DDevice9* dev, UINT w, UINT h)
             return false;
         }
     }
-    if (g_zTex && (g_zW != w || g_zH != h)) { RELEASE(g_zSurf); RELEASE(g_zTex); }
+    if (g_zTex && (g_zW != w || g_zH != h)) {
+        RELEASE(g_zSurf); RELEASE(g_zTex); RELEASE(g_volSurf); RELEASE(g_volTex);
+    }
     if (!g_zTex) {
         static const D3DFORMAT fmts[2] = { D3DFMT_R32F, D3DFMT_R16F };
         for (int i = 0; i < 2 && !g_zTex; ++i)
@@ -851,6 +894,7 @@ struct AtmosInputs {
     DWORD fogColor;
     float fogEnd;
     float outdoor;                     // 0..1
+    const LightingVolume* vol;         // this frame's sun map and lights (NULL: no volumetrics)
 };
 
 static float g_lastFogA = 0;           // the fog weight last drawn (for the log)
@@ -906,6 +950,93 @@ static float FogBase(float camZ, const float* cam)
     return g_base;
 }
 
+// The volume pass's shaders and half-size target (only when it first runs).
+static bool EnsureVolume(IDirect3DDevice9* dev)
+{
+    if (g_volBad) return false;
+    if (!g_psVol && (FAILED(dev->CreatePixelShader((const DWORD*)kAtmosVolumePS, &g_psVol)) ||
+                     FAILED(dev->CreatePixelShader((const DWORD*)kAtmosVolCompPS, &g_psVolComp)))) {
+        RELEASE(g_psVol); RELEASE(g_psVolComp);
+        g_volBad = true;
+        Log("the volumetric shaders could not be created: no sun shafts");
+        return false;
+    }
+    if (!g_volTex) {
+        if (FAILED(dev->CreateTexture((g_zW + 1) / 2, (g_zH + 1) / 2, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
+                                      D3DPOOL_DEFAULT, &g_volTex, NULL)) ||
+            FAILED(g_volTex->GetSurfaceLevel(0, &g_volSurf))) {
+            RELEASE(g_volSurf); RELEASE(g_volTex);
+            g_volBad = true;
+            Log("no A16B16G16R16F render target: no sun shafts");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Sun shafts and point-light glow into the half-size target, then over the
+// frame. The z copy (g_zTex) is made and the pass states set.
+static void RenderVolume(IDirect3DDevice9* dev, IDirect3DSurface9* rt, const AtmosInputs& in, float base,
+                         float under)
+{
+    const LightingVolume& v = *in.vol;
+    float sun = v.atlas ? v.sunWeight * under : 0.0f;
+    if ((sun <= 0.001f && v.lights <= 0) || g_volStrength <= 0.0f || !EnsureVolume(dev))
+        return;
+    UINT lw = (g_zW + 1) / 2, lh = (g_zH + 1) / 2;
+    float c[52][4] = {};
+    c[0][0] = (float)in.vp.X; c[0][1] = (float)in.vp.Y; c[0][2] = (float)in.vp.Width; c[0][3] = (float)in.vp.Height;
+    c[1][0] = 1.0f / g_zW; c[1][1] = 1.0f / g_zH;
+    c[2][0] = in.proj[0]; c[2][1] = in.proj[5]; c[2][2] = in.proj[8]; c[2][3] = in.proj[9];
+    c[4][0] = in.worldZ[0]; c[4][1] = in.worldZ[1]; c[4][2] = in.worldZ[2];
+    c[7][0] = g_volDensity; c[7][1] = 1.0f / g_volFalloff; c[7][2] = base - in.camZ; c[7][3] = g_volDistance;
+    c[8][0] = sun; c[8][1] = g_volAniso; c[8][2] = g_volFloor; c[8][3] = v.split;
+    c[9][0] = v.sunV[0]; c[9][1] = v.sunV[1]; c[9][2] = v.sunV[2]; c[9][3] = g_volGlow;
+    c[10][0] = v.sunCol[0]; c[10][1] = v.sunCol[1]; c[10][2] = v.sunCol[2]; c[10][3] = v.distance;
+    c[11][0] = v.atlasW > 0 ? 1.0f / v.atlasW : 0; c[11][1] = v.atlasH > 0 ? 1.0f / v.atlasH : 0;
+    c[11][2] = v.atlasH; c[11][3] = (float)v.cascades;
+    c[12][0] = v.bias[0]; c[12][1] = v.bias[1]; c[12][2] = (float)v.lights; c[12][3] = g_volPhase;
+    memcpy(c[13], v.rows, sizeof(v.rows));
+    c[19][0] = 1.0f / lw; c[19][1] = 1.0f / lh; c[19][2] = g_volStrength;
+    for (int i = 0; i < v.lights && i < 16; ++i) {
+        memcpy(c[20 + i], v.light[i].pos, 12);
+        c[20 + i][3] = v.light[i].radius;
+        memcpy(c[36 + i], v.light[i].col, 12);
+    }
+    dev->SetPixelShaderConstantF(0, c[0], 52);
+
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetTexture(1, NULL);
+    dev->SetRenderTarget(0, g_volSurf);
+    D3DVIEWPORT9 low = { 0, 0, lw, lh, 0.0f, 1.0f };
+    dev->SetViewport(&low);
+    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+    dev->SetTexture(0, g_zTex);
+    dev->SetTexture(1, v.atlas);
+    dev->SetPixelShader(g_psVol);
+    DrawFullScreen(dev);
+
+    // screen blend over the frame: light only ever adds, and never past white
+    dev->SetTexture(1, NULL);
+    dev->SetRenderTarget(0, rt);
+    dev->SetViewport(&in.vp);
+    dev->SetTexture(1, g_volTex);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_INVDESTCOLOR);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    dev->SetPixelShader(g_psVolComp);
+    DrawFullScreen(dev);
+    ++g_volFrames;
+}
+
 // Depth copy (always, for the particles) and the fog (when on). The caller has
 // checked the depth is INTZ. Returns false if the pass objects could not be made.
 static bool RenderAtmosphere(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDirect3DTexture9* depthTex,
@@ -937,14 +1068,16 @@ static bool RenderAtmosphere(IDirect3DDevice9* dev, IDirect3DSurface9* depth, ID
     dev->SetPixelShader(g_psDepth);
     DrawFullScreen(dev);
 
+    // thick close fog (under water): none of our fog or shafts
+    float under = (in.fogEnd - 60.0f) / 80.0f;
+    under = under < 0 ? 0 : under > 1 ? 1 : under;
+
     // the height fog
     g_lastFogA = 0;
     if (fog) {
         float h0 = in.camZ - base;
         float dc = g_fogDensity * expf(-h0 / g_fogFalloff);
         if (dc > 1.0f) dc = 1.0f;
-        float under = (in.fogEnd - 60.0f) / 80.0f;   // thick close fog (under water): none of ours
-        under = under < 0 ? 0 : under > 1 ? 1 : under;
         float weight = under * in.outdoor;
         g_lastFogA = weight;
         if (weight > 0.001f && dc > 0.0f) {
@@ -967,7 +1100,11 @@ static bool RenderAtmosphere(IDirect3DDevice9* dev, IDirect3DSurface9* depth, ID
         }
     }
 
+    if (in.vol)
+        RenderVolume(dev, rt, in, base, under);
+
     dev->SetTexture(0, NULL);
+    dev->SetTexture(1, NULL);
     dev->SetRenderTarget(0, rt);       // (resets the viewport; the state block puts it back)
     dev->SetDepthStencilSurface(depth);
     g_state->Apply();
@@ -1048,11 +1185,11 @@ static void Poll()
         FILETIME t;
         if (IniTime(t) && CompareFileTime(&t, &g_iniTime) != 0) {
             g_iniTime = t;
-            int fog = g_fog, soft = g_soft;
+            int fog = g_fog, soft = g_soft, vol = g_volOn;
             ReadSettings();
-            if (fog != g_fog || soft != g_soft)
-                Log("ini changed: HeightFog %d, SoftParticles %d", g_fog, g_soft);
-            if (!g_fog && !g_soft) ReleaseFrameObjects();
+            if (fog != g_fog || soft != g_soft || vol != g_volOn)
+                Log("ini changed: HeightFog %d, SoftParticles %d, Volumetrics %d", g_fog, g_soft, g_volOn);
+            if (!g_fog && !g_soft && !g_volOn) ReleaseFrameObjects();
         }
     }
 }
@@ -1114,6 +1251,8 @@ static void RunPass(IDirect3DDevice9* dev)
     PlayerOutdoors(outdoors);
     g_outdoor += ((outdoors ? 1.0f : 0.0f) - g_outdoor) * 0.1f;
     in.outdoor = g_outdoor;
+    static LightingVolume vol;
+    in.vol = g_volOn && Lighting_TakeVolume(vol) ? &vol : NULL;
 
     float base = FogBase(in.camZ, Finite(kCameraPos, 3) ? kCameraPos : NULL);
     if (!RenderAtmosphere(dev, depth, depthTex, dd, rt, in, g_fog != 0, base)) {
@@ -1122,14 +1261,18 @@ static void RunPass(IDirect3DDevice9* dev)
         g_saidRun = true;
         Log("first frame: depth copy %ux%u, height fog %d (density %.4f, falloff %.1f, start %.0f, max %.2f; "
             "camera z %.1f, base %.1f, fog colour %08X, fog %.0f..%.0f yd, weight %.2f), soft particles %d "
-            "(range %.2f yd)", g_zW, g_zH, g_fog, g_fogDensity, g_fogFalloff, g_fogStart, g_fogMax, in.camZ, base,
-            in.fogColor, kFogStart, in.fogEnd, g_lastFogA, g_soft, g_softRange);
+            "(range %.2f yd), volumetrics %d", g_zW, g_zH, g_fog, g_fogDensity, g_fogFalloff, g_fogStart, g_fogMax, in.camZ, base,
+            in.fogColor, kFogStart, in.fogEnd, g_lastFogA, g_soft, g_softRange, g_volOn);
     }
     if (g_frame % 3600 == 0)
         Log("frame %lu: particle-pass draws %u, softened %u (no depth copy %u, opaque %u, other blend %u, shaders "
             "not patchable %u); shaders patched vs %d / ps %d; fog colour %08X end %.0f yd, weight %.2f, camera z "
             "%.1f, base %.1f", g_frame, g_spDraws, g_spSoft, g_spNoDepth, g_spOpaque, g_spBlend, g_spShader, g_vsN,
             g_psN, in.fogColor, in.fogEnd, g_lastFogA, in.camZ, base);
+    if (g_frame % 3600 == 0 && g_volOn)
+        Log("frame %lu: volumetrics drawn %u frames; this frame atlas %d, sun weight %.2f, lights %d", g_frame,
+            g_volFrames, in.vol && in.vol->atlas ? 1 : 0, in.vol ? in.vol->sunWeight : 0.0f,
+            in.vol ? in.vol->lights : 0);
     rt->Release();
     depthTex->Release();
     depth->Release();
@@ -1142,7 +1285,7 @@ static void __cdecl Atmos_Frame()
     if (g_failed) return;
     __try {
         Poll();
-        if (!g_active || (!g_fog && !g_soft))
+        if (!g_active || (!g_fog && !g_soft && !g_volOn))
             return;
         BYTE* gx = kGxDevice;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
@@ -1202,6 +1345,6 @@ void Atmosphere_Install()
                WriteCall(kSiteBatch, (void*)&BatchThunk) && WriteCall(kSiteRibbon, (void*)&RibbonThunk);
     if (!g_partOk)
         Log("the particle passes are not hooked: soft particles off (height fog unaffected)");
-    Log("installed (follows %s, now %s; HeightFog %d, SoftParticles %d; chained after 0x%08lX)", kCVarName,
-        g_active ? "on" : "off", g_fog, g_soft, next);
+    Log("installed (follows %s, now %s; HeightFog %d, SoftParticles %d, Volumetrics %d; chained after 0x%08lX)",
+        kCVarName, g_active ? "on" : "off", g_fog, g_soft, g_volOn, next);
 }

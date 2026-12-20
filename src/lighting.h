@@ -16,3 +16,22 @@ void Lighting_Install();
 // Register the centurionGraphics CVar (the Video > Effects checkbox). Called from
 // nametag.cpp's world-Lua hook, like the gamepad CVars.
 void Lighting_WorldLuaReady();
+
+// What the volumetric fog (atmosphere.cpp) reads of this frame's lighting pass:
+// the sun shadow atlas with its view -> texel rows, the sun, and the nearest
+// point lights, all in this frame's view space.
+struct IDirect3DTexture9;
+struct LightingVolume {
+    IDirect3DTexture9* atlas;          // INTZ, cascades (atlasH square) side by side; NULL: no map this frame
+    float rows[2][3][4];               // per cascade: texel u, texel v, depth = dot(row, (view pos, 1))
+    float split, distance;             // view z: the far cascade from here; no map beyond
+    float atlasW, atlasH, bias[2];     // depth bias per cascade
+    int   cascades;
+    float sunV[3];                     // toward the sun, view
+    float sunCol[3];                   // the game's direct light colour
+    float sunWeight;                   // 0..1: the sun above the horizon and the player outdoors
+    int   lights;
+    struct { float pos[3], radius, col[3]; } light[16];
+};
+// True once per frame the lighting pass ran; the pointers hold until Present.
+bool Lighting_TakeVolume(LightingVolume& out);

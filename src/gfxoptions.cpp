@@ -58,6 +58,8 @@ static Option g_opts[] = {
     { "centurionContrast",       "PostFX",   "UserContrast",     "50",  0.0f, 100.0f },
     { "centurionHeightFog",      "Atmosphere", "HeightFog",      "1",   0, 0 },
     { "centurionSoftParticles",  "Atmosphere", "SoftParticles",  "1",   0, 0 },
+    { "centurionVolumetrics",    "Atmosphere", "Volumetrics",    "1",   0, 0 },
+    { "centurionVolumetricStrength", "Atmosphere", "VolumetricStrength", "1.0", 0.0f, 2.0f },
     // the Centurion World page (framexml/CenturionWorld.lua): water.cpp
     { "centurionWater",            "Water",  "Enabled",          "1",   0, 0 },
     { "centurionWaterReflections", "Water",  "Reflections",      "1",   0, 0 },

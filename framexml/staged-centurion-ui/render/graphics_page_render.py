@@ -119,9 +119,12 @@ def page_world(c, on):
     ay = y + 16 + 17 + 26
     section(c, lx + 2, ay, 'Air')
     y = ay + 18
-    for label in ('Height fog', 'Soft particles'):
+    for label in ('Height fog', 'Soft particles', 'Sun shafts and glow'):
         checkbox(c, lx, y, label, True, enabled=on)
         y += 28
+    slider(c, lx + 6, y + 16, 'Shaft strength', '', 'Low', 'High', enabled=on, w=160)
+    overflow = y + 16 + 17 + 12
+    assert overflow <= PY + PH, 'left column runs off the panel: %d > %d' % (overflow, PY + PH)
     # right column: Water (src/water.cpp)
     section(c, rx + 2, hy, 'Water')
     y = hy + 18

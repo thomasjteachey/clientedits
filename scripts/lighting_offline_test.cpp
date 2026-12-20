@@ -28,6 +28,10 @@
 //
 // Build + run: scripts\lighting_offline_test.bat
 #include "../src/lighting.cpp"
+
+// atmosphere.cpp's particle hooks (not built here)
+bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }
+void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }   // atmosphere.cpp: soft particles
 void Atmosphere_AfterDraw(IDirect3DDevice9*) {}

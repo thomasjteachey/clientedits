@@ -32,8 +32,8 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Magma and slime | New liquid shading (not confirmed) | Stock look + soft edge and glint | LIVE, minimal |
 | Sky and clouds | New atmosphere | Stock | STALLED |
 | Height fog | Volumetric fog family | Exponential height fog | LIVE |
-| Volumetric fog ("Compute Effects") | Good to Ultra, reacts to weather | No shadowed or lit volume | MISSING |
-| God rays | Yes | none | MISSING |
+| Volumetric fog ("Compute Effects") | Good to Ultra, reacts to weather | Half-res march through the sun shadow atlas, point-light glow (`centurionVolumetrics`); no weather reaction | LIVE |
+| God rays | Yes | Sun shafts from the same march | LIVE |
 | Soft particles ("Depth Effects") | Yes | Particle and ribbon passes | LIVE |
 | Particle density | Slider | `particleDensity` | STOCK |
 | Spell density | Hides others' effects | none | MISSING (gameplay, not rendering) |

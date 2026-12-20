@@ -27,6 +27,10 @@
 static const UINT W = 128, H = 64;
 static int g_failures = 0;
 
+// lighting.cpp's side of the volume pass, stood in (the test fills g_testVol)
+static LightingVolume g_testVol;
+bool Lighting_TakeVolume(LightingVolume& out) { out = g_testVol; return true; }
+
 static void Check(const char* what, bool ok, double v)
 {
     printf("  [%s] %-66s v=%.3f\n", ok ? "PASS" : "FAIL", what, v);
@@ -389,6 +393,124 @@ static void DepthAndFog(IDirect3DDevice9* dev, IDirect3D9* d3d)
     rt->Release(); rtTex->Release(); ds->Release(); intz->Release();
 }
 
+// ------------------------------------------------------------ volumetrics
+// A flat wall at view z `wall` over the whole frame, camera level along world +x.
+static void VolumeTests(IDirect3DDevice9* dev)
+{
+    IDirect3DTexture9* intz = NULL; IDirect3DSurface9* ds = NULL;
+    IDirect3DTexture9* atlas = NULL; IDirect3DSurface9* atlasDs = NULL;
+    IDirect3DTexture9* dummyTex = NULL; IDirect3DSurface9* dummy = NULL;
+    IDirect3DTexture9* rtTex = NULL; IDirect3DSurface9* rt = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &intz, NULL);
+    dev->CreateTexture(512, 256, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &atlas, NULL);
+    dev->CreateTexture(512, 256, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dummyTex, NULL);
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtTex, NULL);
+    if (!intz || !atlas || !dummyTex || !rtTex) { Check("volume test textures", false, 0); return; }
+    intz->GetSurfaceLevel(0, &ds); atlas->GetSurfaceLevel(0, &atlasDs);
+    dummyTex->GetSurfaceLevel(0, &dummy); rtTex->GetSurfaceLevel(0, &rt);
+
+    // the atlas: in both cascades the left half holds a caster nearest the sun
+    // (depth 0: everything under it is shadowed), the right half nothing (lit)
+    dev->SetRenderTarget(0, dummy);
+    dev->SetDepthStencilSurface(atlasDs);
+    dev->Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+    D3DRECT halves[2] = { { 0, 0, 128, 256 }, { 256, 0, 384, 256 } };
+    dev->Clear(2, halves, D3DCLEAR_ZBUFFER, 0, 0.0f, 0);
+
+    const float n = 0.5f, f = 1000.0f;
+    float proj[16] = {};
+    proj[0] = 1.0f; proj[5] = 2.0f; proj[10] = (f + n) / (f - n); proj[11] = 1; proj[14] = -2 * f * n / (f - n);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    AtmosInputs in = {};
+    in.vp = vp;
+    memcpy(in.proj, proj, sizeof(proj));
+    in.depthA = (1 + proj[10]) * 0.5f;
+    in.depthB = proj[14] * 0.5f;
+    in.farLimit = 1e5f;
+    in.worldZ[1] = 1;
+    in.camZ = 100; in.fogColor = 0xFF4080C0; in.fogEnd = 800; in.outdoor = 1;
+
+    LightingVolume vol = {};
+    vol.atlas = atlas; vol.atlasW = 512; vol.atlasH = 256; vol.cascades = 2;
+    vol.split = 40; vol.distance = 150;
+    for (int c = 0; c < 2; ++c) {
+        vol.rows[c][0][0] = 0.5f; vol.rows[c][0][3] = 128.0f + c * 256.0f;   // u from view x
+        vol.rows[c][1][3] = 128.0f;                                          // v fixed
+        vol.rows[c][2][3] = 0.5f;                                            // depth fixed
+    }
+    vol.sunV[2] = 1;                         // the sun straight ahead
+    vol.sunCol[0] = vol.sunCol[1] = vol.sunCol[2] = 0.9f;
+    vol.sunWeight = 1;
+    in.vol = &vol;
+
+    g_fog = 0; g_volOn = 1; g_volStrength = 1; g_volDensity = 0.012f; g_volFalloff = 30; g_volFloor = 0.25f;
+    g_volDistance = 150; g_volAniso = 0.6f; g_volPhase = 0.12f; g_volGlow = 0.035f;
+    D3DSURFACE_DESC dd;
+    ds->GetDesc(&dd);
+    const float base = 0x20 / 255.0f;
+
+    auto run = [&](float wall) {
+        dev->SetRenderTarget(0, rt);
+        dev->SetDepthStencilSurface(ds);
+        dev->SetViewport(&vp);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF202020, in.depthA + in.depthB / wall, 0);
+        dev->BeginScene();
+        RenderAtmosphere(dev, ds, intz, dd, rt, in, false, in.camZ - 6.0f);
+        dev->EndScene();
+    };
+
+    run(200);
+    // view x < 0 (left) is shadowed, x > 0 lit; the middle row looks straight at the sun
+    float l = ReadPixel(dev, rt, W / 4, H / 2), r = ReadPixel(dev, rt, 3 * W / 4, H / 2);
+    Check("shafts: lit air brightens the frame", r > base + 0.08f, r);
+    Check("shafts: shadowed air does not", l < base + 0.03f, l);
+    float edge = ReadPixel(dev, rt, 3 * W / 4, 2);
+    Check("shafts: less light away from the sun", edge < r, edge);
+    IDirect3DSurface9* curDs = NULL; IDirect3DSurface9* curRt = NULL; IDirect3DBaseTexture9* t1 = NULL;
+    dev->GetDepthStencilSurface(&curDs); dev->GetRenderTarget(0, &curRt); dev->GetTexture(1, &t1);
+    Check("shafts: depth buffer, target and sampler 1 put back", curDs == ds && curRt == rt && !t1, 1);
+    if (curDs) curDs->Release(); if (curRt) curRt->Release(); if (t1) t1->Release();
+
+    g_volStrength = 0;
+    run(200);
+    r = ReadPixel(dev, rt, 3 * W / 4, H / 2);
+    Check("strength 0: frame unchanged", fabsf(r - base) < 0.01f, r);
+    g_volStrength = 1; g_volOn = 1;
+    in.vol = NULL;
+    run(200);
+    r = ReadPixel(dev, rt, 3 * W / 4, H / 2);
+    Check("volumetrics off: frame unchanged", fabsf(r - base) < 0.01f, r);
+    in.vol = &vol;
+    in.fogEnd = 40;
+    run(200);
+    r = ReadPixel(dev, rt, 3 * W / 4, H / 2);
+    Check("under water: no shafts", fabsf(r - base) < 0.01f, r);
+    in.fogEnd = 800;
+    vol.atlas = NULL;
+    run(200);
+    r = ReadPixel(dev, rt, 3 * W / 4, H / 2);
+    Check("no sun map (shadows off): no shafts", fabsf(r - base) < 0.01f, r);
+
+    // a point light left of centre, 20 yd out (ndc x -0.25 = column 48)
+    vol.lights = 1;
+    vol.light[0].pos[0] = -5; vol.light[0].pos[2] = 20; vol.light[0].radius = 4;
+    vol.light[0].col[0] = 1.0f; vol.light[0].col[1] = 0.6f; vol.light[0].col[2] = 0.2f;
+    run(200);
+    float at = ReadPixel(dev, rt, 48, H / 2), away = ReadPixel(dev, rt, 110, H / 2);
+    Check("point light: glows in the air around it", at > base + 0.05f, at);
+    Check("point light: nothing outside its sphere", fabsf(away - base) < 0.01f, away);
+    float blue = ReadPixel(dev, rt, 48, H / 2, 0);
+    Check("point light: in the light's colour", blue < at - 0.02f, blue);
+    run(10);                                  // a wall in front of the light
+    at = ReadPixel(dev, rt, 48, H / 2);
+    Check("point light: hidden behind a nearer wall", fabsf(at - base) < 0.01f, at);
+
+    g_volOn = 1;
+    dev->SetDepthStencilSurface(NULL);
+    rt->Release(); rtTex->Release(); dummy->Release(); dummyTex->Release();
+    atlasDs->Release(); atlas->Release(); ds->Release(); intz->Release();
+}
+
 static void BaseTests()
 {
     g_baseInit = false; g_fogBelow = 6; g_fogRise = 3;
@@ -430,6 +552,8 @@ int main(int argc, char** argv)
     SoftTests(dev, dir, 2);
     printf("depth copy + height fog:\n");
     DepthAndFog(dev, d3d);
+    printf("volumetrics:\n");
+    VolumeTests(dev);
     printf("fog base height:\n");
     BaseTests();
     printf("reset:\n");
