@@ -594,7 +594,7 @@ struct LightSpace {
     float upload[4][4];               // the first draw's c2..c5
     float orthoScale;                 // its projection's x scale (1 / half width), for the log
     int   relative;                   // its world was camera-relative
-    unsigned calls, draws, alpha, otherLayout, otherProj;
+    unsigned calls, draws, alpha, otherLayout, otherProj, glow;
 };
 static LightSpace g_ls[2];
 static int  g_lightSpace = 0;         // the game's shadow scene is drawing cascade g_lightSpace - 1
@@ -606,6 +606,11 @@ static const char* g_lsSkipSaid = NULL;
 static unsigned g_lsSkipLogs = 0;
 static bool g_saidLsBad[2];
 static bool g_saidLsOk[2];
+static unsigned g_lsEvents = 0;       // frames that lost casters, logged (capped)
+static unsigned g_lsLastDraws[2];
+static float g_prevShift[2];          // how far each cascade centre moved last frame (yards)
+static void Log(const char* fmt, ...);
+#define LS_EVENT(...) do { if (g_lsEvents < 400) { ++g_lsEvents; Log(__VA_ARGS__); } } while (0)
 
 // The light's matrices at the first draw. The client's: the CGxDevice view and
 // projection (the test sets its own).
@@ -705,6 +710,17 @@ static bool AppendDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim,
     if (at) {
         d->GetRenderState(D3DRS_ALPHAREF, &ref);
         d->GetTexture(0, &r.tex);
+    } else if (space) {
+        // the shadow scene keeps the materials' blending: a blended layer (fur,
+        // hair, tails, leaves drawn soft) casts where its texture is at least half
+        // opaque, not as a solid card
+        DWORD blend = 0;
+        d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+        if (blend) {
+            d->GetTexture(0, &r.tex);
+            at = r.tex ? 1 : 0;
+            ref = 128;
+        }
     }
     r.vs = g_curVs;
     if (r.vs) r.vs->AddRef();
@@ -839,6 +855,12 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
     if (prim != D3DPT_TRIANGLELIST && prim != D3DPT_TRIANGLESTRIP && prim != D3DPT_TRIANGLEFAN)
         return;
     if (g_curLayout != kLayoutT) { ++s.otherLayout; return; }
+    DWORD blend = 0, dst = 0;
+    d->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+    if (blend) {
+        d->GetRenderState(D3DRS_DESTBLEND, &dst);
+        if (dst == D3DBLEND_ONE) { ++s.glow; return; }      // additive: light, not matter
+    }
     const float* proj = g_capRunF[kLayoutBase[kLayoutT]];
     if (!s.seen) {
         memcpy(s.upload, proj, sizeof(s.upload));
@@ -846,8 +868,13 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
         s.ok = ValidateLightSpace(s);
         if (!s.ok) { s.bad = true; return; }
     } else if (memcmp(s.upload, proj, sizeof(s.upload)) != 0) {
-        ++s.otherProj;
-        return;
+        // the same projection re-uploaded with rounding noise is the same space
+        bool close = true;
+        for (int i = 0; i < 16 && close; ++i) {
+            float a = (&s.upload[0][0])[i], b = proj[i];
+            close = fabsf(a - b) <= 1e-5f + 1e-4f * fabsf(a);
+        }
+        if (!close) { ++s.otherProj; return; }
     }
     if (AppendDraw(d, indexed, prim, base, minIndex, numVerts, start, count, kLayoutT, (BYTE)g_lightSpace)) {
         ++s.draws;
@@ -987,6 +1014,7 @@ struct Cascade {
 static bool  g_prevCasOk = false;
 static int   g_prevCasCount = 0;
 static float g_prevCenter[2][3], g_prevRad[2], g_prevCam[3], g_prevTravel[3];
+static int   g_lastOutdoor = -1;
 
 static bool BuildCascades(const FrameInputs& in, Cascade* cas, int count, float& split, float& distance)
 {
@@ -1441,7 +1469,7 @@ static void LightWindow()
             // our square tile turns about the light against the game's: its half
             // width must cover the circle round our corners, and last frame's lag
             for (int k = 0; k < 3; ++k) center[i][k] = g_prevCenter[i][k] + d[k];
-            extent[i] = g_prevRad[i] * 1.5f + 3.0f + moved;
+            extent[i] = g_prevRad[i] * 1.5f + 3.0f + moved + 2.0f * g_prevShift[i];   // turning moves it
             float* c = (float*)(ctx + kCtx_Center + 12 * i);
             c[0] = center[i][0]; c[1] = center[i][1]; c[2] = center[i][2];
             float* box = (float*)(ctx + kCtx_Box + 16 * i);
@@ -1780,11 +1808,50 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     bool map = fitted && g_capDraws > 0 && RenderShadowMap(dev, in, cas, cascades);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
+    // frames that lose casters from the sun's side, with the reason
+    if (fitted && map && g_shOk) {
+        if (!LightCastersCover()) {
+            LS_EVENT("frame %lu: casters from the camera only (%s%s%s)", g_frameNo, g_lsSkip,
+                     g_ls[0].bad ? ", cascade 0 refused" : "", g_ls[1].bad ? ", cascade 1 refused" : "");
+        } else {
+            for (int c = 0; c < cascades; ++c) {
+                const LightSpace& ls = g_ls[c];
+                if (ls.otherProj || ls.otherLayout)
+                    LS_EVENT("frame %lu: cascade %d left out %u draws with another projection, %u with another "
+                             "shader (kept %u)", g_frameNo, c, ls.otherProj, ls.otherLayout, ls.draws);
+                double d[3], along = 0, t2 = 0;
+                for (int k = 0; k < 3; ++k) {
+                    d[k] = cas[c].centerW[k] - ls.center[k];
+                    along += d[k] * -in.sunW[k];
+                    t2 += in.sunW[k] * in.sunW[k];
+                }
+                double lat2 = 0;
+                for (int k = 0; k < 3; ++k) {
+                    double q = d[k] - along * -in.sunW[k] / (t2 > 0 ? t2 : 1);
+                    lat2 += q * q;
+                }
+                double need = sqrt(lat2) + cas[c].radius * 1.415;
+                if (need > ls.extent)
+                    LS_EVENT("frame %lu: cascade %d reaches %.1f yd from the box centre we asked for, the box is "
+                             "%.1f: casters at its edge may be missing (centre moved %.1f yd)", g_frameNo, c, need,
+                             ls.extent, sqrt(lat2));
+                if (g_lsLastDraws[c] > 20 && ls.draws * 10 < g_lsLastDraws[c] * 6)
+                    LS_EVENT("frame %lu: cascade %d got %u draws, %u the frame before (%u calls)", g_frameNo, c,
+                             ls.draws, g_lsLastDraws[c], ls.calls);
+                g_lsLastDraws[c] = ls.draws;
+            }
+        }
+    }
     // next frame's request to the game's shadow scene
+    bool g_prevCasOkBefore = g_prevCasOk;
     g_prevCasOk = fitted;
     if (fitted) {
         g_prevCasCount = cascades;
         for (int i = 0; i < cascades; ++i) {
+            float sh[3] = { cas[i].centerW[0] - g_prevCenter[i][0], cas[i].centerW[1] - g_prevCenter[i][1],
+                            cas[i].centerW[2] - g_prevCenter[i][2] };
+            float shift = g_prevCasOkBefore ? sqrtf(sh[0] * sh[0] + sh[1] * sh[1] + sh[2] * sh[2]) : 0.0f;
+            g_prevShift[i] = shift < 200.0f ? shift : 200.0f;
             memcpy(g_prevCenter[i], cas[i].centerW, sizeof(g_prevCenter[i]));
             g_prevRad[i] = cas[i].radius;
         }
@@ -1803,11 +1870,11 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
             g_capOverflow ? " (overflowed)" : "", cas[0].radius, cas[1].radius, split, distance,
             g_vsClassified[0], g_vsClassified[1], g_vsClassified[2]);
         Log("frame %lu: casters from the sun's side %s: cascade 0 %u of %u draws (%u alpha-tested, %u other "
-            "shader, %u other projection)%s, cascade 1 %u of %u (%u, %u, %u)%s; %u clears swallowed",
+            "shader, %u other projection, %u additive)%s, cascade 1 %u of %u (%u, %u, %u, %u)%s; %u clears swallowed",
             g_frameNo, !g_shOk ? "unavailable" : LightCastersCover() ? "in use" : g_lsSkip,
-            g_ls[0].draws, g_ls[0].calls, g_ls[0].alpha, g_ls[0].otherLayout, g_ls[0].otherProj,
+            g_ls[0].draws, g_ls[0].calls, g_ls[0].alpha, g_ls[0].otherLayout, g_ls[0].otherProj, g_ls[0].glow,
             g_ls[0].bad ? " REFUSED" : "", g_ls[1].draws, g_ls[1].calls, g_ls[1].alpha, g_ls[1].otherLayout,
-            g_ls[1].otherProj, g_ls[1].bad ? " REFUSED" : "", g_lsClears);
+            g_ls[1].otherProj, g_ls[1].glow, g_ls[1].bad ? " REFUSED" : "", g_lsClears);
     }
 
     const float c[20][4] = {
@@ -1972,6 +2039,10 @@ static void RunPass(IDirect3DDevice9* dev)
     PlayerOutdoors(outdoors);
     float target = (outdoors || g_indoorShadows) ? 1.0f : 0.0f;
     g_outdoor += (target - g_outdoor) * 0.1f;
+    if (g_lastOutdoor >= 0 && g_lastOutdoor != (outdoors ? 1 : 0))
+        LS_EVENT("frame %lu: the player is now %s: sun shadows fade %s", g_frameNo, outdoors ? "outdoors" : "indoors",
+                 (outdoors || g_indoorShadows) ? "in" : "out");
+    g_lastOutdoor = outdoors ? 1 : 0;
     float sunUp = sunElev * 5.0f;
     sunUp = sunUp < 0 ? 0 : sunUp > 1 ? 1 : sunUp;
     float ambL = Luminance(kAmbientColor), dirL = Luminance(kDirectColor);

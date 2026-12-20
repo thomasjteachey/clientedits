@@ -289,6 +289,11 @@ int main()
     g_lsReadGx = TestReadGx;
     unsigned lsDraws[2] = {}, lsT = 0, lsClears = 0;
     bool lsOk[2] = {};
+    // a fully transparent texture: a blended caster drawn with it casts nothing
+    IDirect3DTexture9* clearTex = NULL;
+    dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &clearTex, NULL);
+    { D3DLOCKED_RECT lr; clearTex->LockRect(0, &lr, NULL, 0); *(DWORD*)lr.pBits = 0x00FFFFFF; clearTex->UnlockRect(0); }
+    int floatMode = 0;                       // 0 solid, 1 blended + transparent texture, 2 additive
     auto sunSide = [&]() {
         const float fakeCam[3] = { 500.0f, -300.0f, 20.0f };
         Vec travel = { -sunW.x, -sunW.y, -sunW.z };
@@ -329,7 +334,17 @@ int main()
             dev->SetVertexShaderConstantF(31, &mvL[0][0], 3);
             ShClearStub(3, -1);                  // the scene's clear: swallowed (never reaches the gx)
             dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, nearBoxVerts / 3);
+            if (floatMode) {
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+                dev->SetRenderState(D3DRS_SRCBLEND, floatMode == 2 ? D3DBLEND_ONE : D3DBLEND_SRCALPHA);
+                dev->SetRenderState(D3DRS_DESTBLEND, floatMode == 2 ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
+                dev->SetTexture(0, clearTex);
+            }
             dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts + nearBoxVerts, floatVerts / 3);
+            if (floatMode) {
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                dev->SetTexture(0, NULL);
+            }
             LightSpaceEnd();
         }
         g_lsDone = true;
@@ -470,6 +485,20 @@ int main()
         Check(what, comp > 0.95f, comp);
         if (!pass) SaveBmp(out, W, H, "composite_sunside.bmp");
     }
+
+    // soft layers: blended casters cut by their texture's alpha, additive ones dropped
+    for (floatMode = 1; floatMode <= 2; ++floatMode) {
+        const char* mn = floatMode == 1 ? "blended, transparent texture" : "additive";
+        char what[96];
+        frame(25.0f, 0, true);
+        at("under the floating box", Vec{ 14, 6, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "floating box %s: casts nothing", mn);
+        Check(what, comp > 0.95f, comp);
+        at("near box shadow", Vec{ 7.4f, 0.2f, 0 }, ao, ct, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "floating box %s: near box still casts", mn);
+        Check(what, comp < 0.8f, comp);
+    }
+    floatMode = 0;
 
     // for a look by eye: the AO term and the shadow-map visibility alone
     frame(25.0f, 1);
