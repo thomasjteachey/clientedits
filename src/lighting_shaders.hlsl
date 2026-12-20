@@ -494,15 +494,10 @@ float MapVisibility(float3 p, float3 n, float2 pixel)
     return lerp(vis, beyond, w);
 }
 
-float4 PS_Composite(float2 vpos : VPOS) : COLOR
+// The pass-1 terms (AO, contact shadow) at a full-size pixel: the 4x4
+// small-target texels around it, weighted by depth likeness.
+float2 FilteredTerms(float2 pixel, float z)
 {
-    float2 pixel = vpos + 0.5;
-    float d = DepthAt(pixel);
-    if (IsSky(d))
-        return float4(1, 1, 1, 1);
-    float z = ViewZ(d);
-
-    // 4x4 small-target texels around this pixel, weighted by depth likeness
     float2 lowPos = pixel * cDepth.w - 0.5;
     float2 base = floor(lowPos) - 1;
     float2 sum = 0;
@@ -520,7 +515,33 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
             weight += w;
         }
     }
-    float2 terms = weight > 1e-4 ? sum / weight : float2(1, 1);
+    return weight > 1e-4 ? sum / weight : float2(1, 1);
+}
+
+// How much the composite darkened this pixel's sun light: 1 in the sun, the
+// ambient's share of the light where the shadow map or the contact march says
+// shadow (the same sum PS_Composite multiplies the frame by, without the AO).
+float SunFactor(float3 p, float3 n, float2 vpos, float contact, out float mapVis)
+{
+    mapVis = 1;
+    float ndl = dot(n, cSun.xyz);
+    if (cSun.w <= 0 || ndl <= 0.02)
+        return 1;
+    mapVis = MapVisibility(p, n, vpos);
+    float vis = min(mapVis, contact);
+    float lit = cLight.x + cLight.y * ndl;
+    float ratio = lit > 1e-4 ? cLight.x / lit : 1;
+    return lerp(1, ratio, cSun.w * (1 - vis));
+}
+
+float4 PS_Composite(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = vpos + 0.5;
+    float d = DepthAt(pixel);
+    if (IsSky(d))
+        return float4(1, 1, 1, 1);
+    float z = ViewZ(d);
+    float2 terms = FilteredTerms(pixel, z);
 
     // the sun: the shadow map and the contact march, whichever is darker. In
     // shadow the direct light goes and the ambient stays; a surface turned away
@@ -528,16 +549,8 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     float3 p = ViewAt(pixel, d);
     float slope;
     float3 n = SurfaceNormal(pixel, p, slope);
-    float ndl = dot(n, cSun.xyz);
-    float mapVis = 1;
-    float sun = 1;
-    if (cSun.w > 0 && ndl > 0.02) {
-        mapVis = MapVisibility(p, n, vpos);
-        float vis = min(mapVis, terms.g);
-        float lit = cLight.x + cLight.y * ndl;
-        float ratio = lit > 1e-4 ? cLight.x / lit : 1;
-        sun = lerp(1, ratio, cSun.w * (1 - vis));
-    }
+    float mapVis;
+    float sun = SunFactor(p, n, vpos, terms.g, mapVis);
 
     float debug = cLight.z;
     float value = debug == 1 ? terms.r : debug == 2 ? sun : debug == 4 ? mapVis : terms.r * sun;
@@ -585,7 +598,11 @@ float4 PS_ShadowAlpha(float2 uv : TEXCOORD0) : COLOR
 // at noon would. Lights come per screen tile, 8 a draw, scissored to the tile
 // run and its lights. Falloff as in WoW Forever: full strength out to the
 // light's attenuation start, a smoothstep down to 0 at its end (the radius);
-// flat near the light, so nothing blows up close to it.
+// flat near the light, so nothing blows up close to it. The gain is divided by
+// what the composite took off this pixel's sunlight (SunFactor): a torch lights
+// the ground in the sun's shadow as much as the ground beside it, so the shadow
+// of whoever stands by it does not show up as a dark copy of them in its light.
+// (The composite's terms and maps are still bound: pass 3 follows pass 2.)
 float4 cPointHead     : register(c21);   // 0, strength, colour-to-surface gain, debug (1 = gain as grey)
 float4 cPointPos[8]   : register(c22);   // view position (yards), end (radius; 0 = an empty slot)
 float4 cPointCol[8]   : register(c30);   // colour
@@ -599,7 +616,8 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
         return float4(0, 0, 0, 1);
     float3 p = ViewAt(pixel, d);
     float slope;
-    float3 n = DetailNormal(pixel, p, SurfaceNormal(pixel, p, slope));
+    float3 n0 = SurfaceNormal(pixel, p, slope);
+    float3 n = DetailNormal(pixel, p, n0);
     float3 sum = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
         float4 lp = cPointPos[i];
@@ -616,7 +634,9 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
             sum += cPointCol[i].rgb * (fall * ndl);
         }
     }
-    float3 gain = min(sum * cPointHead.y * cPointHead.z, 4);
+    float mapVis;
+    float shade = SunFactor(p, n0, vpos, FilteredTerms(pixel, p.z).g, mapVis);
+    float3 gain = min(sum * cPointHead.y * cPointHead.z / max(shade, 0.15), 4);
     if (cPointHead.w > 0)
         return float4(saturate(gain * 0.25), 1);
     clip(max(gain.r, max(gain.g, gain.b)) - 0.002);
