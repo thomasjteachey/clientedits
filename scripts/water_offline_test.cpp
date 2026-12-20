@@ -414,6 +414,30 @@ int main()
         for (UINT x = 40; x < W - 40; ++x) foamFar = fmax(foamFar, Ch(dbg[farRow * W + x], 2));
         Check("forever foam: a band along the shore (Debug 2 foam >= 0.3)", foamNear >= 0.3, foamNear);
         Check("forever foam: none out in the deep (Debug 2 foam max <= 0.02)", foamFar <= 0.02, foamFar);
+        // the waves die down toward the waterline: waves 2 against flat water
+        // hardly differ along the shore, but do further out
+        {
+            static DWORD flat[W * H], rough[W * H];
+            g_waves = 0.0f;
+            Frame_(dev, true, g_lakePs, lake, false);
+            Grab(dev, flat);
+            g_waves = 2.0f;
+            Frame_(dev, true, g_lakePs, lake, false);
+            Grab(dev, rough);
+            g_waves = 1.0f;
+            double atShore = 0, outer = 0;
+            int outRow = RowOf(12.0f);
+            for (UINT x = 40; x < W - 40; ++x) {
+                for (int y = shoreRow - 3; y < shoreRow; ++y)
+                    atShore += Dist(flat[y * W + x], rough[y * W + x]) / 3;
+                outer += Dist(flat[outRow * W + x], rough[outRow * W + x]);
+            }
+            atShore /= W - 80; outer /= W - 80;
+            Check("forever shallows: the waves die down at the waterline (waves 2 vs flat, mean diff <= 0.02)",
+                  atShore <= 0.02, atShore);
+            Check("forever shallows: and are back further out (mean diff >= 3x the shore's)", outer >= atShore * 3,
+                  outer);
+        }
         g_testFog = true;
         Frame_(dev, true, g_lakePs, lake, false);
         Grab(dev, tmp);

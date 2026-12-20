@@ -166,7 +166,8 @@ float4 Ripples(float3 rel)
 //              deep opacity, 0.5 -> 1 river, 0.75 -> 1 ocean) laid over the
 //              refraction;
 //   refraction the floor, pushed by the normal as far as the water is deep
-//              relative to its distance;
+//              relative to its distance, never onto dry land;
+//   shallows   the waves die down toward the waterline (Forever's 2977220);
 //   reflection 0.1 + 0.5 fr of a reflection that is itself 60 % water colour;
 //   highlight  pow(N.H, 90) plus a sheen on calm water, both times fr;
 //   foam       added along the shore where the water is shallower than
@@ -211,6 +212,13 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float2 fine   = ((wb.xy * 2 - 1) * 0.6 + (wa.xy * 2 - 1) * 0.4) * rough;
     float2 coarse = (wa.xy * 2 - 1) * 0.5 + (wc.xy * 2 - 1) * 0.5;
     float2 slope = lerp(fine * 0.7, coarse, min(0.2 + dist * 0.001, 1.0)) * amp;
+    // the waves die down in the shallows (Forever's 2977220 bends its normal
+    // back to flat there): gone at the waterline, full height once the view
+    // has gone (1 + fr0) yd through the water, more of it looking down
+    float fr0 = 1 - saturate(dot(upV, normalize(-pW)));
+    fr0 *= fr0;
+    float calm = magma > 0.5 ? 1.0 : smoothstep(0.0, 1.0 + fr0, dz * (1 - Vw.z));
+    slope *= calm;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
         rip = Ripples(rel);
@@ -242,10 +250,13 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
 
     // refraction: the floor, pushed by the normal as far as the water is deep
     // for its distance (never to something above the water: then straight through)
-    float bendK = saturate(dz / max(pW.z, 0.1) * 100.0 * (1.2 - fr));
+    // (and only to what lies under the surface: a push onto the dry beach
+    // would ripple the shore into the water's edge)
+    float bendK = saturate(dz / max(pW.z, 0.1) * 100.0 * (1.2 - fr)) * calm;
     float2 rp = px + nw.xy * 0.1 * bendK * cViewport.w * (1 - magma);
-    float zr = ViewZ(Opaque(rp));
-    rp = (InViewport(rp) && (zr > pW.z || IsSky(Opaque(rp)))) ? rp : px;
+    float dr = Opaque(rp);
+    bool wet = IsSky(dr) || (ViewZ(dr) > pW.z && dot(upV, pW - ViewAt(rp, dr)) > 0.02);
+    rp = (InViewport(rp) && wet) ? rp : px;
     float3 refr = Scene(rp);
     float3 body = magma > 0.5 ? stock : lerp(refr, waterC, opacity * (1 - 0.1 * fr));
 
