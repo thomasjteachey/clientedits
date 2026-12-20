@@ -49,6 +49,13 @@ static Vec Norm(Vec a) { float l = sqrtf(Dot(a, a)); Vec r = { a.x / l, a.y / l,
 
 static float g_view[16], g_proj[16];
 static float g_testLightView[16], g_testLightProj[16];   // what the CGxDevice would hold
+static float g_testV2W[16], g_testCamProj[16];   // the camera, as ReadCamNow gives it in the client
+static bool TestReadCam(float* v2w, float* proj)
+{
+    memcpy(v2w, g_testV2W, 64);
+    memcpy(proj, g_testCamProj, 64);
+    return true;
+}
 static bool TestReadGx(float* view, float* proj)
 {
     memcpy(view, g_testLightView, 64);
@@ -288,13 +295,37 @@ int main()
     // both are worked out.
     g_lsReadGx = TestReadGx;
     g_readDrawState = NULL;               // no client memory here
+    memcpy(g_testV2W, in.viewToWorld, 64);
+    memcpy(g_testCamProj, in.proj, 64);
+    g_readCamNow = TestReadCam;
     unsigned lsDraws[2] = {}, lsT = 0, lsClears = 0;
     bool lsOk[2] = {};
     // a fully transparent texture: a blended caster drawn with it casts nothing
     IDirect3DTexture9* clearTex = NULL;
     dev->CreateTexture(1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &clearTex, NULL);
     { D3DLOCKED_RECT lr; clearTex->LockRect(0, &lr, NULL, 0); *(DWORD*)lr.pBits = 0x00FFFFFF; clearTex->UnlockRect(0); }
-    int floatMode = 0;                       // 0 solid, 1 blended + transparent texture, 2 additive
+    bool sceneStateOk = false;
+    int floatMode = 0;                       // 0 solid, 1 blended + transparent texture, 2 additive,
+                                             // 3 solid from a dynamic buffer the game rewrites after drawing
+    // the floating box in a dynamic buffer, as the client streams most of its geometry
+    IDirect3DVertexBuffer9* dynVb = NULL;
+    dev->CreateVertexBuffer(floatVerts * 16, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &dynVb, NULL);
+    auto fillDyn = [&](bool garbage) {
+        void* dm = NULL;
+        dynVb->Lock(0, 0, &dm, D3DLOCK_DISCARD);
+        if (!garbage) {
+            memcpy(dm, tris[groundVerts + nearBoxVerts], floatVerts * 16);
+        } else {
+            // what the ring holds by our pass: other vertices - here a sheet over everything
+            float (*v)[4] = (float (*)[4])dm;
+            for (int i = 0; i < floatVerts; ++i) {
+                float k = (float)(i % 3);
+                v[i][0] = k == 1 ? 3000.0f : -3000.0f; v[i][1] = k == 2 ? 3000.0f : -3000.0f;
+                v[i][2] = 30.0f; v[i][3] = 1.0f;
+            }
+        }
+        dynVb->Unlock();
+    };
     auto sunSide = [&]() {
         const float fakeCam[3] = { 500.0f, -300.0f, 20.0f };
         Vec travel = { -sunW.x, -sunW.y, -sunW.z };
@@ -335,20 +366,43 @@ int main()
             dev->SetVertexShaderConstantF(31, &mvL[0][0], 3);
             ShClearStub(3, -1);                  // the scene's clear: swallowed (never reaches the gx)
             dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, nearBoxVerts / 3);
-            if (floatMode) {
+            if (floatMode == 1 || floatMode == 2) {
                 dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
                 dev->SetRenderState(D3DRS_SRCBLEND, floatMode == 2 ? D3DBLEND_ONE : D3DBLEND_SRCALPHA);
                 dev->SetRenderState(D3DRS_DESTBLEND, floatMode == 2 ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
                 dev->SetTexture(0, clearTex);
             }
-            dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts + nearBoxVerts, floatVerts / 3);
-            if (floatMode) {
+            if (floatMode == 3) {
+                fillDyn(false);
+                dev->SetStreamSource(0, dynVb, 0, 16);
+                dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, floatVerts / 3);
+                dev->SetStreamSource(0, vb, 0, 16);
+            } else {
+                dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts + nearBoxVerts, floatVerts / 3);
+            }
+            if (floatMode == 1 || floatMode == 2) {
                 dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
                 dev->SetTexture(0, NULL);
+            }
+            if (i == g_prevCasCount - 1) {
+                // the game sets state while its scene draws: held, then applied at the end
+                dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+                dev->SetPixelShader(geoPs);
             }
             LightSpaceEnd();
         }
         g_lsDone = true;
+        IDirect3DSurface9 *rt0 = NULL, *ds0 = NULL;
+        IDirect3DPixelShader9* ps0 = NULL;
+        DWORD cull = 0;
+        dev->GetRenderTarget(0, &rt0);
+        dev->GetDepthStencilSurface(&ds0);
+        dev->GetPixelShader(&ps0);
+        dev->GetRenderState(D3DRS_CULLMODE, &cull);
+        sceneStateOk = rt0 == scene && ds0 == depth && ps0 == geoPs && cull == D3DCULL_CW;
+        if (rt0) rt0->Release();
+        if (ds0) ds0->Release();
+        if (ps0) ps0->Release();
     };
 
     auto frame = [&](float split, int debug, bool withScene = false) -> bool {
@@ -362,6 +416,7 @@ int main()
         ArmCapture(dev);
         dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFF, 1.0f, 0);
         if (withScene) sunSide();
+        if (withScene && floatMode == 3) fillDyn(true);   // rewritten before our pass
         dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
         dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
@@ -484,8 +539,25 @@ int main()
         at("open ground, far", Vec{ 45, -12, 0 }, ao, ct, comp);
         _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: far open ground lit", cn);
         Check(what, comp > 0.95f, comp);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: the game's target, depth, shader and states back", cn);
+        Check(what, sceneStateOk, sceneStateOk ? 1.0f : 0.0f);
+        _snprintf_s(what, sizeof(what), _TRUNCATE, "sun side, %s: drawn as the game drew (no replay)", cn);
+        Check(what, g_lastLive && g_lastLiveTerrain == 1, (float)g_lastLiveTerrain);
         if (!pass) SaveBmp(out, W, H, "composite_sunside.bmp");
     }
+
+    // a dynamic buffer the game rewrites between its shadow draw and our pass
+    // (the blinking: a later replay read the new contents)
+    floatMode = 3;
+    frame(25.0f, 0, true);
+    at("under the floating box", Vec{ 14, 6, 0 }, ao, ct, comp);
+    Check("dynamic buffer rewritten after the draw: drawn as the game drew", g_lastLive, g_lastLive ? 1.0f : 0.0f);
+    Check("dynamic buffer rewritten after the draw: floating box still casts", comp < 0.8f, comp);
+    at("open ground", Vec{ 6, 4, 0 }, ao, ct, comp);
+    Check("dynamic buffer rewritten after the draw: open ground lit", comp > 0.95f, comp);
+    at("beside the near box shadow", Vec{ 7.4f, 2.5f, 0 }, ao, ct, comp);
+    Check("dynamic buffer rewritten after the draw: beside the shadow lit", comp > 0.95f, comp);
+    floatMode = 0;
 
     // soft layers: blended casters cut by their texture's alpha, additive ones dropped
     for (floatMode = 1; floatMode <= 2; ++floatMode) {
