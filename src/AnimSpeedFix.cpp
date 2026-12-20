@@ -57,6 +57,7 @@
 #include "portrait.h"
 #include "gamepad.h"
 #include "lighting.h"
+#include "postfx.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
 #define DEFAULT_ATTACK_ANIMS "16,17,18,19,46,49,85,86,87,88,107,117,482"
@@ -590,6 +591,12 @@ static void Install(HMODULE self)
     // checkbox), OFF by default.
     Lighting_LoadSettings(g_dir);
     Lighting_Install();
+
+    // Edge anti-aliasing + sharpening after the world, before the UI (the
+    // Forever client's post-process AA and image sharpening). Follows the same
+    // centurionGraphics CVar; [PostFX] AntiAlias / Sharpen switch each half.
+    PostFx_LoadSettings(g_dir);
+    PostFx_Install();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
