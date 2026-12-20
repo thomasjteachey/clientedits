@@ -100,7 +100,7 @@ static const GUID kGuidMap  = { 0x6c1e7a53, 0x3b0d, 0x4f8e, { 0x9a, 0x51, 0x2c, 
 
 // ------------------------------------------------------------------ state
 static char  g_dir[MAX_PATH];
-static NormalMapSettings g_set = { false, true, true, 1.5f, 6.0f, 4, 512, 1.0f, 80.0f, 250.0f };
+static NormalMapSettings g_set = { false, true, true, 1.5f, 6.0f, 4, 512, 1.0f, 80.0f, 250.0f, false };
 static bool  g_installed = false, g_namesOk = false, g_fileOk = false, g_failed = false;
 static TexCreate_t g_texCreate = (TexCreate_t)kTexCreate;
 static IDirect3DDevice9*       g_dev     = NULL;
@@ -127,7 +127,7 @@ static bool      g_indepMask = false, g_indepDepth = false;   // D3DPMISCCAPS_IN
 // counters for the log
 static unsigned g_nTagged = 0, g_nLoaded = 0, g_nGenerated = 0, g_nNone = 0, g_nFull = 0, g_nZero = 0,
                 g_nPsFull = 0, g_nPsZero = 0, g_nPsBad = 0, g_nPs2 = 0, g_nPs3 = 0, g_nPsLayered = 0,
-                g_nLayered = 0, g_nMismatch = 0;
+                g_nLayered = 0, g_nMismatch = 0, g_nUnitFlat = 0;
 
 static void Log(const char* fmt, ...)
 {
@@ -1027,6 +1027,39 @@ static Saved g_saved;
 static const D3DSAMPLERSTATETYPE kSs[6] = { D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU,
                                             D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE };
 
+// A character, creature or something they wear or hold: the draw's diffuse
+// (stage 0) is a BLP under Creature\, Character\ or Item\, or not a BLP at all
+// (the game composites a player's or NPC's skin, face, hair and clothes into a
+// texture of its own). Only trusted while the names hook works.
+static bool StartsWithDir(const char* s, const char* dir)
+{
+    while (*s == '\\' || *s == '/') ++s;
+    size_t n = strlen(dir);
+    if (_strnicmp(s, dir, n) != 0) return false;
+    return s[n] == '\\' || s[n] == '/';
+}
+
+static bool IsUnitTexture(IDirect3DDevice9* dev)
+{
+    if (!g_namesOk) return false;
+    IDirect3DBaseTexture9* t = NULL;
+    if (FAILED(dev->GetTexture(0, &t)) || !t) return false;
+    bool unit = false;
+    if (t->GetType() == D3DRTYPE_TEXTURE) {
+        char name[MAX_PATH + 8];
+        DWORD ns = sizeof(name) - 1;
+        if (SUCCEEDED(t->GetPrivateData(kGuidName, name, &ns)) && ns > 0) {
+            name[ns < sizeof(name) ? ns : sizeof(name) - 1] = 0;
+            unit = StartsWithDir(name, "Creature") || StartsWithDir(name, "Character") ||
+                   StartsWithDir(name, "Item");
+        } else {
+            unit = true;
+        }
+    }
+    t->Release();
+    return unit;
+}
+
 static bool BeforeDraw(IDirect3DDevice9* dev)
 {
     DWORD v = 0, mask = 0;
@@ -1060,7 +1093,10 @@ static bool BeforeDraw(IDirect3DDevice9* dev)
     // the maps of the textures the full variant reads (a layer without one: flat)
     IDirect3DTexture9* maps[8] = {};
     int found = 0;
-    if (e->full) {
+    if (e->full && !g_set.unitBumps && IsUnitTexture(dev)) {
+        found = 1;                       // every layer flat: no bumps, and no screen-space detail
+        ++g_nUnitFlat;
+    } else if (e->full) {
         for (int k = 0; k < 8; ++k) {
             if (!(e->layers & (1u << k))) continue;
             IDirect3DBaseTexture9* t = NULL;
@@ -1164,8 +1200,8 @@ void NormalMaps_EndWorld()
         lastLog = g_frames;
         Log("frame %lu: textures named %u; maps loaded %u, generated %u, none %u; world draws with maps %u "
             "(layered %u), without %u; shaders ps_3_0 %u / ps_2_0 %u, patched full %u (layered %u) / zero %u, "
-            "not patchable %u", g_frames, g_nTagged, g_nLoaded, g_nGenerated, g_nNone, g_nFull, g_nLayered,
-            g_nZero, g_nPs3, g_nPs2, g_nPsFull, g_nPsLayered, g_nPsZero, g_nPsBad);
+            "not patchable %u; unit draws kept flat %u", g_frames, g_nTagged, g_nLoaded, g_nGenerated, g_nNone,
+            g_nFull, g_nLayered, g_nZero, g_nPs3, g_nPs2, g_nPsFull, g_nPsLayered, g_nPsZero, g_nPsBad, g_nUnitFlat);
     }
 }
 
