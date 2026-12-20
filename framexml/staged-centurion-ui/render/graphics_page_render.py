@@ -74,6 +74,9 @@ def page_main(c, on):
     section(c, x0 + 16, vy, 'View')
     # never greyed (it is the game's farclip)
     slider(c, x0 + 20, vy + 12 + 18 - 2, 'View distance', '2500 yd', 'Near', 'Far', enabled=True, w=160)
+    slider(c, x0 + 220, vy + 12 + 18 - 2, 'Grass density', '256', 'Low', 'High', enabled=True, w=160)
+    slider(c, x0 + 20, vy + 12 + 66 - 2, 'Object detail', '300%', 'Low', 'High', enabled=True, w=160)
+    slider(c, x0 + 220, vy + 12 + 66 - 2, 'Grass distance', '300 yd', 'Low', 'High', enabled=True, w=160)
 
 
 def page_lighting(c, on):

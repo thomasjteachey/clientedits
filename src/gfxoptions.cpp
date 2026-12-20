@@ -78,7 +78,63 @@ static const float kFarclipStockLow = 791.6667f, kFarclipStockHigh = 1583.3334f;
 static const float kFarclipMaxLimit = 5000.0f;
 static float g_maxDistance = 2500.0f;
 
+// Ground clutter and object detail (docs/GROUND_DETAIL_RE.md). Like farclip the
+// sliders on the page are the game's own CVars; the DLL only moves the limits
+// the CVar callbacks enforce. Both limit constants are shared with unrelated
+// code, so the two `fld dword [const]` instructions are pointed at our floats.
+//   groundEffectDist  140 -> [View] MaxGroundDistance (default 300)
+//   environmentDetail 1.5 -> [View] MaxDetail         (default 3)
+//   groundEffectDensity already accepts 16..256, the size of the engine's
+//   per-chunk placement arrays: nothing to patch. 0 leaves a limit stock.
+static const DWORD kFldGroundDist  = 0x0078DB2D;   // fld dword [0x9E8CFC] (140.0)
+static const DWORD kFldDetail      = 0x0078DC7D;   // fld dword [0xA41B18] (1.5)
+static const BYTE  kFldGroundSig[] = { 0xD9, 0x05, 0xFC, 0x8C, 0x9E, 0x00 };
+static const BYTE  kFldDetailSig[] = { 0xD9, 0x05, 0x18, 0x1B, 0xA4, 0x00 };
+static float g_maxGroundDist = 300.0f;
+static float g_maxDetail     = 3.0f;
+
+static char  g_dir[MAX_PATH];
+static char  g_ini[MAX_PATH];
 static void Log(const char* fmt, ...);
+static bool Sig(DWORD at, const BYTE* sig, size_t n);
+
+static bool RepointFld(DWORD at, const BYTE* sig, const float* value)
+{
+    if (!Sig(at, sig, 6)) return false;
+    DWORD old;
+    if (!VirtualProtect((void*)(at + 2), 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *(DWORD*)(at + 2) = (DWORD)value;
+    VirtualProtect((void*)(at + 2), 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void*)at, 6);
+    return true;
+}
+
+static float LimitKey(const char* key, float def, float stock, float most)
+{
+    char buf[32];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%g", def);
+    GetPrivateProfileStringA("View", key, buf, buf, sizeof(buf), g_ini);
+    float v = (float)atof(buf);
+    if (!(v > 0.0f)) return 0.0f;
+    if (v < stock) return stock;
+    return v > most ? most : v;
+}
+
+static void ApplyDetailLimits()
+{
+    g_maxGroundDist = LimitKey("MaxGroundDistance", 300.0f, 140.0f, 600.0f);
+    g_maxDetail     = LimitKey("MaxDetail", 3.0f, 1.5f, 5.0f);
+    if (g_maxGroundDist > 0.0f)
+        Log(RepointFld(kFldGroundDist, kFldGroundSig, &g_maxGroundDist)
+                ? "ground clutter: groundEffectDist may go to %.0f yd (stock 140)"
+                : "ground clutter: 0x78DB2D is not the stock instruction; distance left stock (%.0f)",
+            g_maxGroundDist);
+    if (g_maxDetail > 0.0f)
+        Log(RepointFld(kFldDetail, kFldDetailSig, &g_maxDetail)
+                ? "object detail: environmentDetail may go to %.1f (stock 1.5)"
+                : "object detail: 0x78DC7D is not the stock instruction; left stock (%.1f)",
+            g_maxDetail);
+}
 
 static bool WriteConst(DWORD at, const void* value, size_t n)
 {
@@ -115,8 +171,6 @@ static void ApplyViewDistance()
     Log("view distance: farclip may go to %.0f yd (stock 1583, slider 1277)", cap);
 }
 
-static char  g_dir[MAX_PATH];
-static char  g_ini[MAX_PATH];
 static bool  g_ok        = false;   // the CVar functions are where we expect
 static bool  g_registered = false;
 static DWORD g_nextPoll  = 0;
@@ -182,6 +236,7 @@ void GfxOptions_LoadSettings(const char* dir)
     else if (maxDist > kFarclipMaxLimit) maxDist = kFarclipMaxLimit;
     g_maxDistance = maxDist;
     ApplyViewDistance();
+    ApplyDetailLimits();
 
     g_ok = Sig(kCVarRegister, kCVarRegisterSig, sizeof(kCVarRegisterSig)) &&
            Sig(kCVarLookup, kCVarLookupSig, sizeof(kCVarLookupSig));

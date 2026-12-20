@@ -2,7 +2,7 @@
 -- Centurion graphics change made by the client-tweaks DLL. A top-level entry of
 -- its own, listed right below Effects, with subpages:
 --
---   Centurion Graphics   the master switch and the view distance
+--   Centurion Graphics   the master switch, view distance, grass and detail
 --     Lighting           ambient occlusion, sun and contact shadows (src/lighting.cpp)
 --     Image              edges and the look of the frame (src/postfx.cpp)
 --     World              lights, water, sky, fog (CenturionWorld.lua, loaded after this file)
@@ -221,8 +221,9 @@ distance:SetScript("OnValueChanged", function(self, value)
 	end
 end);
 
--- The game's own slider stops at 1277; give it the same reach, or pressing
--- Okay on Effects would pull a longer distance back to 1277.
+-- The game's own sliders stop short (view distance 1277, grass 64 and 140,
+-- detail 150%); give them the same reach, or pressing Okay on Effects would pull
+-- a longer setting back.
 local function WidenStockSlider()
 	local stock = VideoOptionsEffectsPanelViewDistance;
 	if ( stock ) then
@@ -231,9 +232,69 @@ local function WidenStockSlider()
 		stock:SetMinMaxValues(lo, hi);
 		stock:SetValueStep((hi - lo) / 10);
 	end
+	for _, entry in ipairs(DETAIL) do
+		local slider = _G["VideoOptionsEffectsPanel"..entry.stock];
+		if ( slider ) then
+			local lo = slider:GetMinMaxValues();
+			slider:SetMinMaxValues(lo, entry.hi);
+		end
+	end
+end
+
+-- Ground clutter and object detail: also the game's own CVars, like the view
+-- distance, with a longer reach (gfxoptions.cpp raises the engine's limits; the
+-- density limit of 256 is the engine's own, the stock slider just stops at 64).
+-- { slider, cvar, lowest, highest, step, label, format, stock Effects slider }
+local DETAIL = {
+	{ name = "GrassDensity", cvar = "groundEffectDensity", lo = 16, hi = 256, step = 8,
+	  label = "Grass density: %d", stock = "ClutterDensity",
+	  tip = "How much grass, flowers and pebbles cover the ground. The game's own slider stops at 64.",
+	  anchor = view, x = 202, y = -18 },
+	{ name = "GrassDistance", cvar = "groundEffectDist", lo = 70, hi = 300, step = 10,
+	  label = "Grass distance: %d yd", stock = "ClutterRadius",
+	  tip = "How far away grass is drawn. The game's own slider stops at 140 yards.",
+	  anchor = view, x = 202, y = -66 },
+	{ name = "ObjectDetail", cvar = "environmentDetail", lo = 0.5, hi = 3, step = 0.25,
+	  label = "Object detail: %d%%", scale = 100, stock = "EnvironmentDetail",
+	  tip = "How far away small objects and scenery stay visible. The game's own slider stops at 150%.",
+	  anchor = view, x = 2, y = -66 },
+};
+
+local function DetailLabel(entry, value)
+	_G[entry.slider:GetName().."Text"]:SetText(format(entry.label, value * (entry.scale or 1) + 0.5));
+end
+
+for _, entry in ipairs(DETAIL) do
+	local slider = CreateFrame("Slider", "VideoOptionsCenturionGraphics"..entry.name, main, "OptionsSliderTemplate");
+	slider:SetWidth(160);
+	slider:SetPoint("TOPLEFT", entry.anchor, "BOTTOMLEFT", entry.x, entry.y);
+	slider:SetMinMaxValues(entry.lo, entry.hi);
+	slider:SetValueStep(entry.step);
+	slider.tooltipText = entry.tip.."\n\nMore costs frame rate and memory.";
+	_G[slider:GetName().."Low"]:SetText("Low");
+	_G[slider:GetName().."High"]:SetText("High");
+	entry.slider = slider;
+	slider:SetScript("OnValueChanged", function(self, value)
+		value = math.floor(value / entry.step + 0.5) * entry.step;
+		DetailLabel(entry, value);
+		if ( not self.loading ) then
+			SetCVar(entry.cvar, tostring(value));
+		end
+	end);
+end
+
+local function DetailRefresh()
+	for _, entry in ipairs(DETAIL) do
+		local value = tonumber(Get(entry.cvar)) or entry.lo;
+		entry.slider.loading = true;
+		entry.slider:SetValue(value);
+		DetailLabel(entry, math.min(math.max(value, entry.lo), entry.hi));
+		entry.slider.loading = nil;
+	end
 end
 
 function main:extraRefresh()
+	DetailRefresh();
 	local hi = FarclipMax();
 	distance.loading = true;
 	distance:SetMinMaxValues(FARCLIP_MIN, hi);
