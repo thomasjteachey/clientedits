@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "centurion-graphics-page",
+  "stage": "/tmp/centmode/gfxpage/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "534d0d2b8f1d8c95043ac92a47d1e725"
+  }
+}
