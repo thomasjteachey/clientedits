@@ -136,13 +136,28 @@ float3 NormalAt(float2 pixel, float3 p, out float slope)
 // the pixel's own face plane (within about 20-37 degrees), so a box's corner, a
 // silhouette or an object in front stays out; with neither side usable an axis
 // takes the face plane's own step.
+// How much a smoothing tap counts: it must lie near the face's own plane both
+// in angle (within about 20-37 degrees) and in yards (full within 0.3 x the
+// smoothing radius, none past 0.6 x). The angle alone was not enough (owner,
+// 12-20, a "ghost" of an NPC's silhouette in its torchlight): at a grazing view a tap
+// past a character's outline lands on its legs yards further along the floor,
+// a vector almost in the floor's plane, so the floor's normal tilted in a band
+// the shape of the character. A neighbouring face of a low-poly model is
+// centimetres off the plane, a character on the floor is far more.
+float TapWeight(float3 nf, float3 a, float radius)
+{
+    float off = abs(dot(nf, a));
+    return saturate((0.6 - off * rsqrt(max(dot(a, a), 1e-8))) * 4) *
+           saturate((0.6 * radius - off) / (0.3 * radius));
+}
+
 float3 SmoothTangent(float2 pixel, float3 p, float3 nf, float2 o)
 {
     float2 pa = pixel + o, pb = pixel - o;
     float da = DepthAt(pa), db = DepthAt(pb);
     float3 a = ViewAt(pa, da) - p, b = p - ViewAt(pb, db);
-    float wa = (InViewport(pa) && !IsSky(da)) ? saturate((0.6 - abs(dot(nf, a)) * rsqrt(max(dot(a, a), 1e-8))) * 4) : 0;
-    float wb = (InViewport(pb) && !IsSky(db)) ? saturate((0.6 - abs(dot(nf, b)) * rsqrt(max(dot(b, b), 1e-8))) * 4) : 0;
+    float wa = (InViewport(pa) && !IsSky(da)) ? TapWeight(nf, a, cCounts.w) : 0;
+    float wb = (InViewport(pb) && !IsSky(db)) ? TapWeight(nf, b, cCounts.w) : 0;
     // the face plane's own step to the same pixel
     float2 ndc = PixelToNdc(pa);
     float3 ray = float3((ndc.x - cProj.z) / cProj.x, (ndc.y - cProj.w) / cProj.y, 1.0);

@@ -86,12 +86,27 @@ float Height(float3 c)
 // instead (taps on each side along x / y and the diagonals, kept only near the
 // face's own plane), it turns smoothly over face edges, as a vertex normal does.
 // Same as lighting_shaders.hlsl's SmoothNormal.
+// As lighting_shaders.hlsl. How much a smoothing tap counts: it must lie near the face's own plane both
+// in angle (within about 20-37 degrees) and in yards (full within 0.3 x the
+// smoothing radius, none past 0.6 x). The angle alone was not enough (owner,
+// 12-20, a "ghost" of an NPC's silhouette in its torchlight): at a grazing view a tap
+// past a character's outline lands on its legs yards further along the floor,
+// a vector almost in the floor's plane, so the floor's normal tilted in a band
+// the shape of the character. A neighbouring face of a low-poly model is
+// centimetres off the plane, a character on the floor is far more.
+float TapWeight(float3 nf, float3 a, float radius)
+{
+    float off = abs(dot(nf, a));
+    return saturate((0.6 - off * rsqrt(max(dot(a, a), 1e-8))) * 4) *
+           saturate((0.6 * radius - off) / (0.3 * radius));
+}
+
 float3 SmoothTangent(float2 p, float3 P, float3 Nf, float2 o)
 {
     float za = ViewZ(p + o), zb = ViewZ(p - o);
     float3 a = ViewPos(p + o, za) - P, b = P - ViewPos(p - o, zb);
-    float wa = za < kSky * 0.5 ? saturate((0.6 - abs(dot(Nf, a)) * rsqrt(max(dot(a, a), 1e-8))) * 4) : 0;
-    float wb = zb < kSky * 0.5 ? saturate((0.6 - abs(dot(Nf, b)) * rsqrt(max(dot(b, b), 1e-8))) * 4) : 0;
+    float wa = za < kSky * 0.5 ? TapWeight(Nf, a, cMat2.w) : 0;
+    float wb = zb < kSky * 0.5 ? TapWeight(Nf, b, cMat2.w) : 0;
     float3 ray = ViewPos(p + o, 1.0);
     float rn = dot(Nf, ray);
     float3 t = abs(rn) > 1e-5 ? ray * (dot(Nf, P) / rn) - P : a;
