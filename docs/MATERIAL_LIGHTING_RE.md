@@ -133,10 +133,7 @@ the materials pass runs, and the "Texture normal maps" box under Surface detail
    yd; an unmapped one keeps phase 1's screen-space detail. Then the world ends for the
    G-buffer (`NormalMaps_EndWorld`): liquids and particles never write it.
 
-Terrain (not checked in a client): a chunk whose shader uses more than three samplers
-gets the zero variant and keeps the screen-space detail. A chunk with fewer layers would
-take its base layer's map over every layer, which may look wrong where other layers are
-painted; if it does, terrain shaders need excluding (or their own patch).
+Terrain: see phase 3 (layered terrain shaders now take every layer's map).
 
 ini (`[Materials]`): NormalMaps, NormalMapFiles, GenerateMaps, MapStrength 1, GenStrength
 1.5, GenPerFrame 4, GenMaxSize 512, MapFadeStart 80, MapFadeEnd 250; Debug 4 shows the
@@ -164,8 +161,59 @@ variant, Reset). All 38 pass, and `build.bat test` passes.
 - Anything black, missing or flickering on models with the box on and fine with it off
   is the shader patch: report the zone and the log counts.
 
+## Phase 3: terrain, point lights, the pack (client-tweaks 1.00111, 2026-12-20)
+
+1. **Every layer gets its map.** The *full* variant is now built per shader by tracking
+   each register's "shadow": every plain `texld rX, vN, sK` (2D sampler K < 8, no
+   modifiers) is a layer read; right before it the patch samples that layer's map at
+   s(8+K) and puts (screen slope x, slope y, gloss, 1) into a shadow temp. `mov` and
+   `lrp` carry the shadows along with the colours (the terrain shaders blend layers
+   with an `lrp` chain on the alpha texture's weights), any other write drops it. The
+   output is the shadow of the last layer blend, else of the s0 read, else of the
+   first read. Temps come from above the shader's own; three constants from the top
+   free ones; shaders with labels or calls get only the zero variant. On the 885
+   ps_3_0 shaders in the game files: 860 patchable, 680 of them layered (terrain
+   Terrain1..4 with 2-4 layers, MapObj composites).
+   At the draw, each layer sampler's texture gets its map (or a flat 1x1 when that
+   layer has none, while at least one layer has one); the map stage copies the layer
+   stage's U/V addressing. Log counts gain "layered" (shaders / draws).
+2. **Point lights and bounce light** (lighting.cpp passes 3 and 4) read the G-buffer at
+   s7 with c53 = (on, Bumps x MapStrength, MapFadeStart, 1/range): `DetailNormal`
+   rebuilds the two screen-axis tangents of the depth-reconstructed surface and tilts
+   its normal by the map slopes (Mikkelsen surface gradient), fading with distance like
+   the materials pass. Bumps now catch torchlight and the bounced light.
+3. **The pack.** `scripts\make_normal_pack.py` makes `<name>_n.blp` for every terrain
+   tileset texture in the stock + Centurion archives (optional HD / Alt World archives
+   excluded): de-lit log luma (minus a periodic blur of 1/8 the size) as height, three
+   scales, gloss from the `_s` texture's alpha where there is one, DXT5 with mips, at
+   most 256 px (the native size of nearly all tilesets). 1779 maps, 114.5 MB:
+   `patch-P.MPQ`, served as `downloads/patches/normal-maps.zip` + `.version` 1.00000,
+   launcher FileMap key `normal-maps` (tc-lplus ada72af100; needs a launcher release).
+   The loader also tries `Foo_n.blp` for `Foo_s.blp` (terrain draws the specular twin).
+   Each map ends with a 24-byte trailer `CNM1`, source w/h, check level w/h, CRC-32 of
+   that level's DXT blocks for the diffuse and its `_s` twin; the loader rejects a map
+   whose texture is bigger than its source or whose CRC differs (HD Textures, Alt
+   World), logs it and generates one on the GPU instead. Rebuild after art changes:
+   `python scripts\make_normal_pack.py` (about 90 s), then upload and bump the version.
+
+Tests: materials_offline_test adds the layered shader (weight 0 / 1 / half moves the
+slope between the two layer maps) and the trailer (match, other CRC, `_s` CRC, bigger
+texture, no trailer); pointlights_offline_test checks a map tilting the lit side of a
+flat floor. All pass, and `build.bat test` passes.
+
+### What to look for in a client (phase 3)
+- Log counts: "layered" shaders and draws above 0 once you stand on terrain.
+- Terrain with the box on: cobblestone, rock and dirt should show bumps that follow the
+  painted layers across blends, not one layer's pattern everywhere. `Debug = 4` shows
+  terrain in red/green now.
+- At night or in a dungeon, torches and lanterns should rake across the bumps.
+- With the Normal Maps pack installed: "maps loaded" rises instead of "generated" on
+  terrain; with HD Textures or Alt World on, `<name>_n.blp was made for another <name>.blp ... generated instead` lines (20 at most)
+  for the replaced textures are expected.
+- Black or striped terrain chunks with the box on are the layered patch: report the
+  zone and the counts.
+
 ### Left for later
-- Terrain: its four-layer shaders need a patch that samples the layer maps itself.
-- Real `_n.blp` art: the loader is in; a pack (`patch-enUS-N`, an optional launcher
-  pack) and a batch generator are art work outside the DLL.
-- Point lights and the bounce light could read the same G-buffer normals.
+- Real artist-made maps would beat the generated pack; the trailer lets them replace
+  any file one by one.
+- Models and WMOs in the pack (only tilesets now; the GPU makes the rest).

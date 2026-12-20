@@ -9,7 +9,8 @@ Audited 2026-12-20 against clientedits `44204a6` (client-tweaks 1.00094, patch-e
 - **The sky is not in the build yet.** Its session was interrupted before
   committing. Per-pixel material lighting phase 1 is LIVE (client-tweaks 1.00105,
   A 1.00424); phase 2 (texture normal maps + G-buffer) is LIVE in client-tweaks
-  1.00109, A 1.00426 (MATERIAL_LIGHTING_RE.md).
+  1.00109, A 1.00426; phase 3 (terrain layers, point lights, normal-map pack)
+  is LIVE in 1.00111 (MATERIAL_LIGHTING_RE.md).
 - **The Forever feature list comes from fan guides and an addon page**, not Blizzard
   (no Forever client is installed here). The guides disagree on names and levels.
 
@@ -28,7 +29,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Ambient occlusion | SSAO levels | Half-res hemisphere SSAO, on/off | LIVE |
 | Ray-traced shadows | Removed from Forever (1 Oct) | none | no gap |
 | Point lights | Part of the lighting model | Per pixel, from the game's M2/WMO lights, max 32, no shadows | LIVE |
-| Material shading, normal maps | PBR named only for water | Screen-space surface detail (bumps from height-from-luma) + Blinn-Phong/Fresnel sheen; texture normal maps (`_n.blp` or generated) through a G-buffer on models and buildings (docs/MATERIAL_LIGHTING_RE.md) | LIVE (phase 2; terrain still screen-space) |
+| Material shading, normal maps | PBR named only for water | Screen-space surface detail (bumps from height-from-luma) + Blinn-Phong/Fresnel sheen; texture normal maps (`_n.blp` or generated) through a G-buffer on models, buildings and every terrain layer, also read by point lights and bounce light; optional prebuilt pack (docs/MATERIAL_LIGHTING_RE.md) | LIVE (phase 3) |
 | Water | New shader: movement, look, reflection ("PBR Liquid Detail") | Refraction, depth colour, SSR, foam, glint | LIVE (above water) |
 | Underwater view, wakes, ripples | Part of the water look (not confirmed) | Underwater view (surface from below, caustics, depth haze), ripples and wakes from units | LIVE |
 | Magma and slime | New liquid shading (not confirmed) | Stock look + soft edge and glint | LIVE, minimal |
@@ -75,7 +76,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 1. Test what is published in a real client.
 2. Ground clutter and LOD distance (S).
 3. Shadow range and softness (M), then volumetric fog and god rays (M).
-4. Resume the sky; material lighting phase 2 is LIVE (terrain normal maps and a `_n.blp` art pack left).
+4. Resume the sky; material lighting phase 3 is LIVE (terrain maps, pack; the launcher release for the pack left).
 5. Underwater, weather, outlines, then bounce light and render scale.
 
 Parallel work must not share a file: GI and shadows belong to one session
