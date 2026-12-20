@@ -3,7 +3,8 @@
 -- its own, listed right below Effects, with subpages:
 --
 --   Centurion Graphics   the master switch, view distance, grass and detail
---     Lighting           ambient occlusion, sun and contact shadows, bounced and point lights (src/lighting.cpp)
+--     Lighting           ambient occlusion, sun and contact shadows, bounced and point lights (src/lighting.cpp),
+--                        sun shafts (src/atmosphere.cpp)
 --     Image              edges, render scale, the look of the frame (src/postfx.cpp)
 --     World              water, fog, weather (CenturionWorld.lua, loaded after this file)
 --     Sky                sky, clouds, distance haze (CenturionSky.lua, loaded after World)
@@ -185,9 +186,9 @@ guide:SetPoint("RIGHT", main, "RIGHT", -24, 0);
 guide:SetJustifyH("LEFT");
 guide:SetJustifyV("TOP");
 guide:SetHeight(78);
-guide:SetText("|cffffd100Lighting|r  sun and contact shadows, ambient occlusion, bounced and point lights\n"..
+guide:SetText("|cffffd100Lighting|r  sun and contact shadows, sun shafts, ambient occlusion, bounced and point lights\n"..
 	"|cffffd100Image|r  anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom\n"..
-	"|cffffd100World|r  realistic water, height fog, sun shafts, soft particles, rain and snow\n"..
+	"|cffffd100World|r  realistic water, height fog, ground mist, soft particles, rain and snow\n"..
 	"|cffffd100Sky|r  a glowing sky in each zone's colors, clouds, distance haze");
 
 -- View distance: this slider IS the game's farclip (the same setting as
@@ -330,7 +331,8 @@ local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "3.00", centurionGI = "1", centurionMaterials = "1",
 	  centurionPointLights = "1", centurionPointLightStrength = "0.90",
-	  centurionMaterialBumps = "0.15", centurionMaterialShine = "2.00", centurionLightsStay = "1" });
+	  centurionMaterialBumps = "0.15", centurionMaterialShine = "2.00", centurionLightsStay = "1",
+	  centurionVolumetrics = "1", centurionVolumetricStrength = "1.00" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -338,8 +340,9 @@ local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion"
 local sun = lighting:Check("SunShadows", "centurionSunShadows", "Sun shadows",
 	"Sharp shadows from the sun and moon, cast by everything nearby, in place of the game's own.\n\n"..
 	"Off gives the game's own shadows back.", ao, 0, -2);
-lighting:Check("ContactShadows", "centurionContactShadows", "Contact shadows",
+local contact = lighting:Check("ContactShadows", "centurionContactShadows", "Contact shadows",
 	"Fine shadows from small details the sun shadows are too coarse for.", sun, 0, -2);
+local shadowLast, shadowLastIsSlider = contact, false;   -- the left column's last control
 -- Sun shadow quality (lighting.cpp): 1 Low, 2 High, 3 Ultra. Only on a DLL that
 -- registers it.
 if ( Get("centurionShadowQuality") ) then
@@ -354,6 +357,26 @@ if ( Get("centurionShadowQuality") ) then
 	quality:HookScript("OnValueChanged", function(self, value)
 		_G[self:GetName().."Text"]:SetText("Sun shadow quality: "..(QUALITY[math.floor(value + 0.5)] or "High"));
 	end);
+	shadowLast, shadowLastIsSlider = quality, true;
+end
+
+-- Left column, under the shadows: sun shafts and the glow round lights
+-- (atmosphere.cpp), on a DLL that has them. The beams are cut by the sun shadow
+-- map and the glow comes from the point lights, so they sit with those; they
+-- were on the World page (Air) until 2026-12-20.
+if ( Get("centurionVolumetrics") ) then
+	local shaftsHeader = lighting:Header("Light in the air", shadows, 0, 0);
+	shaftsHeader:ClearAllPoints();
+	if ( shadowLastIsSlider ) then
+		shaftsHeader:SetPoint("TOPLEFT", shadowLast, "BOTTOMLEFT", -2, -26);
+	else
+		shaftsHeader:SetPoint("TOPLEFT", shadowLast, "BOTTOMLEFT", 2, -14);
+	end
+	local shafts = lighting:Check("Volumetrics", "centurionVolumetrics", "Sun shafts and glow",
+		"Beams of sunlight through trees and past towers and ridges, and torches and spells glowing "..
+		"in the air around them.\n\nThe beams need Sun shadows, the glow needs Point lights.", shaftsHeader, -2, -6);
+	lighting:Slider("VolumetricStrength", "centurionVolumetricStrength", "Shaft strength",
+		"How bright the beams of sunlight and the glow around lights are.", 0, 2, 0.05, shafts, 4, -18);
 end
 
 -- Right column: bounce light and point lights (lighting.cpp), on a DLL that has

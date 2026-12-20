@@ -1,7 +1,7 @@
 -- CenturionWorld.lua: Video Options > Centurion Graphics > World, the subpage of
 -- Centurion graphics for what the client-tweaks DLL adds to the world itself:
--- water (src/water.cpp), height fog, ground mist, sun shafts, soft particles
--- and weather (src/atmosphere.cpp). Point lights moved to the Lighting page on 2026-12-20. The first page
+-- water (src/water.cpp), height fog, ground mist, soft particles and weather
+-- (src/atmosphere.cpp). Point lights and sun shafts moved to the Lighting page on 2026-12-20. The first page
 -- (CenturionGraphics.lua) keeps the master switch and the Lighting and Image pages.
 --
 -- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
@@ -30,7 +30,6 @@ local HAS_WATER = Get("centurionWater") ~= nil;
 local HAS_UNDERWATER = HAS_WATER and Get("centurionUnderwater") ~= nil;
 local HAS_WEATHER = Get("centurionWeather") ~= nil;
 local HAS_AIR = Get("centurionHeightFog") ~= nil;
-local HAS_VOLUMETRICS = HAS_AIR and Get("centurionVolumetrics") ~= nil;
 local HAS_MIST = HAS_AIR and Get("centurionGroundMist") ~= nil;
 
 if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
@@ -129,17 +128,9 @@ if ( HAS_AIR ) then
 		owners[mistStrength] = mist;
 		above = mistStrength;
 	end
-	local soft = Check("SoftParticles", "centurionSoftParticles", "Soft particles",
+	Check("SoftParticles", "centurionSoftParticles", "Soft particles",
 		"Spell effects, fire and smoke fade out where they meet the ground and walls instead of "..
 		"ending in a hard line.", above, above == fog and 0 or -4, above == fog and -2 or -18);
-	if ( HAS_VOLUMETRICS ) then
-		local shafts = Check("Volumetrics", "centurionVolumetrics", "Sun shafts and glow",
-			"Beams of sunlight through trees and past towers and ridges, and torches and spells glowing "..
-			"in the air around them.\n\nThe beams need Sun shadows, the glow needs Point lights (both on the Lighting page).", soft, 0, -2);
-		local strength = Slider("VolumetricStrength", "centurionVolumetricStrength", "Shaft strength",
-			"How bright the beams of sunlight and the glow around lights are.", 0, 2, 0.05, shafts, 4, -18);
-		owners[strength] = shafts;
-	end
 end
 
 -- Right column: water (src/water.cpp)
@@ -228,10 +219,6 @@ end
 if ( HAS_MIST ) then
 	DEFAULTS.centurionGroundMist = "1";
 	DEFAULTS.centurionGroundMistStrength = "1.00";
-end
-if ( HAS_VOLUMETRICS ) then
-	DEFAULTS.centurionVolumetrics = "1";
-	DEFAULTS.centurionVolumetricStrength = "1.00";
 end
 
 if ( HAS_WEATHER ) then
