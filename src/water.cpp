@@ -112,6 +112,12 @@ static const DWORD kGx_ViewDepth     = 64;
 static const DWORD kLight_Dir        = 0x7C;
 static const DWORD kAmbientColorAt   = 0x00D38BD4;
 static const DWORD kDirectColorAt    = 0x00D38BD8;
+// LightIntBand 14..17: ocean shallow / deep, river shallow / deep (D3DCOLOR).
+// The liquid material reads them as [0xD38B00 + 0x10C + i*4] / [+0x110 + i*4]
+// (0x8A2C9E, 0x8A2B05) and blends them by depth into its colour table.
+static const DWORD kLiquidColorsAt   = 0x00D38C0C;
+static const DWORD kFogStartAt       = 0x00D38B90;
+static const DWORD kFogEndAt         = 0x00D38B94;
 #define kWorldFramePtr 0x00B7436C
 static const DWORD kWf_FarClip       = 0xB14;
 static const DWORD kCVarLookup       = 0x00767460;
@@ -187,6 +193,9 @@ struct Frame {
     float depthA, depthB, farLimit;
     float sunV[3], sunW;              // toward the sun (view), glint strength
     float sunCol[3], amb[3], murk[3];
+    float liquid[4][3];               // ocean shallow, ocean deep, river shallow, river deep
+    bool  liquidOk;                   // the zone's water colours were read (else the client's frame is used)
+    float fogStart, fogEnd;           // the world's fog (yards); 1e9 = none
     D3DVIEWPORT9 vp;
 };
 static Frame g_fr;
@@ -611,6 +620,19 @@ static bool ReadFrame(Frame& f)
     Colour(kDirectColorAt, f.sunCol);
     Colour(kAmbientColorAt, f.amb);
     Colour(kFogColorAt, f.murk);
+    f.liquidOk = false;
+    if (Readable((const void*)kLiquidColorsAt, 16)) {
+        const DWORD* lc = (const DWORD*)kLiquidColorsAt;
+        f.liquidOk = ((lc[0] | lc[1] | lc[2] | lc[3]) & 0xFFFFFF) != 0;
+        for (int i = 0; i < 4; ++i) Colour(kLiquidColorsAt + i * 4, f.liquid[i]);
+    }
+    f.fogStart = f.fogEnd = 1e9f;
+    if (Readable((const void*)kFogStartAt, 8)) {
+        float fs = *(const float*)kFogStartAt, fe = *(const float*)kFogEndAt;
+        if (_finite(fs) && _finite(fe) && fe > 1.0f && fe > fs) {
+            f.fogStart = fs > 0.0f ? fs : 0.0f; f.fogEnd = fe;
+        }
+    }
     float range[2];
     memcpy(range, gx + kGx_DepthRange, sizeof(range));
     f.vp.MinZ = 0; f.vp.MaxZ = 1;
@@ -1027,8 +1049,14 @@ static void Composite(IDirect3DDevice9* dev)
     float rip[kRipples][4] = {};
     int ripples = g_wakes && !g_underMode ? RippleConstants(rip, &f.v2w[12], GetTickCount()) : 0;
     u[0][0] = f.murk[0]; u[0][1] = f.murk[1]; u[0][2] = f.murk[2]; u[0][3] = g_caustics;
-    u[1][0] = (float)ripples; u[1][1] = g_underFog;
+    u[1][0] = (float)ripples; u[1][1] = g_underFog; u[1][2] = f.fogStart; u[1][3] = f.fogEnd;
     dev->SetPixelShaderConstantF(14, &u[0][0], 2);
+    float liq[4][4] = {};
+    for (int i = 0; i < 4; ++i) {
+        liq[i][0] = f.liquid[i][0]; liq[i][1] = f.liquid[i][1]; liq[i][2] = f.liquid[i][2];
+    }
+    liq[0][3] = f.liquidOk ? 1.0f : 0.0f;
+    dev->SetPixelShaderConstantF(16, &liq[0][0], 4);
     if (ripples) dev->SetPixelShaderConstantF(20, &rip[0][0], ripples);
     Sampler(dev, 0, g_sceneTex, true);
     Sampler(dev, 1, g_stockTex, false);
@@ -1043,6 +1071,11 @@ static void Composite(IDirect3DDevice9* dev)
         Log("first water frame: %ux%u, viewport %lu,%lu %lux%lu z %.3f..%.3f, depth A %.6f B %.6f, far %.0f; "
             "liquid draws lake %d ocean %d magma %d", g_w, g_h, f.vp.X, f.vp.Y, f.vp.Width, f.vp.Height, f.vp.MinZ,
             f.vp.MaxZ, f.depthA, f.depthB, f.farLimit, g_liquidDraws[0], g_liquidDraws[1], g_liquidDraws[2]);
+        Log("water colours %s: ocean %.2f %.2f %.2f -> %.2f %.2f %.2f, river %.2f %.2f %.2f -> %.2f %.2f %.2f; "
+            "fog %.0f..%.0f yd", f.liquidOk ? "read" : "missing (the client's own colour used)",
+            f.liquid[0][0], f.liquid[0][1], f.liquid[0][2], f.liquid[1][0], f.liquid[1][1], f.liquid[1][2],
+            f.liquid[2][0], f.liquid[2][1], f.liquid[2][2], f.liquid[3][0], f.liquid[3][1], f.liquid[3][2],
+            f.fogStart, f.fogEnd);
     }
     if (g_underMode && !g_saidUnder) {
         g_saidUnder = true;

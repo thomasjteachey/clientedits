@@ -100,7 +100,14 @@ surface is and of which class, without reading the game's shaders at all.
 and of the floor (R32F), ray thickness and vertical depth; two drifting layers
 of a generated tiling slope texture for the waves; refraction of the floor
 (only where what is sampled lies below the surface); absorption from clear to
-the client's liquid colour (ocean 0.09/yd, lake 0.2/yd); screen-space
+the zone's water colour (ocean 0.09/yd, lake 0.2/yd): LightIntBand 14..17 at
+0xD38C0C (ocean shallow / deep, river shallow / deep), the colours the liquid
+material itself reads (`[0xD38B00 + 0x10C + i*4]`, 0x8A2C9E), not the client's
+frame, whose own texture and sun / moon highlight made a second kind of water
+wherever the floor drops away (2026-12-20; the frame stands in when the colours
+are unreadable); the world's fog (0xD38B90 start, 0xD38B94 end, colour
+0xD38B8C) over the result, since the far-clip fade below never ran (the far
+clip read gives nothing: logged `far 100000`); screen-space
 reflection (22 growing steps through the floor depth, the sky colour from sky
 pixels along the top of the view when it leaves the screen) weighted by
 Schlick Fresnel; the sun's glint; foam on vertical depth under 0.7 yd (1.1 yd

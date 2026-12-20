@@ -83,6 +83,7 @@ static Vtx Project(float wx, float wy, float wz, DWORD col)
     return o;
 }
 
+static bool g_testLiquid = false, g_testFog = false;
 static bool TestReadFrame(Frame& f)
 {
     memcpy(f.view, g_view, 64);
@@ -101,6 +102,12 @@ static bool TestReadFrame(Frame& f)
     f.sunCol[0] = 1.0f; f.sunCol[1] = 0.95f; f.sunCol[2] = 0.85f;
     f.amb[0] = 0.35f; f.amb[1] = 0.4f; f.amb[2] = 0.5f;
     f.murk[0] = 0.05f; f.murk[1] = 0.22f; f.murk[2] = 0.30f;
+    // the zone's water colours (off: as when they cannot be read) and the fog
+    static const float kLiq[4][3] = { { 0.2f, 0.5f, 0.6f }, { 0.05f, 0.2f, 0.4f },     // ocean
+                                      { 0.45f, 0.2f, 0.3f }, { 0.35f, 0.08f, 0.22f } }; // river: purple, unlike the lake
+    memcpy(f.liquid, kLiq, sizeof(kLiq));
+    f.liquidOk = g_testLiquid;
+    f.fogStart = g_testFog ? 2.0f : 1e9f; f.fogEnd = g_testFog ? 10.0f : 1e9f;
     return true;
 }
 
@@ -339,6 +346,36 @@ int main()
     }
     blue /= W - 80;
     Check("deep: the client's blue stays dominant", blue > 0.05, blue);
+
+    printf("zone water colours + fog\n");
+    {
+        g_testLiquid = true;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, tmp);
+        SaveBmp("lake_zonecolour", tmp);
+        // distance to the river's deep colour (0.35, 0.08, 0.22), with and without the zone's colours
+        double dOwn = 0, dStock = 0, shOwn = 0;
+        for (UINT x = 40; x < W - 40; ++x) {
+            DWORD a = tmp[farRow * W + x], b = out[farRow * W + x];
+            dOwn += fabs(Ch(a, 0) - 0.35) + fabs(Ch(a, 1) - 0.08) + fabs(Ch(a, 2) - 0.22);
+            dStock += fabs(Ch(b, 0) - 0.35) + fabs(Ch(b, 1) - 0.08) + fabs(Ch(b, 2) - 0.22);
+            shOwn += Dist(tmp[nearRow * W + x], out[nearRow * W + x]);
+        }
+        dOwn /= W - 80; dStock /= W - 80; shOwn /= W - 80;
+        Check("deep: toward the zone's deep colour, not the client's frame (distance ratio)", dOwn < dStock * 0.8,
+              dOwn / (dStock > 0 ? dStock : 1));
+        Check("shallow: still mostly the floor (mean diff to before <= 0.15)", shOwn <= 0.15, shOwn);
+        g_testFog = true;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, tmp);
+        double fogd = 0;
+        for (UINT x = 40; x < W - 40; ++x) {
+            DWORD c = tmp[farRow * W + x];
+            fogd = fmax(fogd, fabs(Ch(c, 0) - 0.05) + fabs(Ch(c, 1) - 0.22) + fabs(Ch(c, 2) - 0.30));
+        }
+        Check("fog: water past the fog end is the fog colour (max diff)", fogd < 0.05, fogd);
+        g_testLiquid = false; g_testFog = false;
+    }
 
     printf("depth + state\n");
     DWORD rs[6]; const D3DRENDERSTATETYPE kRs[6] = { D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE,

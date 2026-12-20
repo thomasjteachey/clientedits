@@ -32,7 +32,9 @@ float4 cSunCol   : register(c11);  // direct light colour, time in seconds
 float4 cOpt      : register(c12);  // reflections 0/1, wave strength, fade start, fade end (yards)
 float4 cAmb      : register(c13);  // ambient light colour, debug view (0 off, 1 mask, 2 thickness)
 float4 cMurk     : register(c14);  // PS_Under: the water's colour (the game's fog colour under water), caustics 0..2
-float4 cCount    : register(c15);  // live ripples (x), PS_Under's absorption per yard (y)
+float4 cCount    : register(c15);  // live ripples (x), PS_Under's absorption per yard (y), world fog start, end (zw, yards)
+float4 cLiquid[4] : register(c16); // the zone's water colours: ocean shallow, deep, river shallow, deep;
+                                   // cLiquid[0].w = 1 when read (0: the client's own colour stands in)
 // ripples: xyz = where it was made, relative to the camera (z = the water's
 // surface there); w = floor(strength * 100) * 4 + age in seconds
 float4 cRipple[32] : register(c20);
@@ -208,13 +210,22 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     rp = (zr > pW.z || IsSky(Opaque(rp))) ? rp : px;
     float3 refr = Scene(rp);
 
-    // depth colour: clear in the shallows, the liquid's own colour (the
-    // client's, as it drew it) in the deep
-    float l = Luma(stock);
-    float3 tint = lerp(float3(1, 1, 1), stock / max(l, 0.04), 0.45);
+    // depth colour: clear in the shallows, the zone's water colour in the deep
+    // (its shallow colour turning to its deep one). Not the client's frame:
+    // that carries its own texture and sun / moon highlight, a second kind of
+    // water wherever the floor drops away. Without the colours, the frame.
     float absorb = ocean > 0.5 ? 0.09 : 0.2;
     float deep = 1 - exp(-thick * absorb);
-    float3 body = magma > 0.5 ? stock : lerp(refr * tint, stock, saturate(deep * 1.08));
+    float own = cLiquid[0].w;
+    float3 shallowC = ocean > 0.5 ? cLiquid[0].rgb : cLiquid[2].rgb;
+    float3 deepC    = ocean > 0.5 ? cLiquid[1].rgb : cLiquid[3].rgb;
+    float3 waterC = lerp(shallowC, deepC, deep);
+    // the waves shade it a little, so the deep is not one flat colour
+    waterC *= saturate(1.0 + dot(n - upV, cSun.xyz) * (0.6 + 0.6 * cSun.w));
+    float3 base = own > 0.5 ? waterC : stock;
+    float3 hue = own > 0.5 ? shallowC : stock;
+    float3 tint = lerp(float3(1, 1, 1), hue / max(Luma(hue), 0.04), 0.45);
+    float3 body = magma > 0.5 ? stock : lerp(refr * tint, base, saturate(deep * 1.08));
 
     // reflection: march the reflected ray through the depth buffer; off the
     // screen or unfound, the sky
@@ -270,6 +281,10 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     // a soft edge where the surface meets the shore
     float edge = saturate(vert / (magma > 0.5 ? 0.12 : 0.2));
     col = lerp(under, col, edge);
+
+    // the world's fog over our own colours (the client's frame has it already)
+    float fogK = saturate((length(pW) - cCount.z) / max(cCount.w - cCount.z, 1.0));
+    col = lerp(col, cMurk.rgb, fogK * own * (1 - magma));
 
     // far water goes back to the client's own (its fog is in it)
     col = lerp(col, stock, smoothstep(cOpt.z, cOpt.w, dist));
