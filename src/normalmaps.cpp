@@ -1,7 +1,7 @@
 // normalmaps.cpp - texture normal maps for the 3.3.5a world (material lighting,
-// phase 2; phase 1 is materials.cpp's screen-space detail). [Materials]
-// NormalMaps; the "Texture normal maps" box on Video Options > Centurion
-// Graphics > Lighting > Surfaces.
+// phase 2; phase 1 is materials.cpp's screen-space detail). Always on while
+// Surface detail is (Video Options > Centurion Graphics > Lighting >
+// Surfaces); it had its own box and [Materials] NormalMaps until 2026-12-20.
 //
 // WHAT IT DOES
 //   1. Names. When the D3D backend creates the Direct3D texture of a CGxTex

@@ -328,7 +328,7 @@ local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel",
 	"Shadows, occlusion and surface detail from the sun, the moon and everything nearby.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
 	  centurionShadowQuality = "2.00", centurionGI = "1", centurionMaterials = "1",
-	  centurionMaterialBumps = "1.00", centurionMaterialShine = "1.00", centurionNormalMaps = "1" });
+	  centurionMaterialBumps = "1.00", centurionMaterialShine = "1.00" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -383,22 +383,8 @@ if ( Get("centurionMaterials") ) then
 		"How deep the grooves and raised edges of surfaces look.", 0, 2, 0.05, detail, 4, -18);
 	lighting:Slider("MaterialShine", "centurionMaterialShine", "Shine",
 		"How strongly smooth surfaces shine where the sun catches them.", 0, 2, 0.05, detail, 4, -62);
-	-- Texture normal maps (normalmaps.cpp), on a DLL that has them; part of Surface detail.
-	if ( Get("centurionNormalMaps") ) then
-		local maps = lighting:Check("NormalMaps", "centurionNormalMaps", "Texture normal maps",
-			"Models and buildings get their bumps from their own textures, so a groove stays a groove "..
-			"from every side and at any distance up to 250 yards.\n\n"..
-			"Uses a texture's normal map where the game files have one, and makes one from the texture "..
-			"otherwise.\n\n"..
-			"Needs Surface detail. Costs some frame rate and video memory.", detail, 0, -104);
-		lighting.extraRefresh = function(self)
-			if ( Get(MASTER) == "1" and detail:GetChecked() ) then
-				BlizzardOptionsPanel_CheckButton_Enable(maps, true);
-			else
-				BlizzardOptionsPanel_CheckButton_Disable(maps);
-			end
-		end;
-	end
+	-- Texture normal maps (normalmaps.cpp) are part of Surface detail, with no
+	-- box of their own since 2026-12-20 (always on).
 end
 
 -- ---------------------------------------------------------------------- Image

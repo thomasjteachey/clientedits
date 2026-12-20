@@ -112,7 +112,7 @@ static float g_fadeStart  = 40.0f;     // detail and sheen full up to here (yard
 static float g_fadeEnd    = 120.0f;    // ...and gone from here
 static int   g_debug      = 0;         // 1 bumped normal, 2 sheen only, 3 roughness, 4 G-buffer
 // phase 2: texture normal maps (normalmaps.cpp)
-static int   g_maps       = 1;         // [Materials] NormalMaps (centurionNormalMaps)
+static const int g_maps   = 1;         // always on with Surface detail (owner, 2026-12-20): no box, no ini key
 static int   g_mapFiles   = 1;         // [Materials] NormalMapFiles: read <texture>_n.blp from the MPQs
 static int   g_mapGen     = 1;         // [Materials] GenerateMaps: else make one from the diffuse
 static float g_mapStrength = 1.0f;     // [Materials] MapStrength, times Bumps
@@ -249,7 +249,6 @@ static void ReadSettings()
     g_fadeEnd    = IniFloat("FadeEnd", 120.0f, 1.0f, 3000.0f);
     if (g_fadeEnd < g_fadeStart + 1.0f) g_fadeEnd = g_fadeStart + 1.0f;
     g_debug      = GetPrivateProfileIntA("Materials", "Debug", 0, g_ini);
-    g_maps        = GetPrivateProfileIntA("Materials", "NormalMaps", 1, g_ini) != 0;
     g_mapFiles    = GetPrivateProfileIntA("Materials", "NormalMapFiles", 1, g_ini) != 0;
     g_mapGen      = GetPrivateProfileIntA("Materials", "GenerateMaps", 1, g_ini) != 0;
     g_mapStrength = IniFloat("MapStrength", 1.0f, 0.0f, 8.0f);

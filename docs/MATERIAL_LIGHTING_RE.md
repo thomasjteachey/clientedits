@@ -93,8 +93,8 @@ game's own shaders and caches patched copies per original. Phase 2 reuses both.
 ## Phase 2: what shipped
 
 `src/normalmaps.cpp` (with `PS_GenNormal` in materials_shaders.hlsl). It runs only while
-the materials pass runs, and the "Texture normal maps" box under Surface detail
-(`centurionNormalMaps`, `[Materials] NormalMaps`) switches it.
+the materials pass runs. It had its own box under Surface detail (`centurionNormalMaps`,
+`[Materials] NormalMaps`) until 2026-12-20; now it is always on with Surface detail.
 
 1. **Names.** The 7 call sites of the texture create (0x6A2C00) go through a hook that
    calls the original, then copies the owner CTexture's path (`[CGxTex+0x30]+0x6C`,
