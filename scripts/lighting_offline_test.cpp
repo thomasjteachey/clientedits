@@ -33,8 +33,6 @@
 bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }
 void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
-bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }   // atmosphere.cpp: soft particles
-void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
 #include <d3dcommon.h>     // ID3DBlob, for compiling the test's geometry shaders
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
