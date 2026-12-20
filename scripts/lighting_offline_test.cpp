@@ -241,6 +241,39 @@ int main(int argc, char** argv)
         g_sp[cur][0].w[1] = -20.0f;                          // behind the camera
         Check("spell light: behind the camera is left out", SpPrepare(fi, use, 0, 4) == 0, 0.0f);
         g_spN[cur] = 0; g_spOk = spOk;
+
+        // a full list (an arena of torches 230 yd off): a near torch still gets in,
+        // in place of the farthest, whatever order the game draws them in
+        {
+            int keepCur = g_spCur;
+            g_spCur = 0;
+            g_spN[0] = 0;
+            const float cam[3] = { 0, 0, 0 };
+            for (int i = 0; i < kSpCap; ++i) {
+                SpLight distant = {};
+                distant.w[0] = 230.0f + 3.0f * i; distant.w[1] = 0; distant.w[2] = 0;
+                distant.col[0] = 0.4f; distant.r = 9.0f;
+                SpAdd(distant, cam);
+            }
+            SpLight nearL = {};
+            nearL.w[0] = 6.0f; nearL.w[1] = 2.0f; nearL.w[2] = 1.0f; nearL.col[0] = 0.4f; nearL.r = 9.0f;
+            SpAdd(nearL, cam);
+            bool nearIn = false, farthestOut = true;
+            for (int j = 0; j < g_spN[0]; ++j) {
+                if (g_sp[0][j].w[0] == 6.0f) nearIn = true;
+                if (g_sp[0][j].w[0] == 230.0f + 3.0f * (kSpCap - 1)) farthestOut = false;
+            }
+            Check("spell light: a full list takes a near torch in", g_spN[0] == kSpCap && nearIn, (float)g_spN[0]);
+            Check("spell light: ... in place of the farthest", farthestOut, farthestOut ? 1.0f : 0.0f);
+            SpLight farther = nearL;
+            farther.w[0] = 900.0f;
+            SpAdd(farther, cam);
+            bool fartherIn = false;
+            for (int j = 0; j < g_spN[0]; ++j) if (g_sp[0][j].w[0] == 900.0f) fartherIn = true;
+            Check("spell light: a full list turns away one farther than all", !fartherIn, fartherIn ? 1.0f : 0.0f);
+            g_spN[0] = 0;
+            g_spCur = keepCur;
+        }
     }
 
     HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");

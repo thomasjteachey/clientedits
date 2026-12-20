@@ -1567,8 +1567,12 @@ static bool SpLightFrom(const BYTE* v, DWORD stride, DWORD colOff, int count, fl
     return true;
 }
 
-// One light into this frame's list.
-static void SpAdd(const SpLight& L)
+// One light into this frame's list. Full (a city or an arena: dozens of torch
+// flames), the farthest from the camera gives way: first come was the game's
+// draw order, which changes as the camera turns, so a vendor's torch near the
+// player made the list on some frames and not on others (flickering, owner
+// 12-20, Gurubashi Arena: 48 of 48 taken by torches 230 yd off).
+static void SpAdd(const SpLight& L, const float* cam)
 {
     // emitters of one effect sit together: merge them
     int cur = g_spCur;
@@ -1583,7 +1587,21 @@ static void SpAdd(const SpLight& L)
             return;
         }
     }
-    if (g_spN[cur] >= kSpCap) return;
+    if (g_spN[cur] >= kSpCap) {
+        int drop = -1;
+        float farD = -1.0f;
+        for (int j = 0; j < g_spN[cur]; ++j) {
+            const SpLight& h = g_sp[cur][j];
+            float dx = h.w[0] - cam[0], dy = h.w[1] - cam[1], dz = h.w[2] - cam[2];
+            float d = dx * dx + dy * dy + dz * dz;
+            if (d > farD) { farD = d; drop = j; }
+        }
+        float dx = L.w[0] - cam[0], dy = L.w[1] - cam[1], dz = L.w[2] - cam[2];
+        if (drop < 0 || !(dx * dx + dy * dy + dz * dz < farD)) return;
+        g_sp[cur][drop] = L;
+        ++g_spLit;
+        return;
+    }
     g_sp[cur][g_spN[cur]++] = L;
     ++g_spLit;
 }
@@ -1601,6 +1619,8 @@ static void SpCollect()
         return;
     }
     const float off[3] = { 0, 0, 0 };      // the samples are the world's already
+    float cam[3] = { 0, 0, 0 };
+    if (Finite(kCameraPos, 3)) memcpy(cam, kCameraPos, 12);
     for (int i = 0; i < g_spFillN; ++i) {
         const SpFill& f = g_spFill[i];
         SpLight L;
@@ -1615,13 +1635,11 @@ static void SpCollect()
         for (int k = 0; k < 3; ++k) L.col[k] *= before / after;
         if (g_spSaid < 8) {
             ++g_spSaid;
-            float cam[3] = { 0, 0, 0 };
-            if (Finite(kCameraPos, 3)) memcpy(cam, kCameraPos, 12);
             float dx = L.w[0] - cam[0], dy = L.w[1] - cam[1], dz = L.w[2] - cam[2];
             Log("spell light: %d particles, %.1f yd from the camera, colour %.2f %.2f %.2f, reach %.1f yd",
                 f.particles, sqrtf(dx * dx + dy * dy + dz * dz), L.col[0], L.col[1], L.col[2], L.r);
         }
-        SpAdd(L);
+        SpAdd(L, cam);
     }
 }
 
