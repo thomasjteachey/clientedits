@@ -1,6 +1,6 @@
 // lighting.cpp - screen-space ambient occlusion, a sun shadow map (in place of
 // the client's own) and contact shadows for the 3.3.5a world (the modern-lighting
-// work). [Lighting]; the Video > Effects "Centurion graphics" box, OFF by default.
+// work). [Lighting]; the Video > Effects "Centurion graphics" box, ON by default since 2026-12-20.
 //
 // WHAT IT DOES
 //   Once a frame, after the solid world is drawn and before water, particles and
@@ -450,14 +450,14 @@ static void ReadSettings()
     g_optAO         = IniInt  ("AmbientOcclusion", 1,    0, 1);
     g_optSun        = IniInt  ("SunShadows",      1,     0, 1);
     g_optContact    = IniInt  ("ContactShadows",  1,     0, 1);
-    g_plOn          = IniInt  ("PointLights",     1,     0, 1);
-    g_plStrength    = IniFloat("PointLightStrength", 1.0f, 0.0f, 2.0f);
+    g_plOn          = IniInt  ("PointLights",     0,     0, 1);
+    g_plStrength    = IniFloat("PointLightStrength", 2.0f, 0.0f, 2.0f);
     g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
     g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
     g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);
     g_spOn          = IniInt  ("SpellLights",     0,     0, 1);
     g_spStrength    = IniFloat("SpellLightStrength", 1.0f, 0.0f, 3.0f);
-    g_giOn          = IniInt  ("GI",              1,     0, 1);
+    g_giOn          = IniInt  ("GI",              0,     0, 1);
     g_giStrength    = IniFloat("GIStrength",      1.0f,  0.0f, 4.0f);
     g_giRadius      = IniFloat("GIRadius",        5.0f,  0.5f, 30.0f);
     g_giSamples     = IniInt  ("GISamples",       16,    4, 32);
@@ -490,7 +490,7 @@ void Lighting_LoadSettings(const char* dir)
 {
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
-    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 1, g_ini);
     g_hooks   = GetPrivateProfileIntA("Lighting", "Hooks", 1, g_ini);
     g_active  = g_enabled != 0;
     ReadSettings();

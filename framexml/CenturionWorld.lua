@@ -214,8 +214,8 @@ end
 
 local DEFAULTS = {};
 if ( HAS_LIGHTS ) then
-	DEFAULTS.centurionPointLights = "1";
-	DEFAULTS.centurionPointLightStrength = "1.00";
+	DEFAULTS.centurionPointLights = "0";
+	DEFAULTS.centurionPointLightStrength = "2.00";
 end
 if ( HAS_WATER ) then
 	DEFAULTS.centurionWater = "1";
@@ -230,8 +230,8 @@ if ( HAS_AIR ) then
 	DEFAULTS.centurionSoftParticles = "1";
 end
 if ( HAS_VOLUMETRICS ) then
-	DEFAULTS.centurionVolumetrics = "1";
-	DEFAULTS.centurionVolumetricStrength = "1.00";
+	DEFAULTS.centurionVolumetrics = "0";
+	DEFAULTS.centurionVolumetricStrength = "2.00";
 end
 
 if ( HAS_WEATHER ) then

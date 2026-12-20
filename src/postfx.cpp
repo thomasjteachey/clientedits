@@ -273,14 +273,14 @@ static void ReadSettings()
 {
     g_aa            = GetPrivateProfileIntA("PostFX", "AntiAlias", 1, g_ini) != 0;
     g_sharpen       = GetPrivateProfileIntA("PostFX", "Sharpen", 1, g_ini) != 0;
-    g_sharpenAmount = IniFloat("SharpenAmount", 0.6f, 0.0f, 2.0f);
+    g_sharpenAmount = IniFloat("SharpenAmount", 0.8f, 0.0f, 2.0f);
     g_edgeMin       = IniFloat("EdgeThreshold", 0.05f, 0.01f, 0.5f);
     g_subpix        = IniFloat("SubPixel", 0.75f, 0.0f, 1.0f);
     g_tone          = GetPrivateProfileIntA("PostFX", "ToneMap", 1, g_ini) != 0;
     g_grade         = GetPrivateProfileIntA("PostFX", "ColorGrade", 1, g_ini) != 0;
     g_bloom         = GetPrivateProfileIntA("PostFX", "Bloom", 1, g_ini) != 0;
     g_exposure      = GetPrivateProfileIntA("PostFX", "AutoExposure", 1, g_ini) != 0;
-    g_bloomAmount   = IniFloat("BloomAmount", 0.5f, 0.0f, 1.5f);
+    g_bloomAmount   = IniFloat("BloomAmount", 1.5f, 0.0f, 1.5f);
     g_bloomThresh   = IniFloat("BloomThreshold", 0.55f, 0.0f, 1.0f);
     g_bloomKnee     = IniFloat("BloomKnee", 0.25f, 0.01f, 1.0f);
     g_gradeAmount   = IniFloat("GradeAmount", 0.35f, 0.0f, 1.0f);
@@ -292,7 +292,7 @@ static void ReadSettings()
     g_expDarkSec    = IniFloat("ExposureDarkSeconds", 1.2f, 0.05f, 10.0f);
     g_expBrightSec  = IniFloat("ExposureBrightSeconds", 0.5f, 0.05f, 10.0f);
     g_outline       = GetPrivateProfileIntA("PostFX", "Outline", 1, g_ini) != 0;
-    g_brightness    = IniFloat("Brightness", 50.0f, 0.0f, 100.0f);
+    g_brightness    = IniFloat("Brightness", 51.0f, 0.0f, 100.0f);
     g_userContrast  = IniFloat("UserContrast", 50.0f, 0.0f, 100.0f);
     g_renderScale   = IniFloat("RenderScale", 100.0f, 50.0f, 100.0f);
 }
@@ -306,7 +306,7 @@ void PostFx_LoadSettings(const char* dir)
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     g_hooks   = GetPrivateProfileIntA("PostFX", "Hooks", 1, g_ini);
-    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 1, g_ini);
     g_active  = g_enabled != 0;
     ReadSettings();
     IniTime(g_iniTime);

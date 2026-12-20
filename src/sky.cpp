@@ -243,8 +243,8 @@ static void ReadSettings()
     g_haze       = GetPrivateProfileIntA("Sky", "Haze", 1, g_ini) != 0;
     g_discs      = GetPrivateProfileIntA("Sky", "Discs", 1, g_ini) != 0;
     g_stars      = GetPrivateProfileIntA("Sky", "Stars", 1, g_ini) != 0;
-    g_cover      = IniFloat("CloudCover", 0.45f, 0.0f, 1.0f);
-    g_hazeMax    = IniFloat("HazeMax", 0.5f, 0.0f, 1.0f);
+    g_cover      = IniFloat("CloudCover", 0.4f, 0.0f, 1.0f);
+    g_hazeMax    = IniFloat("HazeMax", 0.4f, 0.0f, 1.0f);
     g_hazeDist   = IniFloat("HazeDistance", 1200.0f, 50.0f, 20000.0f);
     g_glow       = IniFloat("Glow", 1.0f, 0.0f, 3.0f);
     g_skyboxKeep = IniFloat("SkyboxKeep", 1.0f, 0.0f, 1.0f);
@@ -255,7 +255,7 @@ void Sky_LoadSettings(const char* dir)
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     g_hooks   = GetPrivateProfileIntA("Sky", "Hooks", 1, g_ini);
-    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 1, g_ini);
     g_active  = g_enabled != 0;
     ReadSettings();
     IniTime(g_iniTime);

@@ -353,8 +353,8 @@ static void ReadSettings()
     g_fogBelow   = IniFloat("FogBelow", 6.0f, -200.0f, 200.0f);
     g_fogRise    = IniFloat("FogRise", 3.0f, 0.0f, 1000.0f);
     g_softRange  = IniFloat("SoftRange", 1.2f, 0.05f, 20.0f);
-    g_volOn       = GetPrivateProfileIntA("Atmosphere", "Volumetrics", 1, g_ini) != 0;
-    g_volStrength = IniFloat("VolumetricStrength", 1.0f, 0.0f, 2.0f);
+    g_volOn       = GetPrivateProfileIntA("Atmosphere", "Volumetrics", 0, g_ini) != 0;
+    g_volStrength = IniFloat("VolumetricStrength", 2.0f, 0.0f, 2.0f);
     g_volDensity  = IniFloat("VolumetricDensity", 0.012f, 0.0f, 0.2f);
     g_volFalloff  = IniFloat("VolumetricFalloff", 30.0f, 1.0f, 500.0f);
     g_volFloor    = IniFloat("VolumetricFloor", 0.25f, 0.0f, 1.0f);
@@ -376,7 +376,7 @@ void Atmosphere_LoadSettings(const char* dir)
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     g_hooks   = GetPrivateProfileIntA("Atmosphere", "Hooks", 1, g_ini);
-    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_enabled = GetPrivateProfileIntA("Lighting", "Enabled", 1, g_ini);
     g_active  = g_enabled != 0;
     ReadSettings();
     IniTime(g_iniTime);

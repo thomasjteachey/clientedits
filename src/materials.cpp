@@ -239,9 +239,9 @@ static bool IniTime(FILETIME& out)
 
 static void ReadSettings()
 {
-    g_on         = GetPrivateProfileIntA("Materials", "Enabled", 1, g_ini) != 0;
-    g_bumps      = IniFloat("Bumps", 1.0f, 0.0f, 2.0f);
-    g_shine      = IniFloat("Shine", 1.0f, 0.0f, 2.0f);
+    g_on         = GetPrivateProfileIntA("Materials", "Enabled", 0, g_ini) != 0;
+    g_bumps      = IniFloat("Bumps", 0.4f, 0.0f, 2.0f);
+    g_shine      = IniFloat("Shine", 0.45f, 0.0f, 2.0f);
     g_bumpScale  = IniFloat("BumpScale", 0.025f, 0.0f, 1.0f);
     g_roughScale = IniFloat("RoughScale", 6.0f, 0.0f, 100.0f);
     g_maxGain    = IniFloat("MaxGain", 1.6f, 1.0f, 4.0f);
@@ -282,7 +282,7 @@ void Materials_LoadSettings(const char* dir)
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     g_hooks  = GetPrivateProfileIntA("Materials", "Hooks", 1, g_ini);
-    g_master = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_master = GetPrivateProfileIntA("Lighting", "Enabled", 1, g_ini);
     g_active = g_master != 0;
     ReadSettings();
     IniTime(g_iniTime);

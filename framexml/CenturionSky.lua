@@ -25,8 +25,8 @@ end
 local sky = CenturionGraphics_NewPage("VideoOptionsCenturionSkyPanel", "Sky",
 	VideoOptionsCenturionGraphicsPanel.name, "Sky",
 	"The sky above and the air between you and the horizon. Needs Centurion graphics on.",
-	{ centurionSky = "1", centurionSkyClouds = "1", centurionSkyCloudCover = "0.45",
-	  centurionSkyHaze = "1", centurionSkyHazeStrength = "0.50" });
+	{ centurionSky = "1", centurionSkyClouds = "1", centurionSkyCloudCover = "0.40",
+	  centurionSkyHaze = "1", centurionSkyHazeStrength = "0.40" });
 
 -- Left column: the sky and its clouds
 local above = sky:Header("Sky", sky.subtitle, 0, -14);

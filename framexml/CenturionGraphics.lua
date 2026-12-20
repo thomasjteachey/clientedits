@@ -327,8 +327,8 @@ end
 local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel", "Lighting", PARENT, "Lighting",
 	"Shadows, occlusion and surface detail from the sun, the moon and everything nearby.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
-	  centurionShadowQuality = "2.00", centurionGI = "1", centurionMaterials = "1",
-	  centurionMaterialBumps = "1.00", centurionMaterialShine = "1.00" });
+	  centurionShadowQuality = "2.00", centurionGI = "0", centurionMaterials = "0",
+	  centurionMaterialBumps = "0.40", centurionMaterialShine = "0.45" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -390,10 +390,10 @@ end
 -- ---------------------------------------------------------------------- Image
 local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Image", PARENT, "Image",
 	"How the finished frame looks: its edges, its contrast and colour, and its glow.",
-	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.60",
+	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.80",
 	  centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
-	  centurionBloom = "1", centurionBloomAmount = "0.50",
-	  centurionBrightness = "50.00", centurionContrast = "50.00", centurionOutline = "1",
+	  centurionBloom = "1", centurionBloomAmount = "1.50",
+	  centurionBrightness = "51.00", centurionContrast = "50.00", centurionOutline = "1",
 	  centurionRenderScale = "100.00" });
 image.afterDefault = SyncGlow;
 
@@ -467,6 +467,15 @@ login:RegisterEvent("PLAYER_ENTERING_WORLD");
 login:SetScript("OnEvent", function(self)
 	self:UnregisterAllEvents();
 	WidenStockSlider();
+	-- Centurion's defaults for the game's own view settings, once per install
+	-- (the DLL keeps the flag in AnimSpeedFix.ini, [View] DefaultsApplied).
+	if ( Get("centurionViewDefaults") == "0" ) then
+		SetCVar("farclip", "1600");
+		SetCVar("groundEffectDensity", "64");
+		SetCVar("groundEffectDist", "140");
+		SetCVar("environmentDetail", "3");
+		SetCVar("centurionViewDefaults", "1");
+	end
 	if ( Get(MASTER) == "1" and Get("centurionBloom") == "1" ) then
 		SetCVar("ffxGlow", "0");
 	end

@@ -327,7 +327,7 @@ void Water_LoadSettings(const char* dir)
     strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
     g_hooks  = GetPrivateProfileIntA("Water", "Hooks", 1, g_ini);
-    g_master = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_master = GetPrivateProfileIntA("Lighting", "Enabled", 1, g_ini);
     g_active = g_master != 0;
     ReadSettings();
     IniTime(g_iniTime);
