@@ -1,0 +1,1 @@
+{"name": "patch-enUS-A", "change": "nights", "stage": "/tmp/nights/stage", "backup_dir": "/home/brokilodeluxe/patch-backups", "files": {"Interface\\FrameXML\\CenturionGraphics.lua": "180ea9ce95ef5012e4df1419faac52bf", "Interface\\FrameXML\\CenturionSky.lua": "61dc9cf4ece5585ad95e8417aababa6f", "Interface\\FrameXML\\CenturionNameTags.lua": "01a0362f7bdecf0514a0db9e2536c1e6"}}
