@@ -201,19 +201,24 @@ void FrameCheck_Leave(IDirect3DDevice9* dev, int pass)
         if (g_fcCmpTargets[pass]) {
             if (now.rt != was.rt) FC_ADD(" target %p->%p", was.rt, now.rt);
             if (now.ds != was.ds) FC_ADD(" depth %p->%p", was.ds, now.ds);
-            if (memcmp(&now.vp, &was.vp, sizeof(now.vp)) != 0)
+            if (now.vp.X != was.vp.X || now.vp.Y != was.vp.Y || now.vp.Width != was.vp.Width ||
+                now.vp.Height != was.vp.Height)
                 FC_ADD(" viewport %lu,%lu %lux%lu->%lu,%lu %lux%lu", was.vp.X, was.vp.Y, was.vp.Width, was.vp.Height,
                        now.vp.X, now.vp.Y, now.vp.Width, now.vp.Height);
-            if (memcmp(&now.scissor, &was.scissor, sizeof(now.scissor)) != 0)
+            if (pass != kFcScene && memcmp(&now.scissor, &was.scissor, sizeof(now.scissor)) != 0)
                 FC_ADD(" scissor %ld,%ld,%ld,%ld->%ld,%ld,%ld,%ld", was.scissor.left, was.scissor.top,
                        was.scissor.right, was.scissor.bottom, now.scissor.left, now.scissor.top, now.scissor.right,
                        now.scissor.bottom);
         }
-        if (now.vs != was.vs) FC_ADD(" vs %p->%p", was.vs, now.vs);
-        if (now.ps != was.ps) FC_ADD(" ps %p->%p", was.ps, now.ps);
-        if (now.decl != was.decl) FC_ADD(" decl %p->%p", was.decl, now.decl);
+        // the game's shadow scene sets its own shaders and states for real (they
+        // are the game's, its cache knows them): only colour writes count there
+        bool scene = pass == kFcScene;
+        if (!scene && now.vs != was.vs) FC_ADD(" vs %p->%p", was.vs, now.vs);
+        if (!scene && now.ps != was.ps) FC_ADD(" ps %p->%p", was.ps, now.ps);
+        if (!scene && now.decl != was.decl) FC_ADD(" decl %p->%p", was.decl, now.decl);
         for (int i = 0; i < kFcRSCount; ++i)
-            if (now.rs[i] != was.rs[i]) FC_ADD(" %s %lu->%lu", kFcRSNames[i], was.rs[i], now.rs[i]);
+            if (now.rs[i] != was.rs[i] && (!scene || kFcRS[i] == D3DRS_COLORWRITEENABLE))
+                FC_ADD(" %s %lu->%lu", kFcRSNames[i], was.rs[i], now.rs[i]);
 #undef FC_ADD
         if (n == 0) return;
         FcFrame& f = FcCur();

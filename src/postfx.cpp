@@ -89,6 +89,7 @@
 #include "postfx_shaders.h"
 #include "gfxoptions.h"
 #include "renderscale.h"
+#include "lighting.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteWorldEnd     = 0x004F9281;

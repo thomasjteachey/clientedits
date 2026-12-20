@@ -169,7 +169,10 @@ static void __fastcall BatchHook(void* model, void* edx, DWORD a, DWORD b, DWORD
     int cls = -1;
     void** slot = NULL;
     __try {
-        cls = OutlineClass(model);
+        // not inside the game's shadow scene: the mask draw would save and put back
+        // the shadow map's states (colour writes off, the cascade's viewport), and
+        // the scene's hold hands those to the game as its own: a black screen
+        cls = Lighting_InShadowScene() ? -1 : OutlineClass(model);
         BYTE* gx = cls >= 0 ? *(BYTE**)kGxDevicePtr : NULL;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (dev && dev == g_dev) {

@@ -35,3 +35,9 @@ struct LightingVolume {
 };
 // True once per frame the lighting pass ran; the pointers hold until Present.
 bool Lighting_TakeVolume(LightingVolume& out);
+
+// True while the game's own shadow scene draws: its draws go into the shadow
+// map and its target / viewport / render state sets are held, so a module that
+// binds a target or sets states around one of its draws (outline.inl's mask)
+// would hand our shadow-map state back to the game as its own. Stay out then.
+bool Lighting_InShadowScene();

@@ -2098,6 +2098,8 @@ static void LightSpaceEnd()
     OwnEnd();
 }
 
+bool Lighting_InShadowScene() { return g_lightSpace != 0 || g_ownHold; }
+
 static bool ReadGxNow(float* view, float* proj)
 {
     BYTE* gx = kGxDevice;

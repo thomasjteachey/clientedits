@@ -869,6 +869,32 @@ int main(int argc, char** argv)
         FrameCheck_Enter(dev, kFcSky);
         FrameCheck_Leave(dev, kFcSky);
         Check("a clean pass is not", g_fcLeakCount[kFcSky] == before + 2, (float)(g_fcLeakCount[kFcSky] - before));
+
+        // the 12-20 black screen: inside the game's shadow scene (hold on) a
+        // draw that saves the device's states, sets its own and puts the saved
+        // ones back (outline.inl's mask did) hands the shadow map's states to
+        // the game. Lighting_InShadowScene says when to stay out; the frame
+        // check reports the leak when someone does not.
+        Check("not in the shadow scene outside it", !Lighting_InShadowScene(), 0.0f);
+        dev->SetRenderTarget(0, bb);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        DWORD sceneBefore = g_fcLeakCount[kFcScene];
+        FrameCheck_Enter(dev, kFcScene);
+        bool began = EnsureShadowMap(dev, (UINT)(g_smSize * g_smCascades), (UINT)g_smSize) && OwnBegin(dev, true);
+        Check("in the shadow scene while its hold is on", began && Lighting_InShadowScene(), began ? 1.0f : 0.0f);
+        DWORD savedCw = 0;
+        dev->GetRenderState(D3DRS_COLORWRITEENABLE, &savedCw);   // the shadow map's 0
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_GREEN);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, savedCw);
+        OwnEnd();
+        FrameCheck_Leave(dev, kFcScene);
+        DWORD cw = 0;
+        dev->GetRenderState(D3DRS_COLORWRITEENABLE, &cw);
+        Check("(the old outline way leaves colour writes off)", began && cw == 0, (float)cw);
+        Check("the frame check reports it", g_fcLeakCount[kFcScene] == sceneBefore + 1,
+              (float)(g_fcLeakCount[kFcScene] - sceneBefore));
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        Check("out of the shadow scene after it", !Lighting_InShadowScene(), 0.0f);
         bb->Release();
     }
 
