@@ -8,7 +8,9 @@
 //            animation: the identity of each liquid), point
 //   sOpaque  R32F: the depth buffer before the liquid (0..1, as drawn), point
 //   sWater   INTZ: that depth with the liquid surfaces drawn into it, point
-//   sMask    A8R8G8B8 cleared to white; a liquid draw zeroes its class channel:
+//   sMask    A8R8G8B8 cleared to white, alpha 0; a liquid draw zeroes its class
+//            channel and adds its own blend alpha to a (how much of the client's
+//            water shows there: low where it lets a shallow beach show through);
 //            r = water (lakes, rivers, WMO pools), g = ocean, b = magma / slime
 //   sWave    our tiling wave texture: xy = surface slope (0.5 bias), b = foam
 //            noise; wraps, mipmapped
@@ -24,7 +26,7 @@ sampler2D sWave   : register(s5);
 float4 cSize     : register(c0);   // w, h, 1/w, 1/h
 float4 cViewport : register(c1);   // the world viewport: x, y, w, h (pixels)
 float4 cProj     : register(c2);   // ndc.x = vx/vz * p0 + p8, ndc.y = vy/vz * p5 + p9
-float4 cDepth    : register(c3);   // vz = B / (d - A): A, B, far limit, 0
+float4 cDepth    : register(c3);   // vz = B / (d - A): A, B, far limit, 1 = the client's alpha is not in the mask
 float4 cV2W[3]   : register(c4);   // view -> world rows: world.i = dot(cV2W[i], float4(v, 1))
 float4 cW2V[3]   : register(c7);   // world -> view rotation rows (xyz)
 float4 cSun      : register(c10);  // toward the sun in view space, glint strength (0 = night / indoors)
@@ -178,11 +180,15 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
 {
     float2 px = vpos + 0.5;
     float2 uv = px * cSize.zw;
-    float3 m = tex2Dlod(sMask, float4(uv, 0, 0)).rgb;
+    float4 m = tex2Dlod(sMask, float4(uv, 0, 0));
     float magma = step(m.b, 0.5);
     float ocean = step(m.g, 0.5) * (1 - magma);
     float lake  = step(m.r, 0.5) * (1 - magma) * (1 - ocean);
     clip(magma + ocean + lake - 0.5);
+    // where the client's own water lets the beach show through, it is beach to
+    // the player: our water fades there too, and no waves or wakes run on it
+    float cov = max(m.a, cDepth.w);
+    float shore = magma > 0.5 ? 1.0 : smoothstep(0.05, 0.45, cov);
 
     float dW = tex2Dlod(sWater, float4(uv, 0, 0)).r;
     float dO = Opaque(px);
@@ -222,6 +228,7 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     // low camera the view depth grows long over a gentle beach, and the waves
     // came back a hand's depth from the waterline
     float calm = magma > 0.5 ? 1.0 : smoothstep(0.0, 1.0 + fr0, dz * (1 - Vw.z)) * smoothstep(0.0, 0.4, vert);
+    calm *= shore;
     slope *= calm;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
@@ -323,7 +330,7 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     col = lerp(col, light * 0.95, rip.w * (0.35 + 0.5 * wf.b));
 
     // the edge: the water fades in over the first 1.2 (0.2 + 0.5 fr) yd of depth
-    float edge = magma > 0.5 ? saturate(vert / 0.12) : smoothstep(0.0, 1.2 * (0.2 + 0.5 * fr), dz);
+    float edge = magma > 0.5 ? saturate(vert / 0.12) : smoothstep(0.0, 1.2 * (0.2 + 0.5 * fr), dz) * shore;
     col = lerp(under, col, edge);
 
     // the world's fog over our own colours (the client's frame has it already)
@@ -333,7 +340,9 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     // far water goes back to the client's own (its fog is in it)
     col = lerp(col, stock, smoothstep(cOpt.z, cOpt.w, pW.z));
 
-    if (cAmb.w > 0.5)
+    if (cAmb.w > 2.5)
+        col = float3(cov, shore, calm);
+    else if (cAmb.w > 0.5)
         col = cAmb.w > 1.5 ? float3(saturate(dz / 10.0), saturate(vert / 3.0), saturate(band * foam * 2.0))
                            : float3(lake, ocean, magma);
     return float4(col, 1);

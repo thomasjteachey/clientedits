@@ -48,7 +48,8 @@
 //   (gfxoptions.cpp writes the CVars centurionWater, centurionWaterReflections,
 //   centurionWaterWaves to them); re-read when the ini changes. Off = stock water,
 //   and our targets are released. [Water] Hooks = 0 leaves the call site alone.
-//   [Water] Debug = 1 shows the class mask, 2 thickness / depth / foam.
+//   [Water] Debug = 1 shows the class mask, 2 thickness / depth / foam,
+//   3 the client's own coverage / our shore fade / calm.
 //
 // WOW.EXE 3.3.5a 12340 ADDRESSES (read statically 2026-12-19, docs/WATER_RE.md)
 //   0x004F9170  `call 0x77F020` in the world orchestrator 0x4F8EA0: the liquid
@@ -169,6 +170,9 @@ static bool  g_armed     = false;      // inside the liquid call, effect on
 static bool  g_busy      = false;      // our own device calls
 static bool  g_snapped   = false;      // this frame's copies are made
 static bool  g_skipFrame = false;      // something did not fit: stock this frame
+static bool  g_covUnknown = false;     // a liquid draw this frame did not blend by its alpha: no shore fade
+static bool  g_sepAlpha = false;       // the device blends alpha apart from colour
+static bool  g_saidBlend = false;
 static int   g_liquidDraws[kClasses];
 static int   g_psOff     = -1;         // the D3D shader's offset in a CGxShader (-1 = not found yet)
 static void* g_psNow[4];
@@ -508,6 +512,9 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
             g_failed = true;
             return false;
         }
+        D3DCAPS9 caps;
+        g_sepAlpha = SUCCEEDED(dev->GetDeviceCaps(&caps)) &&
+                     (caps.PrimitiveMiscCaps & D3DPMISCCAPS_SEPARATEALPHABLEND) != 0;
         g_dev = dev;
     }
     if (!g_decl) {
@@ -908,10 +915,11 @@ static bool Snapshot(IDirect3DDevice9* dev)
     dev->SetPixelShader(g_psCopy);
     Sampler(dev, 0, depthTex, false);
     DrawFull(dev, g_w, g_h);
-    // the mask: white (no liquid)
+    // the mask: white (no liquid), alpha 0 (none of the client's water shows yet)
     dev->SetRenderTarget(0, g_maskSurf);
     dev->SetViewport(&full);
-    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00FFFFFF, 1.0f, 0);
+    g_covUnknown = false;
     GameState(dev, rt, ds);
 
     RELEASE(g_gameRT); RELEASE(g_gameDS);
@@ -973,22 +981,38 @@ void Water_AfterDraw(IDirect3DDevice9* dev, bool indexed, D3DPRIMITIVETYPE prim,
             static const D3DRENDERSTATETYPE kRs[] = {
                 D3DRS_COLORWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
                 D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_STENCILENABLE,
-                D3DRS_SRGBWRITEENABLE,
+                D3DRS_SRGBWRITEENABLE, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA,
             };
             const int n = sizeof(kRs) / sizeof(kRs[0]);
             DWORD saved[n];
             for (int i = 0; i < n; ++i) dev->GetRenderState(kRs[i], &saved[i]);
             D3DVIEWPORT9 vp;
             dev->GetViewport(&vp);
+            // the mask's alpha gathers how much of the client's water shows (its
+            // own blend alpha: low where it lets the beach show through), when
+            // the client blends by that alpha; otherwise the shader is told
+            bool byAlpha = g_sepAlpha && saved[1] && saved[3] == D3DBLEND_INVSRCALPHA &&
+                           (saved[2] == D3DBLEND_SRCALPHA || saved[2] == D3DBLEND_ONE);
+            if (!byAlpha) g_covUnknown = true;
+            if (!g_saidBlend) {
+                g_saidBlend = true;
+                Log("client liquid blend: on %lu, src %lu, dest %lu: shore coverage from its alpha %s",
+                    saved[1], saved[2], saved[3], byAlpha ? "yes" : "no (no fade by it)");
+            }
             dev->SetRenderTarget(0, g_maskSurf);
             dev->SetDepthStencilSurface(g_depthSurf);
             dev->SetViewport(&vp);
-            dev->SetRenderState(D3DRS_COLORWRITEENABLE, kClassChannel[cls]);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, kClassChannel[cls] | (byAlpha ? D3DCOLORWRITEENABLE_ALPHA : 0));
             dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
             dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ZERO);
             dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, byAlpha ? TRUE : FALSE);
+            if (byAlpha) {                     // a = src + a (1 - src): coverage over coverage
+                dev->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
+                dev->SetRenderState(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+                dev->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+            }
             dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
             dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
             dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
@@ -1025,7 +1049,7 @@ static void Composite(IDirect3DDevice9* dev)
     c[0][0] = (float)g_w; c[0][1] = (float)g_h; c[0][2] = 1.0f / g_w; c[0][3] = 1.0f / g_h;
     c[1][0] = (float)f.vp.X; c[1][1] = (float)f.vp.Y; c[1][2] = (float)f.vp.Width; c[1][3] = (float)f.vp.Height;
     c[2][0] = f.proj[0]; c[2][1] = f.proj[5]; c[2][2] = f.proj[8]; c[2][3] = f.proj[9];
-    c[3][0] = f.depthA; c[3][1] = f.depthB; c[3][2] = f.farLimit;
+    c[3][0] = f.depthA; c[3][1] = f.depthB; c[3][2] = f.farLimit; c[3][3] = g_covUnknown ? 1.0f : 0.0f;
     for (int i = 0; i < 3; ++i) {                       // world.i = sum_j v[j] * v2w[j][i] + t[i]
         c[4 + i][0] = f.v2w[0 * 4 + i]; c[4 + i][1] = f.v2w[1 * 4 + i]; c[4 + i][2] = f.v2w[2 * 4 + i];
         c[4 + i][3] = f.v2w[12 + i];

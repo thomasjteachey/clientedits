@@ -19,6 +19,7 @@
 //   mask     Debug 1: lake pixels come out pure red (the class mask)
 //   magma    a magma-class draw keeps the client's colour away from the shore
 //   wading   a unit at the waterline: its rings die in the shallows
+//            and where the client's shallows show the beach, nothing of ours
 //   forever  WoW Forever's water (docs/FOREVER_WATER.md): the water fades in at
 //            the waterline, its colour already over the shallows, grazing
 //            water keeps its own colour (reflections lean to it), a foam band
@@ -94,6 +95,9 @@ static DWORD g_testNow = 500000;
 static DWORD WINAPI TestClock() { return g_testNow; }
 
 static bool g_testLiquid = false, g_testFog = false, g_testNoSun = false;
+// > 0: the client's liquid lets the beach show through up to this y (alpha 0),
+// then fades in over 3 yd, as 3.3.5 shallows do
+static float g_testShoreY = 0;
 static bool TestReadFrame(Frame& f)
 {
     memcpy(f.view, g_view, 64);
@@ -172,7 +176,18 @@ static void DrawFloor(IDirect3DDevice9* dev)
 // pixel shader, from a vertex buffer (so AfterDraw can draw it again).
 static void DrawLiquid(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps, DWORD col)
 {
-    Vtx v[4] = { Project(-60, 2, 0, col), Project(60, 2, 0, col), Project(-60, 70, 0, col), Project(60, 70, 0, col) };
+    Vtx v[8] = { Project(-60, 2, 0, col), Project(60, 2, 0, col), Project(-60, 70, 0, col), Project(60, 70, 0, col) };
+    UINT prims = 2;
+    if (g_testShoreY > 0) {
+        DWORD clear = col & 0x00FFFFFF;
+        float ys[4] = { 2, g_testShoreY, g_testShoreY + 3, 70 };
+        DWORD cs[4] = { clear, clear, col, col };
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = Project(-60, ys[i], 0, cs[i]);
+            v[2 * i + 1] = Project(60, ys[i], 0, cs[i]);
+        }
+        prims = 6;
+    }
     void* p = NULL;
     g_vb->Lock(0, 0, &p, D3DLOCK_DISCARD);
     memcpy(p, v, sizeof(v));
@@ -186,10 +201,10 @@ static void DrawLiquid(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps, DWORD c
     dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     // as lighting.cpp's DrawPrimHook does
     if (Water_Armed() && Water_BeforeDraw(dev)) {
-        dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
-        Water_AfterDraw(dev, false, D3DPT_TRIANGLESTRIP, 0, 0, 0, 0, 2);
+        dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, prims);
+        Water_AfterDraw(dev, false, D3DPT_TRIANGLESTRIP, 0, 0, 0, 0, prims);
     } else {
-        dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+        dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, prims);
     }
     dev->SetPixelShader(NULL);
     dev->SetStreamSource(0, NULL, 0, 0);
@@ -271,7 +286,7 @@ static bool MakeDepth(IDirect3DDevice9* dev)
         FAILED(g_intzTex->GetSurfaceLevel(0, &g_intz)))
         return false;
     dev->SetDepthStencilSurface(g_intz);
-    return SUCCEEDED(dev->CreateVertexBuffer(4 * sizeof(Vtx), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
+    return SUCCEEDED(dev->CreateVertexBuffer(8 * sizeof(Vtx), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY,
                                             D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_DEFAULT, &g_vb, NULL));
 }
 
@@ -610,6 +625,34 @@ int main()
         double ds = window(stock, out);
         Check("wakes die at the waterline (a wading unit's rings between it and the shore, mean diff <= 0.002)",
               ds <= 0.002, ds);
+        g_unitCount = 0; g_unitAt[1] = 12.0f;
+        memset(g_rip, 0, sizeof(g_rip));
+
+        // shallows the client draws see-through (3.3.5 shore water: the beach
+        // shows to y = 11, 0.35 yd deep, and the water fades in by y = 14):
+        // to the player that is beach, so no water of ours and no wake on it
+        g_testShoreY = 11.0f;
+        Vtx clearEnd = Project(0, 10.6f, 0, 0), deep20 = Project(0, 20, 0, 0);
+        memset(g_track, 0, sizeof(g_track)); g_ripNext = 0;
+        g_unitAt[1] = 10.2f;
+        g_unitCount = 1;
+        Frame_(dev, true, g_lakePs, lake, false);     // drops the first ripple
+        g_testNow += 350;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, out);
+        g_unitCount = 0;
+        memset(g_rip, 0, sizeof(g_rip));
+        Frame_(dev, false, g_lakePs, lake, false);    // the client's own frame
+        Grab(dev, stock);
+        double beach = 0, deepD = 0; int nb = 0, nd = 0;
+        for (int y = (int)clearEnd.y; y < shoreRow; ++y)
+            for (int x = 8; x < (int)W - 8; ++x, ++nb) beach += Dist(stock[y * W + x], out[y * W + x]);
+        for (int y = (int)deep20.y - 2; y <= (int)deep20.y + 2; ++y)
+            for (int x = 8; x < (int)W - 8; ++x, ++nd) deepD += Dist(stock[y * W + x], out[y * W + x]);
+        beach /= nb > 0 ? nb : 1; deepD /= nd > 0 ? nd : 1;
+        Check("see-through shallows stay the client's beach, wake and all (mean diff <= 0.004)", beach <= 0.004, beach);
+        Check("and the water past them is still ours", deepD > 0.02, deepD);
+        g_testShoreY = 0;
         g_unitCount = 0; g_unitAt[1] = 12.0f;
         memset(g_rip, 0, sizeof(g_rip));
     }
