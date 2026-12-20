@@ -55,6 +55,7 @@ static Option g_opts[] = {
     { "centurionBloom",          "PostFX",   "Bloom",            "1",   0, 0 },
     { "centurionBloomAmount",    "PostFX",   "BloomAmount",      "0.5", 0.0f, 1.5f },
     { "centurionAutoExposure",   "PostFX",   "AutoExposure",     "1",   0, 0 },
+    { "centurionOutline",        "PostFX",   "Outline",          "1",   0, 0 },
     { "centurionBrightness",     "PostFX",   "Brightness",       "50",  0.0f, 100.0f },
     { "centurionContrast",       "PostFX",   "UserContrast",     "50",  0.0f, 100.0f },
     { "centurionHeightFog",      "Atmosphere", "HeightFog",      "1",   0, 0 },
@@ -65,6 +66,8 @@ static Option g_opts[] = {
     { "centurionWater",            "Water",  "Enabled",          "1",   0, 0 },
     { "centurionWaterReflections", "Water",  "Reflections",      "1",   0, 0 },
     { "centurionWaterWaves",       "Water",  "Waves",            "1.0", 0.0f, 2.0f },
+    { "centurionWakes",            "Water",  "Wakes",            "1",   0, 0 },
+    { "centurionUnderwater",       "Water",  "Underwater",       "1",   0, 0 },
 };
 static const int kOpts = sizeof(g_opts) / sizeof(g_opts[0]);
 

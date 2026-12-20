@@ -289,6 +289,52 @@ int main()
     Check("contrast 100 takes 0.7 to 0.8", fabs(after[80 * W + 128] - 0.8f) <= 3.0f / 255, after[80 * W + 128]);
     g_userContrast = 50.0f;
 
+    printf("outline: the mask draw and the line\n");
+    {
+        g_tone = g_grade = g_bloom = g_exposure = 0;
+        dev->BeginScene(); BeginScene(dev, 0.25f); dev->EndScene();   // background, no unit yet
+        Grab(dev, before);
+        struct V { float x, y, z, rhw; DWORD c; };
+        const V q[4] = { { 100, 50, 0.5f, 1, Grey(0.5f) }, { 156, 50, 0.5f, 1, Grey(0.5f) },
+                         { 156, 110, 0.5f, 1, Grey(0.5f) }, { 100, 110, 0.5f, 1, Grey(0.5f) } };
+        const WORD idx[6] = { 0, 1, 2, 0, 2, 3 };
+        IDirect3DVertexBuffer9* vb = NULL; IDirect3DIndexBuffer9* ib = NULL; void* m = NULL;
+        dev->CreateVertexBuffer(sizeof(q), 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &vb, NULL);
+        dev->CreateIndexBuffer(sizeof(idx), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, NULL);
+        vb->Lock(0, 0, &m, 0); memcpy(m, q, sizeof(q)); vb->Unlock();
+        ib->Lock(0, 0, &m, 0); memcpy(m, idx, sizeof(idx)); ib->Unlock();
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetPixelShader(NULL); dev->SetVertexShader(NULL);
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        dev->SetStreamSource(0, vb, 0, sizeof(V));
+        dev->SetIndices(ib);
+        g_nextDrawIdx = (DrawIdx_t)(*(void***)dev)[kVtDrawIdx];
+        g_curClass = 0;
+        dev->BeginScene();
+        OutlineDraw(dev, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+        g_curClass = -1;
+        DWORD zw = 0; dev->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+        IDirect3DSurface9* rtNow = NULL, *bbNow = NULL;
+        dev->GetRenderTarget(0, &rtNow); dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bbNow);
+        Check("mask drawn", g_maskUsed, g_maskUsed);
+        Check("target and states back after the mask draw", rtNow == bbNow && zw == TRUE, zw);
+        rtNow->Release(); bbNow->Release();
+        OutlineComposite(dev);
+        dev->EndScene();
+        Grab(dev, after);
+        Check("line just outside the unit", after[80 * W + 99] > before[80 * W + 99] + 0.2f,
+              after[80 * W + 99]);
+        Check("unit itself not painted", fabs(after[80 * W + 128] - 0.5f) <= 2.0f / 255, after[80 * W + 128]);
+        Check("nothing 6 px away", fabs(after[80 * W + 94] - before[80 * W + 94]) <= 1.0f / 255, after[80 * W + 94]);
+        OutlineEndFrame();
+        dev->SetStreamSource(0, NULL, 0, 0); dev->SetIndices(NULL);
+        vb->Release(); ib->Release();
+    }
+
     printf("state restored (everything on)\n");
     g_tone = g_grade = g_bloom = g_exposure = 1; g_bloomAmount = 0.5f;
     dev->BeginScene(); SceneEdge(dev); dev->EndScene();

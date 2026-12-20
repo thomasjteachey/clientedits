@@ -31,6 +31,11 @@ float4 cSun      : register(c10);  // toward the sun in view space, glint streng
 float4 cSunCol   : register(c11);  // direct light colour, time in seconds
 float4 cOpt      : register(c12);  // reflections 0/1, wave strength, fade start, fade end (yards)
 float4 cAmb      : register(c13);  // ambient light colour, debug view (0 off, 1 mask, 2 thickness)
+float4 cMurk     : register(c14);  // PS_Under: the water's colour (the game's fog colour under water), caustics 0..2
+float4 cCount    : register(c15);  // live ripples (x), PS_Under's absorption per yard (y)
+// ripples: xyz = where it was made, relative to the camera (z = the water's
+// surface there); w = floor(strength * 100) * 4 + age in seconds
+float4 cRipple[32] : register(c20);
 
 // ------------------------------------------------------------------ helpers
 
@@ -115,6 +120,36 @@ DepthOut PS_CopyDepth(float2 vpos : VPOS)
     return o;
 }
 
+// Expanding rings behind everything that moves in the water: a moving unit
+// drops one every yard or so, so they overlap into a V-shaped wake; a still one
+// sends out a faint ring now and then. rel = the surface point relative to the
+// camera. Returns the extra surface slope (xy), the crest height (z) and foam (w).
+float4 Ripples(float3 rel)
+{
+    float2 slope = 0;
+    float crest = 0, foam = 0;
+    int count = (int)cCount.x;
+    [loop] for (int i = 0; i < 32; ++i) {
+        if (i >= count)
+            break;
+        float3 d3 = rel - cRipple[i].xyz;
+        if (abs(d3.z) > 0.8)
+            continue;                                   // another water level
+        float k = floor(cRipple[i].w / 4.0);
+        float age = cRipple[i].w - k * 4.0, strength = k / 100.0;
+        float d = length(d3.xy);
+        float x = d - (0.3 + age * 2.0);                // from the ring
+        float fade = saturate(1.0 - age / 2.5);
+        foam += saturate(1.0 - d / (0.35 + age * 0.8)) * saturate(1.0 - age / 0.7) * saturate(strength * 2 - 0.8);
+        if (abs(x) > 1.0)
+            continue;
+        float wave = sin(x * 7.0) * exp(-x * x * 3.5) * strength * fade * fade / (1.0 + d * 0.35);
+        slope += d3.xy / max(d, 0.05) * wave;
+        crest += wave;
+    }
+    return float4(slope * 1.4, crest, saturate(foam));
+}
+
 float4 PS_Water(float2 vpos : VPOS) : COLOR
 {
     float2 px = vpos + 0.5;
@@ -145,6 +180,10 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float4 wf = tex2D(sWave, wp.xy * 0.45 + t * float2(0.045, 0.028));
     float amp = cOpt.y * (ocean > 0.5 ? 1.25 : magma > 0.5 ? 0.25 : 0.9) * saturate(1.4 - dist / 350.0);
     float2 slope = ((wa.xy * 2 - 1) * 0.6 + (wb.xy * 2 - 1) * 0.4) * amp;
+    float4 rip = float4(0, 0, 0, 0);
+    if (cCount.x > 0.5 && magma < 0.5)
+        rip = Ripples(float3(dot(cV2W[0].xyz, pW), dot(cV2W[1].xyz, pW), dot(cV2W[2].xyz, pW)));
+    slope += rip.xy;
     float3 nw = normalize(float3(-slope, 1));
     float3 n = normalize(float3(dot(cW2V[0].xyz, nw), dot(cW2V[1].xyz, nw), dot(cW2V[2].xyz, nw)));
     float3 V = normalize(-pW);
@@ -205,6 +244,9 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     float foam = saturate((shore * (0.55 + 0.9 * wf.b) - 0.55) * 3.0) * (1 - magma) * 0.75;
     float3 light = saturate(cAmb.rgb + cSunCol.rgb * 0.7);
     col = lerp(col, light * 0.95, foam);
+    // ripple crests catch the light; the churn right behind a swimmer is white
+    col += light * saturate(rip.z) * 0.22;
+    col = lerp(col, light * 0.95, rip.w * (0.35 + 0.5 * wf.b));
 
     // a soft edge where the surface meets the shore
     float edge = saturate(vert / (magma > 0.5 ? 0.12 : 0.2));
@@ -216,5 +258,79 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     if (cAmb.w > 0.5)
         col = cAmb.w > 1.5 ? float3(saturate(thick / 10.0), saturate(vert / 3.0), foam)
                            : float3(lake, ocean, magma);
+    return float4(col, 1);
+}
+
+// ------------------------------------------------------------- under water
+// The camera under water (the client's other liquid call, 0x4F91B0): over the
+// whole world viewport.
+//   the surface from below: inside Snell's window what is above (bent by the
+//     waves, with the sun in it), outside it the dark of total reflection;
+//   the floor and everything under the surface: caustics on what faces up, a
+//     slight shimmer, and a depth haze toward the water's own colour (red gone
+//     first).
+float4 PS_Under(float2 vpos : VPOS) : COLOR
+{
+    float2 px = vpos + 0.5;
+    clip(InViewport(px) ? 1 : -1);
+    float2 uv = px * cSize.zw;
+    float3 m = tex2Dlod(sMask, float4(uv, 0, 0)).rgb;
+    bool surface = min(min(m.r, m.g), m.b) < 0.5;
+    float t = cSunCol.w;
+    float3 cam = float3(cV2W[0].w, cV2W[1].w, cV2W[2].w);
+    float3 sunW = float3(dot(cV2W[0].xyz, cSun.xyz), dot(cV2W[1].xyz, cSun.xyz), dot(cV2W[2].xyz, cSun.xyz));
+    float3 murk = cMurk.rgb;
+    float3 col;
+    float dist;
+
+    if (surface) {
+        float3 p = ViewAt(px, tex2Dlod(sWater, float4(uv, 0, 0)).r);
+        dist = length(p);
+        float3 rel = float3(dot(cV2W[0].xyz, p), dot(cV2W[1].xyz, p), dot(cV2W[2].xyz, p));
+        float3 wp = rel + cam;
+        float3 dir = rel / max(dist, 0.001);
+        float4 wa = tex2D(sWave, wp.xy * (1.0 / 9.0) + t * float2(0.028, 0.017));
+        float4 wb = tex2D(sWave, wp.xy * (1.0 / 3.7) + t * float2(-0.043, 0.033));
+        float2 slope = ((wa.xy * 2 - 1) * 0.6 + (wb.xy * 2 - 1) * 0.4) * cOpt.y * saturate(1.4 - dist / 120.0);
+        float3 n = normalize(float3(-slope * 1.3, 1));
+        float window = smoothstep(0.56, 0.74, dot(dir, n));     // the critical angle: cos 48.6 deg = 0.66
+        float2 bend = px + slope * 70.0 * (cSize.y / 1080.0);
+        float3 above = lerp(Scene(InViewport(bend) ? bend : px), tex2Dlod(sStock, float4(uv, 0, 0)).rgb, 0.3);
+        float glint = pow(saturate(dot(normalize(dir + float3(slope * 0.8, 0)), sunW)), 90);
+        above += glint * cSun.w * cSunCol.rgb * 1.4;
+        float3 inner = murk * 0.7 + tex2Dlod(sStock, float4(uv, 0, 0)).rgb * 0.15;
+        col = lerp(inner, above, window);
+        col += window * (1 - window) * cSunCol.rgb * 0.25;       // the bright rim of the window
+    } else {
+        float2 wob = float2(sin(px.y * 0.031 + t * 1.7), cos(px.x * 0.027 + t * 1.3)) * 1.6 * (cSize.y / 1080.0);
+        float d = Opaque(px);
+        bool sky = IsSky(d);
+        float3 p = ViewAt(px, d);
+        dist = sky ? 200.0 : length(p);
+        float2 sp = InViewport(px + wob) ? px + wob * saturate(dist / 8.0) : px;
+        col = tex2Dlod(sStock, float4(sp * cSize.zw, 0, 0)).rgb;
+        if (!sky && cMurk.w > 0 && dist < 60.0) {
+            // the surface normal from the depth's neighbours (the nearer of
+            // each pair, so edges do not smear)
+            float3 xa = ViewAt(px + float2(1, 0), Opaque(px + float2(1, 0))) - p;
+            float3 xb = p - ViewAt(px - float2(1, 0), Opaque(px - float2(1, 0)));
+            float3 ya = ViewAt(px + float2(0, 1), Opaque(px + float2(0, 1))) - p;
+            float3 yb = p - ViewAt(px - float2(0, 1), Opaque(px - float2(0, 1)));
+            float3 nv = normalize(cross(abs(xa.z) < abs(xb.z) ? xa : xb, abs(ya.z) < abs(yb.z) ? ya : yb));
+            if (dot(nv, p) > 0)
+                nv = -nv;                                        // toward the camera
+            float up = dot(cV2W[2].xyz, nv);
+            float3 wp = float3(dot(cV2W[0], float4(p, 1)), dot(cV2W[1], float4(p, 1)), dot(cV2W[2], float4(p, 1)));
+            float2 cuv = wp.xy * 0.12 + wp.z * 0.05;
+            float lod = saturate(dist / 45.0) * 3.0;
+            float2 a = tex2Dlod(sWave, float4(cuv + t * float2(0.031, 0.017), 0, lod)).xy;
+            float2 b = tex2Dlod(sWave, float4(cuv * 1.37 - t * float2(0.022, 0.033), 0, lod)).xy;
+            float web = pow(saturate(1.0 - abs(a.x + a.y - b.x - b.y) * 1.7), 4);
+            float atten = saturate(1.0 - dist / 60.0) * saturate(up * 1.6 - 0.2) * cSun.w * cMurk.w;
+            col += (web - 0.18) * atten * (col * 0.45 + cSunCol.rgb * 0.035);
+        }
+    }
+    float3 through = exp(-dist * cCount.y * float3(1.7, 1.0, 0.8));
+    col = lerp(murk, col, through);
     return float4(col, 1);
 }
