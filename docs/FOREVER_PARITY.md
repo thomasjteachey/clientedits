@@ -52,7 +52,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Ground clutter, object/LOD detail | Much higher density and range | Density 256, grass 300 yd, detail 300 % (1.00095, `docs/GROUND_DETAIL_RE.md`) | LIVE |
 | Outline mode | Outlines units/objects | Target and mouseover, visible parts only (1.00100, `docs/OUTLINE_RE.md`); objects not | LIVE |
 | Render scale, resampling | Percentage, FSR 1.0 (no DLSS) | Percentage 50-100 with FSR 1.0 (`docs/RENDER_SCALE.md`); no supersampling; untested in a client | DONE |
-| HDR output | Native, off by default, console only | 8-bit D3D9 output | MISSING |
+| HDR output | Native, off by default, console only | 8-bit D3D9 output; possible for players on DXVK (see [HDR on DXVK](#hdr-on-dxvk)) | MISSING |
 | Depth of field, motion blur | Not found in any source | none | no gap |
 | HD character models, textures | HD/SD switch | asset conversion, out of scope | excluded |
 
@@ -70,7 +70,48 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Render scale + FSR 1.0 | Built (`src/renderscale.cpp`, `docs/RENDER_SCALE.md`). Supersampling above 100 % is left | S | Supersampling only if wanted |
 | Brightness / contrast | Two sliders in the existing grading draw | S | Yes, with render scale |
 | Outline mode | Redraw the target / mouseover model's draws into a mask (as `water.cpp` does for liquid), edge filter in postfx | M | Yes |
-| HDR output | D3D9 cannot present HDR10 from this device; would need a D3D9Ex/11 present path and float scene targets | L | No |
+| HDR output | Plain D3D9 cannot present HDR10. Under DXVK it can: [HDR on DXVK](#hdr-on-dxvk) | L | After a client test pass; DXVK players only |
+
+## HDR on DXVK
+
+Checked 2026-12-20 against DXVK master (`src/d3d9/d3d9_interfaces.h`); latest
+release 3.2.1 (8 Dec), so 3.1.1 should have it too.
+D3D9 has no HDR API, but DXVK's d3d9 adds `ID3D9VkExtSwapchain`
+(uuid `13776e93-4aa9-430a-a4ec-fe9e281181d5`), reachable by QueryInterface on the
+swapchain:
+
+```
+BOOL    CheckColorSpaceSupport(VkColorSpaceKHR ColorSpace);
+HRESULT SetColorSpace(VkColorSpaceKHR ColorSpace);
+HRESULT SetHDRMetaData(const VkHdrMetadataEXT* pHDRMetadata);
+HRESULT GetCurrentOutputDesc(D3D9VkExtOutputMetadata* pOutputDesc); // primaries, min/max nits
+void    UnlockAdditionalFormats();
+```
+
+The header does not say which formats `UnlockAdditionalFormats` unlocks
+(presumably 10-bit and FP16 back buffers). Check that before relying on it.
+
+**Plan (size L):**
+
+1. At device creation, QueryInterface the swapchain for `ID3D9VkExtSwapchain`;
+   none = native D3D9, stay SDR. Otherwise `UnlockAdditionalFormats`, a 10-bit
+   (or FP16) back buffer, `CheckColorSpaceSupport` +
+   `SetColorSpace(VK_COLOR_SPACE_HDR10_ST2084_EXT)`, metadata from
+   `GetCurrentOutputDesc`.
+2. Render the world into an FP16 target instead of the 8-bit back buffer (as
+   `lighting.cpp` already swaps the depth buffer); otherwise everything above 1
+   is clipped before we see it.
+3. The post chain (`postfx.cpp`: bloom, exposure, tone curve) maps to the
+   display's real peak in PQ instead of into 0..1.
+4. Draw the UI after it at a paper-white level (a slider, ~200 nits).
+
+**What it buys:** the 3.3.5 shaders saturate their lighting, so ordinary
+surfaces stay as they are. The gain is the sky and sun, bloom, additive spell
+and fire effects, and water glints, where Forever's HDR shows.
+
+**Limits:** DXVK players only (the launcher would ship DXVK's d3d9.dll as an
+option), Windows HDR must be on, and DXVK may also need `DXVK_HDR=1`
+(unconfirmed for d3d9). Native D3D9 players keep the SDR path.
 
 ## Suggested order
 
