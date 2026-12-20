@@ -51,7 +51,7 @@ float4 cLight    : register(c4);    // toward the light, view (xyz); specular we
 float4 cLightCol : register(c5);    // the direct light colour (rgb), its luminance (w)
 float4 cAmbient  : register(c6);    // the ambient colour (rgb), its luminance (w)
 float4 cMat      : register(c7);    // bump height (yd per unit log luma), shine, fade start, 1/(fade end - start)
-float4 cMat2     : register(c8);    // roughness scale, max diffuse gain, debug view (0 off, 1 normal, 2 specular, 3 roughness, 4 G-buffer), 0
+float4 cMat2     : register(c8);    // roughness scale, max diffuse gain, debug view (0 off, 1 normal, 2 specular, 3 roughness, 4 G-buffer), smoothing radius (yd)
 float4 cMap      : register(c9);    // G-buffer on (x), map strength (y), map fade start (z), 1/(map fade end - start) (w)
 
 float4 VS(float4 pos : POSITION) : POSITION
@@ -79,6 +79,40 @@ float Height(float3 c)
 {
     float l = dot(c, float3(0.299, 0.587, 0.114));
     return log(l + 0.02);
+}
+
+// The geometric normal is one triangle's; on a low-poly model the sheen and the
+// detail's shade then stepped from face to face. Measured over cMat2.w yards
+// instead (taps on each side along x / y and the diagonals, kept only near the
+// face's own plane), it turns smoothly over face edges, as a vertex normal does.
+// Same as lighting_shaders.hlsl's SmoothNormal.
+float3 SmoothTangent(float2 p, float3 P, float3 Nf, float2 o)
+{
+    float za = ViewZ(p + o), zb = ViewZ(p - o);
+    float3 a = ViewPos(p + o, za) - P, b = P - ViewPos(p - o, zb);
+    float wa = za < kSky * 0.5 ? saturate((0.6 - abs(dot(Nf, a)) * rsqrt(max(dot(a, a), 1e-8))) * 4) : 0;
+    float wb = zb < kSky * 0.5 ? saturate((0.6 - abs(dot(Nf, b)) * rsqrt(max(dot(b, b), 1e-8))) * 4) : 0;
+    float3 ray = ViewPos(p + o, 1.0);
+    float rn = dot(Nf, ray);
+    float3 t = abs(rn) > 1e-5 ? ray * (dot(Nf, P) / rn) - P : a;
+    float sw = wa + wb;
+    float3 s = sw > 1e-4 ? (a * wa + b * wb) / sw : t;
+    return lerp(t, s, saturate(sw));
+}
+
+float3 SmoothNormal(float2 p, float3 P, float3 Nf)
+{
+    float px = cMat2.w * cProj.x * 0.5 * cViewport.z / P.z;  // the radius in pixels
+    if (cMat2.w <= 0 || px < 1.5)
+        return Nf;
+    px = min(px, 48.0);
+    float pd = px * 0.70710678;
+    float3 n1 = cross(SmoothTangent(p, P, Nf, float2(px, 0)), SmoothTangent(p, P, Nf, float2(0, px)));
+    float3 n2 = cross(SmoothTangent(p, P, Nf, float2(pd, pd)), SmoothTangent(p, P, Nf, float2(pd, -pd)));
+    n1 *= dot(n1, Nf) < 0 ? -1 : 1;
+    n2 *= dot(n2, Nf) < 0 ? -1 : 1;
+    float3 n = n1 * rsqrt(max(dot(n1, n1), 1e-20)) + n2 * rsqrt(max(dot(n2, n2), 1e-20));
+    return dot(n, n) > 1e-8 && dot(normalize(n), Nf) > 0.5 ? normalize(n) : Nf;
 }
 
 float4 PS_Material(float2 vpos : VPOS) : COLOR
@@ -111,6 +145,7 @@ float4 PS_Material(float2 vpos : VPOS) : COLOR
 
     float3 N = normalize(cross(dPdy, dPdx));
     if (dot(N, P) > 0) N = -N;                  // toward the camera
+    N = SmoothNormal(p, P, N);
 
     // fade with distance
     float fade = saturate(1.0 - (z - cMat.z) * cMat.w) * keep;

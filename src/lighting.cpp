@@ -186,6 +186,7 @@ static int   g_shSteps       = 16;
 static float g_shFadeStart   = 80.0f;
 static float g_shFadeEnd     = 200.0f;
 static float g_normalBias    = 0.05f;
+static float g_normalSmooth  = 0.3f;   // yards the sun/point-light normal is measured over (0 = per triangle)
 static int   g_indoorShadows = 0;
 static int   g_smEnabled     = 1;     // the sun shadow map (replaces the client's own)
 static int   g_smSize        = 2048;  // texels per cascade side
@@ -434,6 +435,7 @@ static void ReadSettings()
     g_shFadeStart   = IniFloat("ShadowFadeStart", 80.0f, 1.0f, 2000.0f);
     g_shFadeEnd     = IniFloat("ShadowFadeEnd",   200.0f, 1.0f, 2000.0f);
     g_normalBias    = IniFloat("NormalBias",      0.05f, 0.0f, 1.0f);
+    g_normalSmooth  = IniFloat("NormalSmooth",    0.3f,  0.0f, 2.0f);
     g_indoorShadows = IniInt  ("IndoorShadows",   0,     0, 1);
     g_smEnabled     = IniInt  ("ShadowMap",       1,     0, 1);
     g_smSize        = IniInt  ("ShadowMapSize",   2048,  512, 4096);
@@ -4111,7 +4113,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         { g_aoFadeStart, g_aoFadeEnd, g_shFadeStart, g_shFadeEnd },
         { in.ambL, in.dirL, (float)g_debug, (float)(g_frameNo & 63) },
         { (float)g_lowW, (float)g_lowH, 1.0f / g_lowW, 1.0f / g_lowH },
-        { (float)g_aoSamples, (float)g_shSteps, g_normalBias, 0.0f },
+        { (float)g_aoSamples, (float)g_shSteps, g_normalBias, g_normalSmooth },
         { use[0].rowU[0], use[0].rowU[1], use[0].rowU[2], use[0].rowU[3] },
         { use[0].rowV[0], use[0].rowV[1], use[0].rowV[2], use[0].rowV[3] },
         { use[0].rowD[0], use[0].rowD[1], use[0].rowD[2], use[0].rowD[3] },

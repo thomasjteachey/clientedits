@@ -124,6 +124,57 @@ float3 NormalAt(float2 pixel, float3 p, out float slope)
     return dot(n, p) > 0 ? -n : n;      // face the camera
 }
 
+// NormalAt's normal is one triangle's: on a low-poly model (a tauren's belly,
+// a pauldron) every face got its own N.L, so the sun's shade stepped from face
+// to face where the game's own lighting is smooth (per vertex). SmoothNormal
+// measures the surface over cCounts.w yards instead of one pixel: steps to taps
+// that far away on each side, along x / y and along both diagonals. As the
+// pixel moves, those taps slide across the faces, so the normal turns smoothly
+// over a face edge as a vertex normal does. A tap counts only while it lies near
+// the pixel's own face plane (within about 20-37 degrees), so a box's corner, a
+// silhouette or an object in front stays out; with neither side usable an axis
+// takes the face plane's own step.
+float3 SmoothTangent(float2 pixel, float3 p, float3 nf, float2 o)
+{
+    float2 pa = pixel + o, pb = pixel - o;
+    float da = DepthAt(pa), db = DepthAt(pb);
+    float3 a = ViewAt(pa, da) - p, b = p - ViewAt(pb, db);
+    float wa = (InViewport(pa) && !IsSky(da)) ? saturate((0.6 - abs(dot(nf, a)) * rsqrt(max(dot(a, a), 1e-8))) * 4) : 0;
+    float wb = (InViewport(pb) && !IsSky(db)) ? saturate((0.6 - abs(dot(nf, b)) * rsqrt(max(dot(b, b), 1e-8))) * 4) : 0;
+    // the face plane's own step to the same pixel
+    float2 ndc = PixelToNdc(pa);
+    float3 ray = float3((ndc.x - cProj.z) / cProj.x, (ndc.y - cProj.w) / cProj.y, 1.0);
+    float rn = dot(nf, ray);
+    float3 t = abs(rn) > 1e-5 ? ray * (dot(nf, p) / rn) - p : a;
+    float sw = wa + wb;
+    float3 s = sw > 1e-4 ? (a * wa + b * wb) / sw : t;
+    return lerp(t, s, saturate(sw));
+}
+
+float3 SmoothNormal(float2 pixel, float3 p, float3 nf)
+{
+    float px = cCounts.w * cProj.x * 0.5 * cViewport.z / p.z;   // the radius in pixels
+    if (cCounts.w <= 0 || px < 1.5)
+        return nf;
+    px = min(px, 48.0);
+    float pd = px * 0.70710678;
+    float3 sx = SmoothTangent(pixel, p, nf, float2(px, 0));
+    float3 sy = SmoothTangent(pixel, p, nf, float2(0, px));
+    float3 s1 = SmoothTangent(pixel, p, nf, float2(pd, pd));
+    float3 s2 = SmoothTangent(pixel, p, nf, float2(pd, -pd));
+    float3 n1 = cross(sx, sy), n2 = cross(s1, s2);
+    n1 *= dot(n1, nf) < 0 ? -1 : 1;
+    n2 *= dot(n2, nf) < 0 ? -1 : 1;
+    float3 n = n1 * rsqrt(max(dot(n1, n1), 1e-20)) + n2 * rsqrt(max(dot(n2, n2), 1e-20));
+    // never past the camera-facing side, never far from the face itself
+    return dot(n, n) > 1e-8 && dot(normalize(n), nf) > 0.5 ? normalize(n) : nf;
+}
+
+float3 SurfaceNormal(float2 pixel, float3 p, out float slope)
+{
+    return SmoothNormal(pixel, p, NormalAt(pixel, p, slope));
+}
+
 // The texture's own bumps on that normal, where normalmaps.cpp's G-buffer has
 // them (rg = the height's slope along screen x / y * 0.25 + 0.5, a = written):
 // the same surface-gradient bump as materials.cpp's pass, with the pixel's
@@ -189,7 +240,7 @@ float4 PS_Occlusion(float2 vpos : VPOS) : COLOR
 
     float3 p = ViewAt(pixel, d);
     float slope;
-    float3 n = NormalAt(pixel, p, slope);
+    float3 n = NormalAt(pixel, p, slope);   // the face: a tilted normal would sink AO samples into it
     // the sample's own pixel is up to ~half a pixel off on each axis, the depth
     // it reads another half: about two pixels of slope, plus a little per yard
     float surfaceBias = 0.02 + p.z * 0.001 + slope * 2.0;
@@ -476,7 +527,7 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     // from the sun is already lit by ambient alone, so it is left as it is.
     float3 p = ViewAt(pixel, d);
     float slope;
-    float3 n = NormalAt(pixel, p, slope);
+    float3 n = SurfaceNormal(pixel, p, slope);
     float ndl = dot(n, cSun.xyz);
     float mapVis = 1;
     float sun = 1;
@@ -548,7 +599,7 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
         return float4(0, 0, 0, 1);
     float3 p = ViewAt(pixel, d);
     float slope;
-    float3 n = DetailNormal(pixel, p, NormalAt(pixel, p, slope));
+    float3 n = DetailNormal(pixel, p, SurfaceNormal(pixel, p, slope));
     float3 sum = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
         float4 lp = cPointPos[i];
@@ -667,7 +718,7 @@ float4 PS_GI(float2 vpos : VPOS) : COLOR
     if (p.z >= cFades.y)
         return float4(0, 0, 0, 1);
     float slope;
-    float3 n = DetailNormal(pixel, p, NormalAt(pixel, p, slope));
+    float3 n = DetailNormal(pixel, p, SurfaceNormal(pixel, p, slope));
     float radius = cGI.x;
     float reach = clamp(radius / p.z * cProj.y * 0.5 * cViewport.w, 4.0, 0.3 * cViewport.w);
     float2 cell = fmod(floor(vpos), 4.0);

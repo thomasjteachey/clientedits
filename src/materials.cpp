@@ -108,6 +108,7 @@ static float g_shine      = 1.0f;      // [Materials] Shine (the page's slider, 
 static float g_bumpScale  = 0.025f;    // yards of height per unit of log luma, at Bumps 1
 static float g_roughScale = 6.0f;      // local contrast (log luma) -> roughness
 static float g_maxGain    = 1.6f;      // the most the detail brightens (and 1/x darkens) a pixel
+static float g_normalSmooth = 0.3f;     // yards the normal is measured over (0 = per triangle)
 static float g_fadeStart  = 40.0f;     // detail and sheen full up to here (yards)
 static float g_fadeEnd    = 120.0f;    // ...and gone from here
 static int   g_debug      = 0;         // 1 bumped normal, 2 sheen only, 3 roughness, 4 G-buffer
@@ -245,6 +246,7 @@ static void ReadSettings()
     g_bumpScale  = IniFloat("BumpScale", 0.025f, 0.0f, 1.0f);
     g_roughScale = IniFloat("RoughScale", 6.0f, 0.0f, 100.0f);
     g_maxGain    = IniFloat("MaxGain", 1.6f, 1.0f, 4.0f);
+    g_normalSmooth = IniFloat("NormalSmooth", 0.3f, 0.0f, 2.0f);
     g_fadeStart  = IniFloat("FadeStart", 40.0f, 0.0f, 2000.0f);
     g_fadeEnd    = IniFloat("FadeEnd", 120.0f, 1.0f, 3000.0f);
     if (g_fadeEnd < g_fadeStart + 1.0f) g_fadeEnd = g_fadeStart + 1.0f;
@@ -460,7 +462,7 @@ static bool RenderMaterials(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDi
         { in.lightCol[0], in.lightCol[1], in.lightCol[2], Lum(in.lightCol) },
         { in.ambCol[0], in.ambCol[1], in.ambCol[2], Lum(in.ambCol) },
         { g_bumpScale * g_bumps, g_shine, g_fadeStart, 1.0f / (g_fadeEnd - g_fadeStart) },
-        { g_roughScale, g_maxGain, (float)g_debug, 0 },
+        { g_roughScale, g_maxGain, (float)g_debug, g_normalSmooth },
         { gbuf ? 1.0f : 0.0f, g_bumps * g_mapStrength, g_mapFadeStart, 1.0f / (g_mapFadeEnd - g_mapFadeStart) },
     };
     dev->SetPixelShaderConstantF(0, c[0], 10);
