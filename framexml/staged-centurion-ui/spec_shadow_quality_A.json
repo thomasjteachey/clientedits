@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "shadowquality",
+  "stage": "/tmp/centmode/shadowquality/stage",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "c05b93cc29eab3878b391b4c5213b4f8"
+  }
+}
