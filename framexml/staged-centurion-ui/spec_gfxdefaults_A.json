@@ -1,0 +1,1 @@
+{"name":"patch-enUS-A","change":"gfxdefaults","stage":"/tmp/gfxdef/stage","backup_dir":"/home/brokilodeluxe/patch-backups","files":{"Interface\\FrameXML\\CenturionGraphics.lua":"f5bf49ace794e2147aebe77f05b166bb","Interface\\FrameXML\\CenturionWorld.lua":"97f4f6de7c1a6167dce43e2e08cf6f96","Interface\\FrameXML\\CenturionSky.lua":"cdf9280647e74e161bc4122b2afbedb4"}}
