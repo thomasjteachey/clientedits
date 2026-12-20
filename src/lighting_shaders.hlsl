@@ -362,3 +362,54 @@ float4 PS_ShadowAlpha(float2 uv : TEXCOORD0) : COLOR
     clip(tex2D(sCaster, uv).a - cAlphaRef.x);
     return 0;
 }
+
+// ------------------------------------------------------------- point lights
+//
+// Pass 3 (PS_PointLights): the frame's point lights (torches, braziers, lamps,
+// spell lights: the ones the game itself hands its model and building vertex
+// shaders in c17..c27, harvested by lighting.cpp) lit per pixel over the world
+// viewport. The blend state is DESTCOLOR, ONE: frame += frame x gain, gain =
+// sum of light x N.L x falloff, scaled by cPointHead.z, which turns the frame's
+// colour back into a surface colour (frame / (ambient + half the direct light)),
+// so a torch at night lights the ground as much as it does at noon would.
+// Lights come in groups of 8, one draw per group, scissored to the group's
+// lights on screen. Per light: view position + radius (yards; nothing beyond,
+// 0 = an empty slot), colour, attenuation (constant, linear, quadratic: the
+// game's own 1 / (a + b d + c d^2)). A window (1 - (d/r)^2)^2 takes the light
+// smoothly to 0 at the radius.
+float4 cPointHead     : register(c21);   // 0, strength, colour-to-surface gain, debug (1 = gain as grey)
+float4 cPointPos[8]   : register(c22);   // view position (yards), radius
+float4 cPointCol[8]   : register(c30);   // colour
+float4 cPointAtt[8]   : register(c38);   // attenuation: constant, linear, quadratic
+
+float4 PS_PointLights(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = vpos + 0.5;
+    float d = DepthAt(pixel);
+    if (IsSky(d))
+        return float4(0, 0, 0, 1);
+    float3 p = ViewAt(pixel, d);
+    float slope;
+    float3 n = NormalAt(pixel, p, slope);
+    float3 sum = 0;
+    [unroll] for (int i = 0; i < 8; ++i) {
+        float4 lp = cPointPos[i];
+        float3 l = lp.xyz - p;
+        float dist2 = dot(l, l);
+        if (dist2 < lp.w * lp.w) {
+            float dist = sqrt(dist2);
+            float3 att = cPointAtt[i].xyz;
+            float fall = 1 / max(att.x + att.y * dist + att.z * dist2, 0.05);
+            float win = saturate(1 - dist2 / (lp.w * lp.w));
+            // N.L, softened: the normal rebuilt from depth is noisy at edges,
+            // and a light right on a surface should still reach it
+            float ndl = saturate(dot(n, l / max(dist, 1e-3)) * 0.85 + 0.15);
+            sum += cPointCol[i].rgb * (fall * win * win * ndl);
+        }
+    }
+    float3 gain = min(sum * cPointHead.y * cPointHead.z, 4);
+    if (cPointHead.w > 0)
+        return float4(saturate(gain * 0.25), 1);
+    clip(max(gain.r, max(gain.g, gain.b)) - 0.002);
+    return float4(gain, 1);
+}

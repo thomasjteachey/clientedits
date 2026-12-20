@@ -199,6 +199,12 @@ static float g_contactLength = 1.0f;    // the screen-space march's reach with t
 static int   g_optAO         = 1;
 static int   g_optSun        = 1;
 static int   g_optContact    = 1;
+// point lights (centurionPointLights): see "point lights" below
+static int   g_plOn          = 1;
+static float g_plStrength    = 1.0f;
+static int   g_plMax         = 32;      // lights drawn per frame, nearest first (8 per draw)
+static float g_plRadius      = 40.0f;   // no light reaches further (yards)
+static int   g_plDebug       = 0;       // 1 = the light gain as grey
 #define SM_ON (g_smEnabled && g_optSun)
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
@@ -406,6 +412,11 @@ static void ReadSettings()
     g_optAO         = IniInt  ("AmbientOcclusion", 1,    0, 1);
     g_optSun        = IniInt  ("SunShadows",      1,     0, 1);
     g_optContact    = IniInt  ("ContactShadows",  1,     0, 1);
+    g_plOn          = IniInt  ("PointLights",     1,     0, 1);
+    g_plStrength    = IniFloat("PointLightStrength", 1.0f, 0.0f, 2.0f);
+    g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
+    g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
+    g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);
     if (g_smCascades > 1 && g_smSize * 2 > 4096) g_smSize = 2048;
     if (g_aoFadeEnd <= g_aoFadeStart) g_aoFadeEnd = g_aoFadeStart + 1.0f;
     if (g_shFadeEnd <= g_shFadeStart) g_shFadeEnd = g_shFadeStart + 1.0f;
@@ -606,7 +617,7 @@ static bool  g_layoutBad[3];          // its projection did not look like the cl
 static bool  g_saidLayoutBad[3];
 
 // --- vertex shader classification (pointer -> layout), filled at creation
-struct VsSlot { const void* key; BYTE layout; };
+struct VsSlot { const void* key; BYTE layout; BYTE lights; };   // lights: point lights it reads (c17..c27)
 static VsSlot g_vsSlots[8192];
 static unsigned g_vsClassified[3];
 
@@ -1182,9 +1193,100 @@ static void CaptureLightDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE
 }
 
 // --- the device hooks
+// ============================================================ point lights
+// The game lights its models and buildings per vertex with up to 4 (models) or
+// 2 (buildings) point lights each, picked by the engine from the M2 light blocks
+// and the map's lights around the object, already animated (flicker, colour
+// tracks). It hands them to the vertex shaders (Diffuse_*, MapObjDiffuse_*) in
+// fixed registers (docs/POINT_LIGHTS_RE.md):
+//   c17..c20 colour, c21..c24 position (the shader's view space, the same space
+//   c2..c5 project), c25 / c26 / c27 attenuation: constant, linear, quadratic,
+//   one light per component: light = colour x N.L / (a + b d + c d^2).
+// Each draw with such a shader adds its lights to the frame's list (duplicates
+// merged; Present starts a new list); the pass after the composite lights every
+// pixel with them (PS_PointLights), so terrain, buildings and models all get
+// them per pixel. Only draws in the world camera's projection count.
+struct PlLight {
+    float L[3], col[3], att[3];
+    float c2[4], c3[4], c5[4];     // the draw's projection columns (x, y, w)
+};
+enum { kPlCap = 128 };
+static PlLight g_pl[kPlCap];
+static int     g_plCount = 0;
+static float   g_plC[28][4];       // the vertex shader constants c0..c27 as last set
+static bool    g_plDirty = false;  // c17..c27 changed since the last harvest
+static BYTE    g_curPl = 0;        // lights the bound vertex shader reads
+static unsigned g_plHarvests = 0, g_plDropped = 0;
+static IDirect3DPixelShader9* g_psPl = NULL;
+
+// Point lights a vertex shader reads: n when it reads c21..c(20+n) and c25..c27.
+static BYTE PlClassifyVs(const DWORD* code)
+{
+    DWORD ver = code[0];
+    if (ver != 0xFFFE0200 && ver != 0xFFFE0300) return 0;
+    int top = 0;
+    bool att = false;
+    const DWORD* t = code + 1;
+    for (int guard = 0; *t != 0x0000FFFF && guard < 16384; ++guard) {
+        DWORD tok = *t, op = tok & 0xFFFF;
+        if (op == 0xFFFE) { t += 1 + ((tok >> 16) & 0x7FFF); continue; }
+        DWORD len = (tok >> 24) & 0x0F;
+        if (op != 0x51 && op != 0x52 && op != 0x53 && op != 0x1F)    // def, defi, defb, dcl: no reads
+            for (DWORD i = 1; i <= len; ++i) {
+                DWORD r = t[i];
+                DWORD type = ((r >> 28) & 7) | ((r >> 8) & 0x18), num = r & 0x7FF;
+                if (type != 2) continue;                  // D3DSPR_CONST
+                if (num >= 21 && num <= 24 && (int)num - 20 > top) top = num - 20;
+                if (num >= 25 && num <= 27) att = true;
+            }
+        t += 1 + len;
+    }
+    return att ? (BYTE)top : 0;
+}
+
+static void PlConst(UINT start, const float* p, UINT count)
+{
+    if (start >= 28) return;
+    UINT n = start + count > 28 ? 28 - start : count;
+    memcpy(g_plC[start], p, n * 16);
+    if (start + n > 17) g_plDirty = true;
+}
+
+static void PlHarvest()
+{
+    if (!g_plDirty) return;
+    g_plDirty = false;
+    ++g_plHarvests;
+    for (int i = 0; i < g_curPl && i < 4; ++i) {
+        const float* col = g_plC[17 + i];
+        float m = col[0] > col[1] ? col[0] : col[1];
+        if (col[2] > m) m = col[2];
+        if (!(m > 0.004f) || m > 1000.0f) continue;          // an empty slot (or garbage)
+        float a = g_plC[25][i], b = g_plC[26][i], q = g_plC[27][i];
+        if (!(b > 0.0f || q > 0.0f) || !_finite(a + b + q)) continue;   // no falloff: not a point light
+        const float* L = g_plC[21 + i];
+        if (!_finite(L[0] + L[1] + L[2])) continue;
+        int j = 0;
+        for (; j < g_plCount; ++j) {
+            const PlLight& h = g_pl[j];
+            if (fabsf(h.L[0] - L[0]) < 0.05f && fabsf(h.L[1] - L[1]) < 0.05f && fabsf(h.L[2] - L[2]) < 0.05f &&
+                fabsf(h.col[0] - col[0]) < 0.01f && fabsf(h.col[1] - col[1]) < 0.01f &&
+                fabsf(h.col[2] - col[2]) < 0.01f)
+                break;
+        }
+        if (j < g_plCount) continue;
+        if (g_plCount >= kPlCap) { ++g_plDropped; continue; }
+        PlLight& h = g_pl[g_plCount++];
+        memcpy(h.L, L, 12); memcpy(h.col, col, 12);
+        h.att[0] = a; h.att[1] = b; h.att[2] = q;
+        memcpy(h.c2, g_plC[2], 16); memcpy(h.c3, g_plC[3], 16); memcpy(h.c5, g_plC[5], 16);
+    }
+}
+
 static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
     HRESULT hr = g_realPresent(d, a, b, w, r);
+    g_plCount = 0;                     // point lights: a new frame's list
     // a recording the game's shadow scene started this frame (it ran after our
     // pass) is kept: the frame it belongs to is the next one
     __try {
@@ -1291,6 +1393,7 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
     }
     if (g_capturing && !g_inPass)
         CaptureDraw(d, false, p, 0, 0, 0, start, count);
+    if (g_curPl && !g_inPass) PlHarvest();
     return g_realDrawPrim(d, p, start, count);
 }
 
@@ -1303,6 +1406,7 @@ static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, IN
     }
     if (g_capturing && !g_inPass)
         CaptureDraw(d, true, p, base, minIndex, numVerts, start, count);
+    if (g_curPl && !g_inPass) PlHarvest();
     return g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
 }
 
@@ -1313,7 +1417,9 @@ static HRESULT __stdcall CreateVSHook(IDirect3DDevice9* d, const DWORD* code, ID
         BYTE layout = kLayoutNone;
         __try { layout = ClassifyVs(code); } __except (EXCEPTION_EXECUTE_HANDLER) { layout = kLayoutNone; }
         VsSlot* s = VsFind(*out, true);
-        if (s) s->layout = layout;
+        BYTE pl = 0;
+        __try { pl = PlClassifyVs(code); } __except (EXCEPTION_EXECUTE_HANDLER) { pl = 0; }
+        if (s) { s->layout = layout; s->lights = pl; }
         ++g_vsClassified[layout];
     }
     return hr;
@@ -1324,11 +1430,13 @@ static HRESULT __stdcall SetVSHook(IDirect3DDevice9* d, IDirect3DVertexShader9* 
     g_curVs = vs;
     VsSlot* s = vs ? VsFind(vs, false) : NULL;
     g_curLayout = s ? s->layout : kLayoutNone;
+    g_curPl = s ? s->lights : 0;
     return g_realSetVS(d, vs);
 }
 
 static HRESULT __stdcall SetConstFHook(IDirect3DDevice9* d, UINT start, const float* p, UINT count)
 {
+    if (p && !g_inPass && start < 28) PlConst(start, p, count);
     if (g_capturing && !g_inPass && p && start < 256) {
         UINT n = start + count > 256 ? 256 - start : count;
         memcpy(g_capRunF[start], p, n * 16);
@@ -2150,6 +2258,8 @@ static bool EnsureObjects(IDirect3DDevice9* dev, UINT depthW, UINT depthH)
         return false;
     if (!g_psCount && FAILED(dev->CreatePixelShader((const DWORD*)kLightingCount, &g_psCount)))
         return false;
+    if (!g_psPl && FAILED(dev->CreatePixelShader((const DWORD*)kLightingPointLights, &g_psPl)))
+        return false;
     if (!g_cqOff && !g_cq[0][0]) {
         if (FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, NULL))) {
             g_cqOff = true;
@@ -2482,6 +2592,142 @@ static void HarvestCounts(int slot)
 // occlusion pass, the composite. depth is the bound depth surface (rebound at the
 // end), rt the world's colour target. Everything else comes back from the state
 // block. false = the pass objects could not be made.
+// The frame's point lights, in this frame's view, nearest first, 8 per draw,
+// each draw scissored to its lights on screen. base = the composite's c0..c3.
+struct PlUse { float v[3], r, col[3], att[3], order; };
+static int g_plLastUsed = 0, g_plLastOther = 0;
+
+static int PlPrepare(const FrameInputs& in, PlUse* use, int cap)
+{
+    const float p0 = in.proj[0], p5 = in.proj[5], p8 = in.proj[8], p9 = in.proj[9];
+    int n = 0, other = 0;
+    if (!(fabsf(p0) > 1e-4f) || !(fabsf(p5) > 1e-4f)) return 0;
+    for (int i = 0; i < g_plCount; ++i) {
+        const PlLight& h = g_pl[i];
+        if (fabsf(h.c2[0] - p0) > 0.02f * fabsf(p0) || fabsf(h.c3[1] - p5) > 0.02f * fabsf(p5)) {
+            ++other;                   // another camera (a portrait, the shadow scene)
+            continue;
+        }
+        // the draw's view space -> ours: clip w is our view z, clip x = p0 x + p8 z
+        float k = sqrtf(h.c5[0] * h.c5[0] + h.c5[1] * h.c5[1] + h.c5[2] * h.c5[2]);
+        if (!(k > 1e-4f)) continue;
+        float w = (h.c5[0] * h.L[0] + h.c5[1] * h.L[1] + h.c5[2] * h.L[2] + h.c5[3]) / k;
+        float x = (h.c2[0] * h.L[0] + h.c2[1] * h.L[1] + h.c2[2] * h.L[2] + h.c2[3]) / k;
+        float y = (h.c3[0] * h.L[0] + h.c3[1] * h.L[1] + h.c3[2] * h.L[2] + h.c3[3]) / k;
+        PlUse u;
+        u.v[0] = (x - p8 * w) / p0;
+        u.v[1] = (y - p9 * w) / p5;
+        u.v[2] = w;
+        // radius: where colour / attenuation falls to 2% of full
+        float m = h.col[0] > h.col[1] ? h.col[0] : h.col[1];
+        if (h.col[2] > m) m = h.col[2];
+        float a = h.att[0], b = h.att[1], q = h.att[2], K = m / 0.02f;
+        if (a >= K) continue;          // too faint anywhere
+        float r = q > 1e-6f ? (-b + sqrtf(b * b + 4 * q * (K - a))) / (2 * q) : (K - a) / b;
+        if (!_finite(r) || r < 0.05f) continue;
+        u.r = r < g_plRadius ? r : g_plRadius;
+        if (u.v[2] + u.r < 0.1f) continue;                    // behind the camera
+        float dist = sqrtf(u.v[0] * u.v[0] + u.v[1] * u.v[1] + u.v[2] * u.v[2]);
+        if (dist - u.r > in.farLimit) continue;
+        u.order = dist - u.r;
+        memcpy(u.col, h.col, 12);
+        memcpy(u.att, h.att, 12);
+        // nearest first; past the cap, the farthest goes
+        int at = n < cap ? n++ : cap;
+        if (at == cap) {
+            if (u.order >= use[cap - 1].order) continue;
+            at = cap - 1;
+        }
+        while (at > 0 && use[at - 1].order > u.order) { use[at] = use[at - 1]; --at; }
+        use[at] = u;
+    }
+    g_plLastOther = other;
+    return n;
+}
+
+// The light's sphere on screen (pixels), or the whole viewport when it reaches
+// the near plane.
+static RECT PlScreenRect(const FrameInputs& in, const PlUse& u)
+{
+    const D3DVIEWPORT9& vp = in.vp;
+    RECT full = { (LONG)vp.X, (LONG)vp.Y, (LONG)(vp.X + vp.Width), (LONG)(vp.Y + vp.Height) };
+    if (u.v[2] - u.r < 0.2f) return full;
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    for (int c = 0; c < 8; ++c) {
+        float px = u.v[0] + ((c & 1) ? u.r : -u.r), py = u.v[1] + ((c & 2) ? u.r : -u.r),
+              pz = u.v[2] + ((c & 4) ? u.r : -u.r);
+        float nx = px / pz * in.proj[0] + in.proj[8], ny = py / pz * in.proj[5] + in.proj[9];
+        x0 = nx < x0 ? nx : x0; x1 = nx > x1 ? nx : x1;
+        y0 = ny < y0 ? ny : y0; y1 = ny > y1 ? ny : y1;
+    }
+    RECT r;
+    r.left   = (LONG)floorf((x0 * 0.5f + 0.5f) * vp.Width + vp.X);
+    r.right  = (LONG)ceilf((x1 * 0.5f + 0.5f) * vp.Width + vp.X);
+    r.top    = (LONG)floorf((0.5f - y1 * 0.5f) * vp.Height + vp.Y);
+    r.bottom = (LONG)ceilf((0.5f - y0 * 0.5f) * vp.Height + vp.Y);
+    if (r.left < full.left) r.left = full.left;
+    if (r.top < full.top) r.top = full.top;
+    if (r.right > full.right) r.right = full.right;
+    if (r.bottom > full.bottom) r.bottom = full.bottom;
+    return r;
+}
+
+static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, const float* base)
+{
+    g_plLastUsed = 0;
+    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f || !g_plCount)
+        return;
+    PlUse use[32];
+    int n = PlPrepare(in, use, g_plMax < 32 ? g_plMax : 32);
+    g_plLastUsed = n;
+    if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
+        Log("frame %lu: point lights: %d harvested (%u harvests, %u dropped), %d in another camera, %d drawn%s",
+            g_frameNo, g_plCount, g_plHarvests, g_plDropped, g_plLastOther, n,
+            n ? "" : " (none in reach)");
+    if (!n) return;
+    // the frame's colour back to a surface colour: what the sun and sky light it with
+    float lit = in.ambL + 0.5f * in.dirL;
+    float toSurface = 1.0f / (lit > 0.25f ? lit : 0.25f);
+    dev->SetPixelShader(g_psPl);
+    dev->SetPixelShaderConstantF(0, base, 4);
+    float head[4] = { 0, g_plStrength, toSurface, g_plDebug ? 1.0f : 0.0f };
+    dev->SetPixelShaderConstantF(21, head, 1);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    if (g_plDebug) {
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    } else {
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+    }
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, g_plDebug ? FALSE : TRUE);
+    for (int g = 0; g < n; g += 8) {
+        float pos[8][4] = {}, col[8][4] = {}, att[8][4] = {};
+        RECT rc = { 0x7FFFFFFF, 0x7FFFFFFF, -0x7FFFFFFF, -0x7FFFFFFF };
+        for (int i = 0; i < 8 && g + i < n; ++i) {
+            const PlUse& u = use[g + i];
+            pos[i][0] = u.v[0]; pos[i][1] = u.v[1]; pos[i][2] = u.v[2]; pos[i][3] = u.r;
+            col[i][0] = u.col[0]; col[i][1] = u.col[1]; col[i][2] = u.col[2];
+            att[i][0] = u.att[0]; att[i][1] = u.att[1]; att[i][2] = u.att[2];
+            RECT r = PlScreenRect(in, u);
+            if (r.left < rc.left) rc.left = r.left;
+            if (r.top < rc.top) rc.top = r.top;
+            if (r.right > rc.right) rc.right = r.right;
+            if (r.bottom > rc.bottom) rc.bottom = r.bottom;
+        }
+        if (rc.right <= rc.left || rc.bottom <= rc.top) continue;
+        dev->SetScissorRect(&rc);
+        dev->SetPixelShaderConstantF(22, &pos[0][0], 8);
+        dev->SetPixelShaderConstantF(30, &col[0][0], 8);
+        dev->SetPixelShaderConstantF(38, &att[0][0], 8);
+        DrawFullScreen(dev);
+        if (g_plDebug) break;          // the grey view shows the nearest 8
+    }
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+}
+
 static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDirect3DTexture9* depthTex,
                            const D3DSURFACE_DESC& dd, IDirect3DSurface9* rt, const FrameInputs& in)
 {
@@ -2722,6 +2968,9 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         g_cqSlot = (slot + 1) % kCountRing;
     }
 
+    // pass 3: point lights (the state of pass 2 stands: viewport, depth in s0)
+    RenderPointLights(dev, in, &c[0][0]);
+
     // put everything back
     dev->SetTexture(0, NULL);
     dev->SetTexture(1, NULL);
@@ -2735,6 +2984,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         g_curVs = vs;
         VsSlot* s = vs ? VsFind(vs, false) : NULL;
         g_curLayout = s ? s->layout : kLayoutNone;
+        g_curPl = s ? s->lights : 0;
         if (vs) vs->Release();
     }
     DropRecording();
@@ -2914,7 +3164,7 @@ static void __cdecl Lighting_Frame()
         PollControls();
         StockShadows(g_active && SM_ON && g_smHooked && g_ownDepth &&
                      !(g_layoutBad[kLayoutT] && g_layoutBad[kLayoutR]));
-        if (!g_active || (!g_optAO && !g_optSun && !g_optContact))
+        if (!g_active || (!g_optAO && !g_optSun && !g_optContact && !(g_plOn && g_plMax > 0)))
             return;
         BYTE* gx = kGxDevice;
         if (!gx)
@@ -2926,7 +3176,7 @@ static void __cdecl Lighting_Frame()
             // A device we did not create (d3d9ex, or created before us): forget
             // the old objects (their device is gone) and watch its Reset.
             g_lowTex = NULL; g_lowSurf = NULL; g_state = NULL;
-            g_decl = NULL; g_vs = NULL; g_psOcc = NULL; g_psCmp = NULL; g_psCount = NULL;
+            g_decl = NULL; g_vs = NULL; g_psOcc = NULL; g_psCmp = NULL; g_psCount = NULL; g_psPl = NULL;
             memset(g_cq, 0, sizeof(g_cq));
             memset(g_cqUsed, 0, sizeof(g_cqUsed));
             g_lowW = g_lowH = 0;
