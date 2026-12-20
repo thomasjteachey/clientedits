@@ -310,7 +310,7 @@ end
 local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel", "Lighting", PARENT, "Lighting",
 	"Shadows and occlusion from the sun, the moon and everything nearby.",
 	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
-	  centurionShadowQuality = "2.00" });
+	  centurionShadowQuality = "2.00", centurionGI = "1" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -334,6 +334,16 @@ if ( Get("centurionShadowQuality") ) then
 	quality:HookScript("OnValueChanged", function(self, value)
 		_G[self:GetName().."Text"]:SetText("Sun shadow quality: "..(QUALITY[math.floor(value + 0.5)] or "High"));
 	end);
+end
+
+-- Right column: bounce light (lighting.cpp), on a DLL that has it.
+if ( Get("centurionGI") ) then
+	local light = lighting:Header("Light", shadows, 200, 0);
+	light:ClearAllPoints();
+	light:SetPoint("TOPLEFT", shadows, "TOPLEFT", 200, 0);
+	lighting:Check("BounceLight", "centurionGI", "Bounced light",
+		"Light bounces: a sunlit wall warms the ground beside it, and colours carry onto what stands near them.\n\n"..
+		"Costs some frame rate.", light, -2, -6);
 end
 
 -- ---------------------------------------------------------------------- Image

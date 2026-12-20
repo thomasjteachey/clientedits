@@ -218,6 +218,12 @@ static int   g_farModels     = 0;       // the far map also takes the camera's m
 static float g_softSun       = 0.045f;  // penumbra yards per yard between caster and receiver
 static int   g_softTaps      = 0;       // 0 = the fixed 3x3 filter
 static float g_softRadius    = 6.0f;    // the widest penumbra radius (texels)
+// bounce light (centurionGI, [Lighting] GI): screen space, at the pass-1 size
+static int   g_giOn          = 1;
+static float g_giStrength    = 1.0f;
+static float g_giRadius      = 5.0f;    // yards light is gathered from
+static int   g_giSamples     = 16;
+static int   g_giDebug       = 0;       // 1 = the gathered light alone
 #define SM_ON (g_smEnabled && g_optSun)
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
@@ -297,6 +303,12 @@ static IDirect3DTexture9*      g_farTex    = NULL;   // the far map (INTZ, its o
 static IDirect3DSurface9*      g_farSurf   = NULL;
 static IDirect3DSurface9*      g_farColor  = NULL;
 static UINT                    g_farW = 0;
+static IDirect3DTexture9*      g_giSrcTex = NULL, *g_giTex = NULL;   // the frame's copy, the gathered light
+static IDirect3DSurface9*      g_giSrcSurf = NULL, *g_giSurf = NULL;
+static UINT                    g_giW = 0, g_giH = 0;
+static D3DFORMAT               g_giFormat = D3DFMT_X8R8G8B8;           // the frame's
+static bool                    g_giOff = false;                        // could not copy the frame
+static IDirect3DPixelShader9*  g_psGI = NULL, *g_psGIC = NULL;
 static IDirect3DPixelShader9*  g_psSmSolid = NULL;
 static IDirect3DPixelShader9*  g_psSmAlpha = NULL;
 static bool                    g_stockOk   = false;  // the client's shadow-quality setter checked
@@ -434,6 +446,11 @@ static void ReadSettings()
     g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
     g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
     g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);
+    g_giOn          = IniInt  ("GI",              1,     0, 1);
+    g_giStrength    = IniFloat("GIStrength",      1.0f,  0.0f, 4.0f);
+    g_giRadius      = IniFloat("GIRadius",        5.0f,  0.5f, 30.0f);
+    g_giSamples     = IniInt  ("GISamples",       16,    4, 32);
+    g_giDebug       = IniInt  ("GIDebug",         0,     0, 1);
     g_smQuality     = IniInt  ("ShadowQuality",   2,     1, 3);
     g_softSun       = IniFloat("ShadowSoftness",  0.045f, 0.0f, 0.5f);
     g_farDistance   = 0.0f;
@@ -490,6 +507,12 @@ static void ReleaseFrameObjects()
     RELEASE(g_farTex);
     RELEASE(g_farColor);
     g_farW = 0;
+    RELEASE(g_giSrcSurf);
+    RELEASE(g_giSrcTex);
+    RELEASE(g_giSurf);
+    RELEASE(g_giTex);
+    g_giW = g_giH = 0;
+    g_giOff = false;
     for (int k = 0; k < kCountKinds; ++k)
         for (int i = 0; i < kCountRing; ++i)
             RELEASE(g_cq[k][i]);
@@ -3015,6 +3038,75 @@ bool Lighting_TakeVolume(LightingVolume& out)
     return true;
 }
 
+// The bounce light: copy the frame as it stands (shadows and lamps in it) at the
+// pass-1 size, gather from the copy, add the filtered result to the frame. Runs
+// inside the pass: constants c0..c9 are pass 1's, depth is in sampler 0.
+static void RenderBounceLight(IDirect3DDevice9* dev, const FrameInputs& in, IDirect3DSurface9* rt)
+{
+    if (!g_giOn || g_giStrength <= 0 || g_giOff || g_debug)
+        return;
+    D3DSURFACE_DESC rd = {};
+    rt->GetDesc(&rd);
+    if (g_giTex && (g_giW != g_lowW || g_giH != g_lowH || g_giFormat != rd.Format)) {
+        RELEASE(g_giSrcSurf); RELEASE(g_giSrcTex); RELEASE(g_giSurf); RELEASE(g_giTex);
+    }
+    if (!g_giTex) {
+        g_giW = g_lowW; g_giH = g_lowH; g_giFormat = rd.Format;
+        if ((!g_psGI && FAILED(dev->CreatePixelShader((const DWORD*)kLightingGI, &g_psGI))) ||
+            (!g_psGIC && FAILED(dev->CreatePixelShader((const DWORD*)kLightingGIComposite, &g_psGIC))) ||
+            FAILED(dev->CreateTexture(g_giW, g_giH, 1, D3DUSAGE_RENDERTARGET, rd.Format, D3DPOOL_DEFAULT,
+                                      &g_giSrcTex, NULL)) ||
+            FAILED(g_giSrcTex->GetSurfaceLevel(0, &g_giSrcSurf)) ||
+            FAILED(dev->CreateTexture(g_giW, g_giH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                      &g_giTex, NULL)) ||
+            FAILED(g_giTex->GetSurfaceLevel(0, &g_giSurf))) {
+            RELEASE(g_giSrcSurf); RELEASE(g_giSrcTex); RELEASE(g_giSurf); RELEASE(g_giTex);
+            g_giOff = true;
+            Log("bounce light: could not create its %ux%u targets; off", g_giW, g_giH);
+            return;
+        }
+    }
+    dev->SetTexture(1, NULL);
+    if (FAILED(dev->StretchRect(rt, NULL, g_giSrcSurf, NULL, D3DTEXF_LINEAR))) {
+        g_giOff = true;
+        Log("bounce light: the frame (format %d, multisample %d) cannot be copied; off", (int)rd.Format,
+            (int)rd.MultiSampleType);
+        return;
+    }
+    // a surface's colour is the frame's over the light it got
+    float lit = in.ambL + 0.5f * in.dirL;
+    const float cgi[4] = { g_giRadius, (float)g_giSamples, g_giStrength / (lit > 0.35f ? lit : 0.35f),
+                           (float)g_giDebug };
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderTarget(0, g_giSurf);
+    D3DVIEWPORT9 lowVp = { 0, 0, g_giW, g_giH, 0.0f, 1.0f };
+    dev->SetViewport(&lowVp);
+    dev->SetTexture(1, g_giSrcTex);
+    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetPixelShader(g_psGI);
+    dev->SetPixelShaderConstantF(52, cgi, 1);
+    DrawFullScreen(dev);
+
+    dev->SetRenderTarget(0, rt);
+    D3DVIEWPORT9 worldVp = in.vp;
+    worldVp.MinZ = 0.0f;
+    worldVp.MaxZ = 1.0f;
+    dev->SetViewport(&worldVp);
+    dev->SetTexture(1, g_giTex);
+    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetPixelShader(g_psGIC);
+    if (!g_giDebug) {
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+    }
+    DrawFullScreen(dev);
+}
+
 static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDirect3DTexture9* depthTex,
                            const D3DSURFACE_DESC& dd, IDirect3DSurface9* rt, const FrameInputs& in)
 {
@@ -3300,6 +3392,9 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
 
     // pass 3: point lights (the state of pass 2 stands: viewport, depth in s0)
     RenderPointLights(dev, in, &c[0][0]);
+
+    // pass 4: bounce light, gathered from the frame with all of the above in it
+    RenderBounceLight(dev, in, rt);
 
     // put everything back
     dev->SetTexture(0, NULL);

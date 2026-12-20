@@ -308,6 +308,14 @@ int main(int argc, char** argv)
     memcpy(g_testCamProj, in.proj, 64);
     g_readCamNow = TestReadCam;
     g_readFog = NULL;
+    int giScene = 0;                         // 1 = a grey frame with a red near box, for the bounce light
+    IDirect3DPixelShader9* redPs = NULL;
+    {
+        const char* src = "float4 main() : COLOR { return float4(1, 0.1, 0.1, 1); }";
+        ID3DBlob *b = NULL, *err = NULL;
+        if (SUCCEEDED(compile(src, strlen(src), "red", NULL, NULL, "main", "ps_3_0", 0, 0, &b, &err)))
+            dev->CreatePixelShader((const DWORD*)b->GetBufferPointer(), &redPs);
+    }
     int camFloat = 0;                        // the floating box among the camera's draws: 1 as terrain, 2 as a model
     IDirect3DQuery9 *tsBegin = NULL, *tsEnd = NULL, *tsFreq = NULL, *tsDisjoint = NULL;
     double passMs = 0;
@@ -471,6 +479,15 @@ int main(int argc, char** argv)
         lsT = g_capByLayout[kLayoutT];
         lsClears = g_lsClears;
         g_logLeft = 1;
+        if (giScene) {                       // paint the frame: grey, the near box red (depth as drawn)
+            g_capturing = false;
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF808080, 1.0f, 0);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+            dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            dev->SetPixelShader(redPs);
+            dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, nearBoxVerts / 3);
+            dev->SetPixelShader(geoPs);
+        }
         if (tsBegin) { tsDisjoint->Issue(D3DISSUE_BEGIN); tsFreq->Issue(D3DISSUE_END); tsBegin->Issue(D3DISSUE_END); }
         bool ok = RenderLighting(dev, depth, depthTex, dd, scene, in);
         if (tsBegin) { tsEnd->Issue(D3DISSUE_END); tsDisjoint->Issue(D3DISSUE_END); }
@@ -525,6 +542,17 @@ int main(int argc, char** argv)
             for (int i = 0; i < 220; ++i) {
                 frame(g_smSplit, 0, true);
                 if (i >= 20 && passMs > 0) { sum += passMs; ++count; }
+            }
+            if (round) {
+                double without = 0;
+                int n2 = 0;
+                g_giOn = 0;
+                for (int i = 0; i < 220; ++i) {
+                    frame(g_smSplit, 0, true);
+                    if (i >= 20 && passMs > 0) { without += passMs; ++n2; }
+                }
+                g_giOn = 1;
+                printf("    of which bounce light %.3f ms\n", (count ? sum / count : 0) - (n2 ? without / n2 : 0));
             }
             if (round)
                 printf("  quality %d %-28s %.3f ms  (atlas %ux%u %s, far map %u, %u draws)\n", q, names[q - 1],
@@ -665,6 +693,37 @@ int main(int argc, char** argv)
         };
         int hard = partial(0), soft = partial(14);
         Check("soft shadows: more penumbra under a 40 yd caster", soft > hard * 3 / 2, (float)(soft * 1000 + hard));
+    }
+
+    // bounce light: a red box on grey ground tints the ground at its foot, and
+    // nothing changes where nothing stands around
+    {
+        int keep = g_giOn;
+        float nearOff[3], nearOn[3], farOff[3], farOn[3];
+        for (int gi = 0; gi < 2; ++gi) {
+            g_giOn = gi;
+            giScene = 1;
+            frame(25.0f, 0, true);
+            giScene = 0;
+            int px, py;
+            for (int k = 0; k < 3; ++k) {
+                ToPixel(Vec{ 8.4f, 0.0f, 0 }, px, py);
+                (gi ? nearOn : nearOff)[k] = Channel(out, px, py, 16 - 8 * k);
+                ToPixel(Vec{ 6, 4, 0 }, px, py);
+                (gi ? farOn : farOff)[k] = Channel(out, px, py, 16 - 8 * k);
+            }
+            if (gi) SaveBmp(out, W, H, "composite_gi.bmp");
+        }
+        g_giOn = keep;
+        printf("  bounce: at the box's foot off %.3f %.3f %.3f on %.3f %.3f %.3f; open off %.3f %.3f %.3f on %.3f %.3f %.3f\n",
+               nearOff[0], nearOff[1], nearOff[2], nearOn[0], nearOn[1], nearOn[2], farOff[0], farOff[1], farOff[2],
+               farOn[0], farOn[1], farOn[2]);
+        Check("bounce light: the ground by the red box turns redder", nearOn[0] - nearOff[0] > 0.03f,
+              nearOn[0] - nearOff[0]);
+        Check("bounce light: red carries, green barely", nearOn[0] - nearOff[0] > 3 * (nearOn[1] - nearOff[1]),
+              nearOn[1] - nearOff[1]);
+        Check("bounce light: open ground unchanged", fabsf(farOn[0] - farOff[0]) < 0.02f &&
+              fabsf(farOn[1] - farOff[1]) < 0.02f, farOn[0] - farOff[0]);
     }
 
     // the far map: cascades end at 12 yd, the floating box's shadow is at 14

@@ -534,3 +534,83 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
     clip(max(gain.r, max(gain.g, gain.b)) - 0.002);
     return float4(gain, 1);
 }
+
+// --------------------------------------------------------------- bounce light
+//
+// Screen-space global illumination ([Lighting] GI, centurionGI). PS_GI, at the
+// pass-1 size: each pixel gathers the light leaving what it can see around it
+// within cGI.x yards: samples of the finished frame's copy, weighted by how far
+// above the pixel's surface they stand (a flat floor takes nothing from
+// itself) and by distance. No visibility test. PS_GIComposite, full size:
+// smooths that with a depth-aware 4 x 4 filter (the sample pattern repeats every
+// 4 x 4 texels, so the filter takes it out) and adds frame x gain, where gain
+// turns the gathered light into light on this surface (the frame's colour over
+// ambient + half the direct light is the surface's own colour).
+float4 cGI : register(c52);     // radius (yards), samples, strength / (ambient + half direct), debug (1 = grey view)
+
+float4 PS_GI(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = LowToFull(vpos);
+    if (!InViewport(pixel))
+        return float4(0, 0, 0, 1);
+    float d = DepthAt(pixel);
+    if (IsSky(d))
+        return float4(0, 0, 0, 1);
+    float3 p = ViewAt(pixel, d);
+    if (p.z >= cFades.y)
+        return float4(0, 0, 0, 1);
+    float slope;
+    float3 n = NormalAt(pixel, p, slope);
+    float radius = cGI.x;
+    float reach = clamp(radius / p.z * cProj.y * 0.5 * cViewport.w, 4.0, 0.3 * cViewport.w);
+    float2 cell = fmod(floor(vpos), 4.0);
+    float turn = (cell.x + cell.y * 4.0) / 16.0;             // one of 16 turns, by position
+    float jitter = frac(cell.x * 0.25 + cell.y * 0.5 + 0.125);
+    float count = max(cGI.y, 4);
+    float3 sum = 0;
+    [loop] for (float i = 0; i < count; i += 1) {
+        float a = i * 2.3999632 + turn * 6.2831853;
+        float r = sqrt((i + jitter) / count);
+        float2 q = floor(pixel + float2(cos(a), sin(a)) * max(r * reach, 2.0)) + 0.5;
+        if (!InViewport(q))
+            continue;
+        float qd = DepthAt(q);
+        if (IsSky(qd))
+            continue;
+        float3 v = ViewAt(q, qd) - p;
+        float dist2 = dot(v, v);
+        float facing = dot(n, v) / sqrt(max(dist2, 1e-4));
+        float w = saturate(facing - 0.1) * saturate(1 - dist2 / (radius * radius));
+        sum += tex2Dlod(sTerms, float4(q * cDepthSize.zw, 0, 0)).rgb * w;
+    }
+    float fade = 1 - smoothstep(cFades.x, cFades.y, p.z);
+    return float4(saturate(sum / count * 2.0 * fade), 1);    // x 2: a half-filled hemisphere reads as 1
+}
+
+float4 PS_GIComposite(float2 vpos : VPOS) : COLOR
+{
+    float2 pixel = vpos + 0.5;
+    float d = DepthAt(pixel);
+    if (IsSky(d))
+        return float4(0, 0, 0, 1);
+    float z = ViewZ(d);
+    float2 base = floor(pixel * cDepth.w - 0.5) - 1;
+    float3 sum = 0;
+    float weight = 0;
+    float tolerance = z * 0.03 + 0.05;
+    [loop] for (int y = 0; y < 4; ++y) {
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float2 texel = base + float2(x, y);
+            float tapD = DepthAt(LowToFull(texel));
+            float w = IsSky(tapD) ? 0 : exp(-abs(ViewZ(tapD) - z) / tolerance);
+            sum += tex2Dlod(sTerms, float4((texel + 0.5) * cLowSize.zw, 0, 0)).rgb * w;
+            weight += w;
+        }
+    }
+    float3 gi = weight > 1e-4 ? sum / weight : 0;
+    if (cGI.w > 0)
+        return float4(gi, 1);
+    float3 gain = min(gi * cGI.z, 1.5);
+    clip(max(gain.r, max(gain.g, gain.b)) - 0.003);
+    return float4(gain, 1);
+}

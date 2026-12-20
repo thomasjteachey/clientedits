@@ -19,9 +19,9 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Area | WoW Forever | Ours | Status |
 |---|---|---|---|
 | Modern / Classic switch | Experience preset | `centurionGraphics` master switch | LIVE |
-| Global illumination ("Secondary Lighting") | Fair to Ultra, custom ray/probe tracer | Ambient comes from the zone only; no bounce light | MISSING |
-| Sun shadows | Low to Ultra High, terrain shadows | 2 cascades (2048, split 40 yd), ends at 150 yd, 3x3 PCF, off indoors | LIVE, short of parity |
-| Soft shadows, quality levels | Quality levels | Fixed filter; on/off only | MISSING |
+| Global illumination ("Secondary Lighting") | Fair to Ultra, custom ray/probe tracer | Screen-space bounce light (`centurionGI`): only what is on screen bounces | LIVE, simpler than theirs |
+| Sun shadows | Low to Ultra High, terrain shadows | Low/High/Ultra: 2 cascades to 150-180 yd plus a far terrain map to 500 / 900 yd (Ultra: also buildings and models in view), off indoors | LIVE |
+| Soft shadows, quality levels | Quality levels | PCSS-style penumbra at High/Ultra, `centurionShadowQuality` | LIVE |
 | Contact shadows | (not named) | Screen-space march | LIVE |
 | Ambient occlusion | SSAO levels | Half-res hemisphere SSAO, on/off | LIVE |
 | Ray-traced shadows | Removed from Forever (1 Oct) | none | no gap |
@@ -57,8 +57,8 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 
 | Gap | Approach in this DLL | Size | Build it? |
 |---|---|---|---|
-| Bounce light (GI) | Screen-space GI pass in `lighting.cpp`: sample lit neighbours from a frame copy with the INTZ depth, add to the ambient term, temporal or wide blur. True probe GI needs world data we do not have. | L | Yes, screen-space only |
-| Shadow range and softness | Third cascade or a cheap terrain-only far cascade; wider PCF / PCSS-style penumbra; Low/High/Ultra quality CVar over map size, samples, distance | M | Yes |
+| Bounce light beyond the screen | Probe GI needs world data we do not have. | L | No (screen-space bounce shipped) |
+| Shadow check in a real client | Range, softness and cost are only tested offline. | S | Yes |
 | Volumetric fog + god rays | Half-res ray march through the existing sun shadow atlas in `atmosphere.cpp`, plus point lights as fog glow; god rays fall out of it | M | Yes |
 | Weather | RE the weather renderer; denser streaked rain/snow (soft-particle path), splashes, wet darkening and reflection on up-facing outdoor pixels (needs reconstructed normals) | M-L | Yes |
 | Underwater and wakes | Hook the underwater path at `0x4F91B0` (fog by depth, caustics on the floor, surface from below); ripple texture fed by unit positions | M | Yes |

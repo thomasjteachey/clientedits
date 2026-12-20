@@ -88,6 +88,8 @@ def page_lighting(c, on):
         y += 28
     # under them: the shadow quality slider, owned by Sun shadows (1 Low, 2 High, 3 Ultra)
     slider(c, lx + 6, y + 16, 'Sun shadow quality', 'High', 'Low', 'Ultra', enabled=on, w=160)
+    section(c, rx + 2, hy, 'Light')
+    checkbox(c, rx, hy + 18, 'Bounced light', True, enabled=on)
 
 
 def page_image(c, on):
