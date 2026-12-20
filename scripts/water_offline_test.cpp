@@ -22,6 +22,8 @@
 //
 // Build + run: scripts\water_offline_test.bat
 #include "../src/water.cpp"
+void FrameCheck_Enter(IDirect3DDevice9*, int, bool) {}       // framecheck.inl (in lighting.cpp)
+void FrameCheck_Leave(IDirect3DDevice9*, int) {}
 void GfxOptions_Poll() {}                                  // gfxoptions.cpp (no client here)
 void Lighting_SetWaterHooks(const WaterHooks&) {}          // lighting.cpp
 #include <math.h>

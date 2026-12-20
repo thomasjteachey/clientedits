@@ -818,6 +818,60 @@ int main(int argc, char** argv)
         RenderScale_Begin(dev);                         // gives the targets back
     }
 
+    // framecheck: a dark screen is caught at Present (occlusion count over a
+    // small copy, no stall), it lighting up again too, and a pass leaving a
+    // state the interface needs changed is reported
+    {
+        printf("framecheck\n");
+        IDirect3DSurface9* bb = NULL;
+        dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+        auto show = [&](D3DCOLOR c, int frames) {
+            for (int i = 0; i < frames; ++i) {
+                dev->SetRenderTarget(0, bb);
+                dev->Clear(0, NULL, D3DCLEAR_TARGET, c, 1.0f, 0);
+                dev->Present(NULL, NULL, NULL, NULL);          // through PresentHook
+                Sleep(1);
+            }
+        };
+        show(D3DCOLOR_XRGB(90, 120, 150), 40);
+        Check("framecheck ran at Present", g_fcSaidRun && g_fcOn, g_fcSaidRun ? 1.0f : 0.0f);
+        Check("a lit screen is not dark", !g_fcDark, (float)g_fcEvents);
+        show(D3DCOLOR_XRGB(2, 8, 13), 40);                      // the owner's dark frame
+        Check("a black screen is caught", g_fcDark, (float)g_fcEvents);
+        show(D3DCOLOR_XRGB(90, 120, 150), 40);
+        Check("lit again", !g_fcDark, (float)g_fcEvents);
+        // the check itself left the game's target and viewport as they were
+        IDirect3DSurface9* cur = NULL;
+        dev->GetRenderTarget(0, &cur);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(90, 120, 150), 1.0f, 0);
+        FrameCheck_Present(dev);
+        IDirect3DSurface9* after = NULL;
+        dev->GetRenderTarget(0, &after);
+        D3DVIEWPORT9 vp = {};
+        dev->GetViewport(&vp);
+        Check("the check puts the target back", after == cur && vp.Width == W && vp.Height == H, (float)vp.Width);
+        if (cur) cur->Release();
+        if (after) after->Release();
+
+        DWORD before = g_fcLeakCount[kFcSky];
+        FrameCheck_Enter(dev, kFcSky);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+        FrameCheck_Leave(dev, kFcSky);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        Check("a pass leaving colour writes off is reported", g_fcLeakCount[kFcSky] == before + 1,
+              (float)(g_fcLeakCount[kFcSky] - before));
+        FrameCheck_Enter(dev, kFcSky);
+        dev->SetRenderTarget(0, scene);
+        FrameCheck_Leave(dev, kFcSky);
+        dev->SetRenderTarget(0, bb);
+        Check("a pass leaving another target bound is reported", g_fcLeakCount[kFcSky] == before + 2,
+              (float)(g_fcLeakCount[kFcSky] - before));
+        FrameCheck_Enter(dev, kFcSky);
+        FrameCheck_Leave(dev, kFcSky);
+        Check("a clean pass is not", g_fcLeakCount[kFcSky] == before + 2, (float)(g_fcLeakCount[kFcSky] - before));
+        bb->Release();
+    }
+
     printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASS", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

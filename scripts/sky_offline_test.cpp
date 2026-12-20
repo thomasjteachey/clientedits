@@ -18,6 +18,8 @@
 //
 // Build + run: scripts\sky_offline_test.bat
 #include "../src/sky.cpp"
+void FrameCheck_Enter(IDirect3DDevice9*, int, bool) {}       // framecheck.inl (in lighting.cpp)
+void FrameCheck_Leave(IDirect3DDevice9*, int) {}
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
 

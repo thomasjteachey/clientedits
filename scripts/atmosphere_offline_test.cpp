@@ -20,6 +20,8 @@
 //
 // Build + run: scripts\atmosphere_offline_test.bat
 #include "../src/atmosphere.cpp"
+void FrameCheck_Enter(IDirect3DDevice9*, int, bool) {}       // framecheck.inl (in lighting.cpp)
+void FrameCheck_Leave(IDirect3DDevice9*, int) {}
 #include <vector>
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")

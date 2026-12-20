@@ -85,6 +85,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "postfx.h"
+#include "framecheck.h"
 #include "postfx_shaders.h"
 #include "gfxoptions.h"
 #include "renderscale.h"
@@ -910,6 +911,7 @@ static void __cdecl WorldEndHook()
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev->TestCooperativeLevel() != D3D_OK)
             return;                        // renderscale.cpp closes a redirect left open
+        FrameCheck_Enter(dev, kFcPostFx, !scaled);   // under render scale it ends the redirect on purpose
         // RCAS does the sharpening of a scaled frame, after the upscale
         bool drew = g_active && RunPass(dev, g_aa != 0, g_sharpen != 0 && !scaled);
         if (scaled)
@@ -918,6 +920,7 @@ static void __cdecl WorldEndHook()
         // here too, so the outline works with every other part switched off.
         if (g_active && g_outline && EnsureShaders(dev) && EnsureState(dev))
             OutlineComposite(dev);
+        FrameCheck_Leave(dev, kFcPostFx);
         OutlineEndFrame();
         if (drew && !g_saidRun) {
             g_saidRun = true;

@@ -57,6 +57,7 @@
 #include <string.h>
 #include "sky.h"
 #include "sky_shaders.h"
+#include "framecheck.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteFrame        = 0x004F9138;
@@ -644,7 +645,9 @@ static void __cdecl Sky_Frame()
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev->TestCooperativeLevel() != D3D_OK)
             return;
+        FrameCheck_Enter(dev, kFcSky);
         RunPass(dev);
+        FrameCheck_Leave(dev, kFcSky);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         Log("fault 0x%08lX in the pass: the sky is stock for this session", GetExceptionCode());

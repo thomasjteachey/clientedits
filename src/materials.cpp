@@ -55,6 +55,7 @@
 #include "materials.h"
 #include "materials_shaders.h"
 #include "gfxoptions.h"
+#include "framecheck.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteFrame        = 0x004F9138;
@@ -636,7 +637,9 @@ static void __cdecl Materials_Frame()
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev->TestCooperativeLevel() != D3D_OK)
             return;
+        FrameCheck_Enter(dev, kFcMaterials);
         RunPass(dev);
+        FrameCheck_Leave(dev, kFcMaterials);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         Log("fault 0x%08lX in the pass: surface detail off for this session", GetExceptionCode());

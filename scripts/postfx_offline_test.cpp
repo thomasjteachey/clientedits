@@ -26,6 +26,8 @@
 //
 // Build + run: scripts\postfx_offline_test.bat
 #include "../src/postfx.cpp"
+void FrameCheck_Enter(IDirect3DDevice9*, int, bool) {}       // framecheck.inl (in lighting.cpp)
+void FrameCheck_Leave(IDirect3DDevice9*, int) {}
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #include <math.h>
 #pragma comment(lib, "d3d9.lib")

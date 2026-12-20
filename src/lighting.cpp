@@ -97,6 +97,7 @@
 #include "gfxoptions.h"
 #include "water.h"
 #include "renderscale.h"
+#include "framecheck.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteCreateDevice   = 0x0068F4DE;
@@ -494,9 +495,11 @@ static void SafeRelease(IUnknown*& p)
 
 // The pool-DEFAULT objects and the state block: gone before every Reset.
 static void OwnEnd();
+static void FrameCheck_Release();
 static void ReleaseFrameObjects()
 {
     OwnEnd();                         // never across a Reset holding the game's target
+    FrameCheck_Release();
     DropRecording();                  // it holds the game's buffers: a Reset fails while they live
     RELEASE(g_lowSurf);
     RELEASE(g_lowTex);
@@ -1358,8 +1361,11 @@ static void PlHarvest()
     }
 }
 
+#include "framecheck.inl"
+
 static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND w, const RGNDATA* r)
 {
+    FrameCheck_Present(d);
     HRESULT hr = g_realPresent(d, a, b, w, r);
     g_plCount = 0;                     // point lights: a new frame's list
     // a recording the game's shadow scene started this frame (it ran after our
@@ -2140,6 +2146,7 @@ static void LightWindow()
         g_lsOwnArm = true;
     }
     g_lsDone = false;
+    FrameCheck_Enter(dev, kFcScene);
     float saved[3];
     memcpy(saved, kShLightDir, sizeof(saved));
     __try {
@@ -2215,6 +2222,7 @@ static void LightWindow()
             GetExceptionCode());
     }
     memcpy(kShLightDir, saved, sizeof(saved));
+    FrameCheck_Leave(dev, kFcScene);
 }
 
 // Replaces `call 0x7BB570` at 0x79AC21 (no arguments, cdecl): the client's own
@@ -3617,7 +3625,9 @@ static void __cdecl Lighting_Frame()
         }
         if (dev->TestCooperativeLevel() != D3D_OK)
             return;
+        FrameCheck_Enter(dev, kFcLighting);
         RunPass(dev);
+        FrameCheck_Leave(dev, kFcLighting);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         Log("fault 0x%08lX in the lighting pass: off for this session", GetExceptionCode());

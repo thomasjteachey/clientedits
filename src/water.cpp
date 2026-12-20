@@ -80,6 +80,7 @@
 #include "water.h"
 #include "water_shaders.h"
 #include "gfxoptions.h"
+#include "framecheck.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteLiquid       = 0x004F9170;
@@ -1125,8 +1126,10 @@ static void __cdecl Water_Post()
     g_busy = true;
     __try {
         IDirect3DDevice9* dev = g_getDevice();
+        FrameCheck_Enter(dev, kFcWater);
         if (dev && !g_snapped) g_snapped = Snapshot(dev);
         if (dev && dev == g_dev && g_snapped) Composite(dev);
+        FrameCheck_Leave(dev, kFcWater);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         Log("fault 0x%08lX in the water composite: off for this session", GetExceptionCode());

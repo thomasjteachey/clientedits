@@ -20,6 +20,8 @@
 //
 // Build + run: scripts\materials_offline_test.bat
 #include "../src/materials.cpp"
+void FrameCheck_Enter(IDirect3DDevice9*, int, bool) {}       // framecheck.inl (in lighting.cpp)
+void FrameCheck_Leave(IDirect3DDevice9*, int) {}
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")

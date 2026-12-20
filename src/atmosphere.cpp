@@ -106,6 +106,7 @@
 #include "atmosphere.h"
 #include "atmosphere_shaders.h"
 #include "lighting.h"
+#include "framecheck.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteFrame        = 0x004F9138;
@@ -1562,7 +1563,9 @@ static void __cdecl Atmos_Weather()
         BYTE* gx = kGxDevice;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev != g_dev || dev->TestCooperativeLevel() != D3D_OK) return;
+        FrameCheck_Enter(dev, kFcWeather);
         int n = RenderDrops(dev, g_drop, g_weather, (GetTickCount() % 600000u) / 1000.0f);
+        FrameCheck_Leave(dev, kFcWeather);
         if (n && !g_saidRain) {
             g_saidRain = true;
             Log("weather: type %d intensity %.2f, wetness %.2f: %d of our own drops (density %.2f)", g_weather.type,
@@ -1600,7 +1603,9 @@ static void __cdecl Atmos_Frame()
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev->TestCooperativeLevel() != D3D_OK)
             return;
+        FrameCheck_Enter(dev, kFcAtmos);
         RunPass(dev);
+        FrameCheck_Leave(dev, kFcAtmos);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
         g_zValid = false;
