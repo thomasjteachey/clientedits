@@ -66,7 +66,7 @@ def page_main(c, on):
     gy = hy + 12 + 6
     for name, what in (('Lighting', 'ambient occlusion, sun and contact shadows'),
                        ('Image', 'anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom'),
-                       ('World', 'lights from torches, fires and spells; realistic water')):
+                       ('World', 'lights from torches, fires and spells; realistic water; height fog, soft particles')):
         w = c.text(name, x0 + 16, gy, 9, GOLD)
         c.wrap(what, x0 + 16 + w + 6, gy, 9, WHITE, PW - 56 - w)
         gy += 21
@@ -108,6 +108,13 @@ def page_world(c, on):
     checkbox(c, lx, y, 'Point lights', True, enabled=on)
     y += 28
     slider(c, lx + 6, y + 16, 'Light strength', '', 'Low', 'High', enabled=on, w=160)
+    # below it: Air (src/atmosphere.cpp), anchored 26 px under the slider
+    ay = y + 16 + 17 + 26
+    section(c, lx + 2, ay, 'Air')
+    y = ay + 18
+    for label in ('Height fog', 'Soft particles'):
+        checkbox(c, lx, y, label, True, enabled=on)
+        y += 28
     # right column: Water (src/water.cpp)
     section(c, rx + 2, hy, 'Water')
     y = hy + 18

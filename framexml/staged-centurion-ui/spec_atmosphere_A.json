@@ -1,0 +1,10 @@
+{
+  "name": "patch-enUS-A",
+  "change": "atmosphere",
+  "stage": "/tmp/centmode/atmosphere/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionWorld.lua": "5986898152c190d6c9cc1852a2aadd34",
+    "Interface\\FrameXML\\CenturionGraphics.lua": "b87b8edeae4bb2a3792ef41dd06f2a63"
+  }
+}
