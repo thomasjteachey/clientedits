@@ -231,6 +231,8 @@ static float g_giRadius      = 5.0f;    // yards light is gathered from
 static int   g_giSamples     = 16;
 static float g_giClamp       = 0.6f;    // brightest sample: this x (ambient + direct light)
 static int   g_giDebug       = 0;       // 1 = the gathered light alone
+static int   g_giOffscreen   = 1;       // off-screen bounce from the sun shadow map (GIOffscreen)
+static const float kRsmAlbedo = 0.35f;  // its stand-in albedo (the map holds depth only)
 #define SM_ON (g_smEnabled && g_optSun)
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
@@ -461,6 +463,7 @@ static void ReadSettings()
     g_giSamples     = IniInt  ("GISamples",       16,    4, 32);
     g_giClamp       = IniFloat("GIClamp",         0.6f,  0.05f, 10.0f);
     g_giDebug       = IniInt  ("GIDebug",         0,     0, 1);
+    g_giOffscreen   = IniInt  ("GIOffscreen",     1,     0, 1);
     g_smQuality     = IniInt  ("ShadowQuality",   2,     1, 3);
     g_softSun       = IniFloat("ShadowSoftness",  0.045f, 0.0f, 0.5f);
     g_farDistance   = 0.0f;
@@ -603,6 +606,7 @@ struct FrameInputs {
     float sunW[3];              // toward the sun, world
     float sunV[3];              // toward the sun, view
     float shadowW, ambL, dirL;
+    float dirRgb[3];            // the direct (sun) light's colour, 0..1 (0, 0, 0: grey at dirL)
 };
 
 enum { kVtPresent = 17, kVtSetRenderTarget = 37, kVtGetRenderTarget = 38, kVtSetDepthStencil = 39,
@@ -3458,10 +3462,35 @@ bool Lighting_TakeVolume(LightingVolume& out)
     return true;
 }
 
+// view -> atlas (u, v, depth) is affine: its inverse, as three rows taking
+// (u, v, depth, 1) back to the view.
+static bool RsmInverse(const Cascade& c, float (*out)[4])
+{
+    const float* r[3] = { c.rowU, c.rowV, c.rowD };
+    double m[3][3], inv[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) m[i][j] = r[i][j];
+    double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                 m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if (!(fabs(det) > 1e-20)) return false;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            int a = (j + 1) % 3, b = (j + 2) % 3, ci = (i + 1) % 3, di = (i + 2) % 3;
+            inv[i][j] = (m[a][ci] * m[b][di] - m[a][di] * m[b][ci]) / det;   // cofactor transpose
+        }
+    for (int i = 0; i < 3; ++i) {
+        double t = 0;
+        for (int j = 0; j < 3; ++j) { out[i][j] = (float)inv[i][j]; t += inv[i][j] * r[j][3]; }
+        out[i][3] = (float)-t;
+    }
+    return true;
+}
+
 // The bounce light: copy the frame as it stands (shadows and lamps in it) at the
 // pass-1 size, gather from the copy, add the filtered result to the frame. Runs
 // inside the pass: constants c0..c9 are pass 1's, depth is in sampler 0.
-static void RenderBounceLight(IDirect3DDevice9* dev, const FrameInputs& in, IDirect3DSurface9* rt)
+static void RenderBounceLight(IDirect3DDevice9* dev, const FrameInputs& in, IDirect3DSurface9* rt,
+                              const Cascade& near0, bool map)
 {
     if (!g_giOn || g_giStrength <= 0 || g_giOff || g_debug)
         return;
@@ -3511,6 +3540,19 @@ static void RenderBounceLight(IDirect3DDevice9* dev, const FrameInputs& in, IDir
     dev->SetPixelShader(g_psGI);
     dev->SetPixelShaderConstantF(52, cgi, 1);
     dev->SetPixelShaderConstantF(54, cgiCap, 1);
+    // off-screen bounce: the near cascade read back as a reflective shadow map
+    // (sampler 2 still holds the atlas from pass 2)
+    float rsm[5][4] = {};
+    if (g_giOffscreen && map && in.shadowW > 0 && g_shStrength > 0 && RsmInverse(near0, rsm + 1)) {
+        float sun = in.shadowW / g_shStrength;            // the sun's height and outdoors, without the shadow strength
+        rsm[0][0] = 1.0f;
+        rsm[0][1] = (float)(g_giSamples / 2 > 4 ? g_giSamples / 2 : 4);
+        bool rgb = in.dirRgb[0] + in.dirRgb[1] + in.dirRgb[2] > 0.001f;
+        for (int k = 0; k < 3; ++k)
+            rsm[4][k] = (rgb ? in.dirRgb[k] : in.dirL) * sun * kRsmAlbedo;
+        rsm[4][3] = in.ambL * kRsmAlbedo;
+    }
+    dev->SetPixelShaderConstantF(55, &rsm[0][0], 5);
     DrawFullScreen(dev);
 
     dev->SetRenderTarget(0, rt);
@@ -3832,7 +3874,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     RenderPointLights(dev, in, &c[0][0]);
 
     // pass 4: bounce light, gathered from the frame with all of the above in it
-    RenderBounceLight(dev, in, rt);
+    RenderBounceLight(dev, in, rt, use[0], map);
     if (gbuf) dev->SetTexture(7, NULL);
 
     // put everything back
@@ -4008,6 +4050,7 @@ static void RunPass(IDirect3DDevice9* dev)
     memcpy(in.sunW, sunW, sizeof(in.sunW));
     memcpy(in.sunV, sunV, sizeof(in.sunV));
     in.shadowW = shadowW; in.ambL = ambL; in.dirL = dirL;
+    for (int k = 0; k < 3; ++k) in.dirRgb[k] = (float)((kDirectColor >> (16 - 8 * k)) & 0xFF) / 255.0f;
 
     if (!RenderLighting(dev, depth, depthTex, dd, rt, in)) {
         Log("could not create the pass objects; lighting off");

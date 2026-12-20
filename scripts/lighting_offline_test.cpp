@@ -25,6 +25,9 @@
 // scene's light space (one absolute, one camera-relative with a flipped z axis):
 //   its shadow on the ground in view       -> absent without the scene, there with it
 //   the near box's shadow                  -> still there (from the scene's draws now)
+// Bounce light: a red box tints the ground at its foot; a sunlit wall behind
+// the camera, drawn only by the sun's scene, lights the ground in front of it
+// (GIOffscreen: the near cascade read as a reflective shadow map).
 //
 // Build + run: scripts\lighting_offline_test.bat
 #include "../src/lighting.cpp"
@@ -300,6 +303,10 @@ int main(int argc, char** argv)
     // shadow falls on x 11.5..16, y 5..7, in view
     box(39, 41, 5, 7, 44, 40);
     int floatVerts = n - groundVerts - nearBoxVerts;
+    // a sunlit wall behind the camera (x = -0.3, facing +x, the sun's side), drawn
+    // only by the sun's shadow scene when offWall is set: the off-screen bounce
+    int wallStart = n;
+    quad(Vec{ -0.3f, -10, 0 }, Vec{ -0.3f, 10, 0 }, Vec{ -0.3f, 10, 10 }, Vec{ -0.3f, -10, 10 });
     IDirect3DVertexBuffer9* vb = NULL;
     dev->CreateVertexBuffer(n * 16, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb, NULL);
     void* mem = NULL;
@@ -367,6 +374,7 @@ int main(int argc, char** argv)
         if (SUCCEEDED(compile(src, strlen(src), "red", NULL, NULL, "main", "ps_3_0", 0, 0, &b, &err)))
             dev->CreatePixelShader((const DWORD*)b->GetBufferPointer(), &redPs);
     }
+    bool offWall = false;                    // the sun's scene also draws the wall behind the camera
     int camFloat = 0;                        // the floating box among the camera's draws: 1 as terrain, 2 as a model
     IDirect3DQuery9 *tsBegin = NULL, *tsEnd = NULL, *tsFreq = NULL, *tsDisjoint = NULL;
     double passMs = 0;
@@ -457,6 +465,8 @@ int main(int argc, char** argv)
                 dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
                 dev->SetTexture(0, NULL);
             }
+            if (offWall)
+                dev->DrawPrimitive(D3DPT_TRIANGLELIST, wallStart, 2);
             IDirect3DSurface9 *savedDs = NULL, *savedRt = NULL;
             if (i == g_prevCasCount - 1) {
                 // the game sets state while its scene draws: held, then applied at the end
@@ -603,7 +613,17 @@ int main(int argc, char** argv)
                     if (i >= 20 && passMs > 0) { without += passMs; ++n2; }
                 }
                 g_giOn = 1;
-                printf("    of which bounce light %.3f ms\n", (count ? sum / count : 0) - (n2 ? without / n2 : 0));
+                double noOff = 0;
+                int n3 = 0;
+                g_giOffscreen = 0;
+                for (int i = 0; i < 220; ++i) {
+                    frame(g_smSplit, 0, true);
+                    if (i >= 20 && passMs > 0) { noOff += passMs; ++n3; }
+                }
+                g_giOffscreen = 1;
+                printf("    of which bounce light %.3f ms (off-screen part %.3f ms)\n",
+                       (count ? sum / count : 0) - (n2 ? without / n2 : 0),
+                       (count ? sum / count : 0) - (n3 ? noOff / n3 : 0));
             }
             if (round)
                 printf("  quality %d %-28s %.3f ms  (atlas %ux%u %s, far map %u, %u draws)\n", q, names[q - 1],
@@ -793,6 +813,53 @@ int main(int argc, char** argv)
         printf("  bounce: GIClamp 0.1 at the box's foot %.3f %.3f %.3f%s", capped[0], capped[1], capped[2], "\n");
         Check("bounce light: a sample over GIClamp is held to it",
               capped[0] - nearOff[0] < 0.35f * (nearOn[0] - nearOff[0]), capped[0] - nearOff[0]);
+
+        // off-screen bounce (GIOffscreen): a tall sunlit wall behind the camera,
+        // drawn only by the sun's shadow scene (the camera never sees it). The
+        // ground in view in front of it brightens with GIOffscreen on and not
+        // without; ground beyond its reach stays as it was. GIRadius 10: the
+        // first ground in view is 3.5 yd from the wall.
+        int keepOff = g_giOffscreen;
+        float keepRadius = g_giRadius;
+        float sideOff[3], sideOn[3], openOff[3], openOn[3], rawOn = 0, rawOff = 0;
+        g_giOn = 1;
+        g_giRadius = 10.0f;
+        offWall = true;
+        for (int dbg = 0; dbg < 2; ++dbg)
+        for (int o = 0; o < 2; ++o) {
+            g_giOffscreen = o;
+            g_giDebug = dbg;
+            giScene = 1;
+            frame(25.0f, 0, true);
+            giScene = 0;
+            int px, py;
+            ToPixel(Vec{ 3.6f, 1.5f, 0 }, px, py);
+            if (dbg) {
+                (o ? rawOn : rawOff) = Channel(out, px, py, 8);     // the gathered light alone (green)
+                continue;
+            }
+            for (int k = 0; k < 3; ++k) {
+                ToPixel(Vec{ 3.6f, 1.5f, 0 }, px, py);
+                (o ? sideOn : sideOff)[k] = Channel(out, px, py, 16 - 8 * k);
+                ToPixel(Vec{ 45, -12, 0 }, px, py);
+                (o ? openOn : openOff)[k] = Channel(out, px, py, 16 - 8 * k);
+            }
+            if (o) SaveBmp(out, W, H, "composite_gi_offscreen.bmp");
+        }
+        offWall = false;
+        g_giOffscreen = keepOff;
+        g_giRadius = keepRadius;
+        g_giDebug = 0;
+        g_giOn = keep;
+        printf("  off-screen bounce: in front of the wall behind the camera off %.3f %.3f %.3f on %.3f %.3f %.3f "
+               "(gathered %.3f -> %.3f); far ground off %.3f on %.3f\n", sideOff[0], sideOff[1], sideOff[2], sideOn[0],
+               sideOn[1], sideOn[2], rawOff, rawOn, openOff[1], openOn[1]);
+        float gain = sideOn[1] - sideOff[1];
+        Check("off-screen bounce: a sunlit wall behind the camera lights the ground", gain > 0.005f, gain);
+        Check("off-screen bounce: gathered light from it", rawOn - rawOff > 0.006f, rawOn - rawOff);
+        Check("off-screen bounce: not blown out", gain < 0.25f, gain);
+        Check("off-screen bounce: ground out of its reach unchanged", fabsf(openOn[1] - openOff[1]) < 0.01f,
+              openOn[1] - openOff[1]);
     }
 
     // the far map: cascades end at 12 yd, the floating box's shadow is at 14

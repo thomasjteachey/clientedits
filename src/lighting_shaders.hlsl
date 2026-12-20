@@ -587,6 +587,75 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
 float4 cGI : register(c52);     // radius (yards), samples, strength / (ambient + half direct), debug (1 = grey view)
 float4 cGICap : register(c54);  // x: brightest a sample may be, in frame colour (glowing pixels: see PS_GI)
 
+// Off-screen bounce ([Lighting] GIOffscreen): a reflective shadow map read from
+// the near cascade of the sun shadow map, which the game's own shadow scene drew
+// from the sun's side (casters behind the camera included). Every texel there is
+// a sunlit surface; its position comes back from its depth (cRsmInv: atlas u, v,
+// depth -> view), its normal from its neighbours' depths. Samples fall evenly
+// over a disc of the gather's radius across the sun's view, as the screen
+// gather's fall over one across the camera's, and each counts the way a screen
+// sample does (the colour the surface would show x how far above the pixel's
+// surface it stands x distance), times how much it faces the pixel: so a sunlit
+// wall lights the ground near it the same whether the camera sees the wall or
+// not. Its colour: a stand-in albedo (the map holds depth only) x (ambient +
+// sun x N.L). Texels the camera sees within reach are left to the screen gather,
+// so nothing counts twice.
+float4 cRsm       : register(c55);  // on (0/1), samples, 0, 0
+float4 cRsmInv[3] : register(c56);  // view x, y, z = dot(row, float4(u, v, depth, 1)) (cascade 0)
+float4 cRsmSun    : register(c59);  // stand-in albedo x sun colour (rgb; 0 = no sun), x ambient (w)
+
+float3 RsmPos(float2 tx, float s)
+{
+    float4 q = float4(tx, s, 1);
+    return float3(dot(cRsmInv[0], q), dot(cRsmInv[1], q), dot(cRsmInv[2], q));
+}
+
+float3 RsmGather(float3 p, float3 n, float radius, float2 vpos, float turn, float jitter)
+{
+    float size = cAtlas.y;
+    float4 p1 = float4(p, 1);
+    float2 t = float2(dot(cCasc[0], p1), dot(cCasc[1], p1));
+    if (t.x < 2 || t.y < 2 || t.x > size - 3 || t.y > size - 3)
+        return 0;
+    float reachT = radius / max(cShadowB.x, 1e-4);           // the radius in texels
+    float count = max(cRsm.y, 2);
+    float3 sum = 0;
+    [loop] for (float i = 0; i < count; i += 1) {
+        float a = i * 2.3999632 + turn * 6.2831853 + 1.0;
+        float r = sqrt((i + jitter) / count);
+        float2 tx = floor(t + float2(cos(a), sin(a)) * r * reachT);
+        if (tx.x < 1 || tx.y < 1 || tx.x > size - 2 || tx.y > size - 2)
+            continue;
+        float s = tex2Dlod(sShadow, float4((tx + 0.5) * cAtlas.zw, 0, 0)).r;
+        if (s >= 0.99999)
+            continue;                                         // nothing drawn there
+        float3 x = RsmPos(tx, s);
+        float3 v = x - p;
+        float d2 = dot(v, v);
+        if (d2 > radius * radius)
+            continue;
+        // seen by the camera within reach: the screen-space gather has it
+        if (x.z > 0.3) {
+            float2 q = ViewToPixel(x);
+            if (InViewport(q) && abs(ViewZ(DepthAt(q)) - x.z) < x.z * 0.02 + 0.3)
+                continue;
+        }
+        // its normal from the neighbours on each axis, the side nearer in depth
+        float su = tex2Dlod(sShadow, float4((tx + float2(1.5, 0.5)) * cAtlas.zw, 0, 0)).r;
+        float sv = tex2Dlod(sShadow, float4((tx + float2(0.5, 1.5)) * cAtlas.zw, 0, 0)).r;
+        float su2 = tex2Dlod(sShadow, float4((tx + float2(-0.5, 0.5)) * cAtlas.zw, 0, 0)).r;
+        float sv2 = tex2Dlod(sShadow, float4((tx + float2(0.5, -0.5)) * cAtlas.zw, 0, 0)).r;
+        float3 du = abs(su - s) <= abs(s - su2) ? RsmPos(tx + float2(1, 0), su) - x : x - RsmPos(tx - float2(1, 0), su2);
+        float3 dv = abs(sv - s) <= abs(s - sv2) ? RsmPos(tx + float2(0, 1), sv) - x : x - RsmPos(tx - float2(0, 1), sv2);
+        float3 nt = normalize(cross(du, dv));
+        nt *= dot(nt, cSun.xyz) < 0 ? -1 : 1;                 // it faces the sun: the sun sees it
+        float rd = rsqrt(max(d2, 1e-4));
+        float w = saturate(dot(n, v) * rd - 0.1) * saturate(-dot(nt, v) * rd) * saturate(1 - d2 / (radius * radius));
+        sum += (cRsmSun.rgb * saturate(dot(nt, cSun.xyz)) + cRsmSun.w) * w;
+    }
+    return sum / count * 2.0;                                 // as the screen gather
+}
+
 float4 PS_GI(float2 vpos : VPOS) : COLOR
 {
     float2 pixel = LowToFull(vpos);
@@ -628,8 +697,11 @@ float4 PS_GI(float2 vpos : VPOS) : COLOR
         float top = max(c.r, max(c.g, c.b));
         sum += c * (min(1, cGICap.x / max(top, 1e-4)) * w);
     }
+    float3 gi = sum / count * 2.0;                            // x 2: a half-filled hemisphere reads as 1
+    if (cRsm.x > 0 && cShadow.w > 0 && p.z < cShadow.x)       // off-screen bounce: near cascade only
+        gi += RsmGather(p, n, radius, vpos, turn, jitter) * (1 - smoothstep(cShadow.x * 0.8, cShadow.x, p.z));
     float fade = 1 - smoothstep(cFades.x, cFades.y, p.z);
-    return float4(saturate(sum / count * 2.0 * fade), 1);    // x 2: a half-filled hemisphere reads as 1
+    return float4(saturate(gi * fade), 1);
 }
 
 float4 PS_GIComposite(float2 vpos : VPOS) : COLOR
