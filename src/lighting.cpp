@@ -609,6 +609,7 @@ struct FrameInputs {
     float sunV[3];              // toward the sun, view
     float shadowW, ambL, dirL;
     float dirRgb[3];            // the direct (sun) light's colour, 0..1 (0, 0, 0: grey at dirL)
+    float ambRgb[3];            // the ambient light's colour, 0..1 (the shade's hue, PS_Composite)
     bool  body;                 // the visible sun's direction is known (bodyV, bodyUp)
     float bodyV[3];             // toward the visible sun disc, view (not the shadow light)
     float bodyUp;               // its height: world z of that direction (below 0 = set)
@@ -4248,6 +4249,15 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     dev->SetPixelShader(g_psCmp);
     dev->SetPixelShaderConstantF(0, &c[0][0], 20);
     dev->SetPixelShaderConstantF(46, &farC[0][0], 6);
+    // the shade's colour: shadow takes the direct light away per channel, so shade is
+    // the ambient's hue, as in WoW Forever (docs/FOREVER_SUN_SHADOWS.md). w = 0: the
+    // grey luminance ratio from cLight.
+    {
+        bool rgb = in.dirRgb[0] + in.dirRgb[1] + in.dirRgb[2] > 0.001f;
+        float shade[2][4] = { { in.ambRgb[0], in.ambRgb[1], in.ambRgb[2], rgb ? 1.0f : 0.0f },
+                              { in.dirRgb[0], in.dirRgb[1], in.dirRgb[2], 0.0f } };
+        dev->SetPixelShaderConstantF(60, &shade[0][0], 2);
+    }
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
                                                 D3DCOLORWRITEENABLE_BLUE);
     if (g_debug) {
@@ -4480,6 +4490,7 @@ static void RunPass(IDirect3DDevice9* dev)
         }
     }
     for (int k = 0; k < 3; ++k) in.dirRgb[k] = (float)((kDirectColor >> (16 - 8 * k)) & 0xFF) / 255.0f;
+    for (int k = 0; k < 3; ++k) in.ambRgb[k] = (float)((kAmbientColor >> (16 - 8 * k)) & 0xFF) / 255.0f;
 
     if (!RenderLighting(dev, depth, depthTex, dd, rt, in)) {
         Log("could not create the pass objects; lighting off");

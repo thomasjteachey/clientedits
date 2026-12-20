@@ -45,6 +45,8 @@ float4 cSoft       : register(c46); // penumbra taps (0 = the fixed 3x3 filter),
 float4 cFarCasc[3] : register(c47); // far map: texel u, texel v, depth = dot(row, float4(view pos, 1))
 float4 cFar        : register(c50); // on (0/1), far distance (view z), far map side (texels), depth bias
 float4 cFarB       : register(c51); // texel size (yards), the game's fog start, end (yards), 0
+float4 cShadeAmb   : register(c60); // ambient colour (rgb, 0..1), per-channel shade on (w)
+float4 cShadeDir   : register(c61); // direct (sun) colour (rgb, 0..1)
 
 float4 cAlphaRef   : register(c0);  // PS_ShadowAlpha only: alpha reference (0..1) in x
 sampler2D sCaster  : register(s0);  // PS_ShadowAlpha only: the draw's texture 0
@@ -518,10 +520,15 @@ float2 FilteredTerms(float2 pixel, float z)
     return weight > 1e-4 ? sum / weight : float2(1, 1);
 }
 
-// How much the composite darkened this pixel's sun light: 1 in the sun, the
-// ambient's share of the light where the shadow map or the contact march says
-// shadow (the same sum PS_Composite multiplies the frame by, without the AO).
-float SunFactor(float3 p, float3 n, float2 vpos, float contact, out float mapVis)
+// How much the composite darkened this pixel's sun light, per colour channel:
+// 1 in the sun, the ambient's share of the light where the shadow map or the
+// contact march says shadow (the same factor PS_Composite multiplies the frame
+// by, without the AO). Per channel as the client lights a vertex,
+// saturate(ambient + direct x N.L) lit and the ambient alone in shadow, so shade
+// keeps the ambient's hue (bluish under an orange sun), like WoW Forever
+// (docs/FOREVER_SUN_SHADOWS.md); a channel the sun had already clipped to 1
+// darkens only as far as the ambient. cShadeAmb.w = 0: the grey luminance ratio.
+float3 SunFactor(float3 p, float3 n, float2 vpos, float contact, out float mapVis)
 {
     mapVis = 1;
     float ndl = dot(n, cSun.xyz);
@@ -529,8 +536,16 @@ float SunFactor(float3 p, float3 n, float2 vpos, float contact, out float mapVis
         return 1;
     mapVis = MapVisibility(p, n, vpos);
     float vis = min(mapVis, contact);
-    float lit = cLight.x + cLight.y * ndl;
-    float ratio = lit > 1e-4 ? cLight.x / lit : 1;
+    float3 ratio;
+    if (cShadeAmb.w > 0) {
+        float3 amb = saturate(cShadeAmb.rgb);
+        float3 lit = saturate(cShadeAmb.rgb + cShadeDir.rgb * ndl);
+        ratio = float3(lit.r > 1e-4 ? amb.r / lit.r : 1, lit.g > 1e-4 ? amb.g / lit.g : 1,
+                       lit.b > 1e-4 ? amb.b / lit.b : 1);
+    } else {
+        float lit = cLight.x + cLight.y * ndl;
+        ratio = lit > 1e-4 ? cLight.x / lit : 1;
+    }
     return lerp(1, ratio, cSun.w * (1 - vis));
 }
 
@@ -550,15 +565,16 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     float slope;
     float3 n = SurfaceNormal(pixel, p, slope);
     float mapVis;
-    float sun = SunFactor(p, n, vpos, terms.g, mapVis);
+    float3 sun = SunFactor(p, n, vpos, terms.g, mapVis);
 
     float debug = cLight.z;
-    float value = debug == 1 ? terms.r : debug == 2 ? sun : debug == 4 ? mapVis : terms.r * sun;
+    float sunGrey = dot(sun, float3(0.2126, 0.7152, 0.0722));
+    float3 value = debug == 1 ? terms.r : debug == 2 ? sunGrey : debug == 4 ? mapVis : terms.r * sun;
     // a pixel left (almost) as it is is not written: the occlusion query around
     // this draw then counts the pixels the pass darkens
     if (debug == 0)
-        clip(0.99 - value);
-    return float4(value, value, value, 1);
+        clip(0.99 - min(value.r, min(value.g, value.b)));
+    return float4(value, 1);
 }
 
 // Counting pass over the pass-1 target (colour writes off, inside an occlusion
@@ -635,7 +651,7 @@ float4 PS_PointLights(float2 vpos : VPOS) : COLOR
         }
     }
     float mapVis;
-    float shade = SunFactor(p, n0, vpos, FilteredTerms(pixel, p.z).g, mapVis);
+    float3 shade = SunFactor(p, n0, vpos, FilteredTerms(pixel, p.z).g, mapVis);
     float3 gain = min(sum * cPointHead.y * cPointHead.z / max(shade, 0.15), 4);
     if (cPointHead.w > 0)
         return float4(saturate(gain * 0.25), 1);
