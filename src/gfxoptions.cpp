@@ -53,6 +53,10 @@ static Option g_opts[] = {
     { "centurionBloom",          "PostFX",   "Bloom",            "1",   0, 0 },
     { "centurionBloomAmount",    "PostFX",   "BloomAmount",      "0.5", 0.0f, 1.5f },
     { "centurionAutoExposure",   "PostFX",   "AutoExposure",     "1",   0, 0 },
+    // the Centurion World page (framexml/CenturionWorld.lua): water.cpp
+    { "centurionWater",            "Water",  "Enabled",          "1",   0, 0 },
+    { "centurionWaterReflections", "Water",  "Reflections",      "1",   0, 0 },
+    { "centurionWaterWaves",       "Water",  "Waves",            "1.0", 0.0f, 2.0f },
 };
 static const int kOpts = sizeof(g_opts) / sizeof(g_opts[0]);
 

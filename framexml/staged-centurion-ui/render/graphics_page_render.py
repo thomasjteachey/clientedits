@@ -108,6 +108,13 @@ def page_world(c, on):
     checkbox(c, lx, y, 'Point lights', True, enabled=on)
     y += 28
     slider(c, lx + 6, y + 16, 'Light strength', '', 'Low', 'High', enabled=on, w=160)
+    # right column: Water (src/water.cpp)
+    section(c, rx + 2, hy, 'Water')
+    y = hy + 18
+    for label in ('Realistic water', 'Reflections'):
+        checkbox(c, rx, y, label, True, enabled=on)
+        y += 28
+    slider(c, rx + 6, y + 16, 'Wave strength', '', 'Low', 'High', enabled=on, w=160)
 
 
 PAGES = {'Centurion Graphics': page_main, 'Lighting': page_lighting, 'Image': page_image, 'World': page_world}

@@ -94,6 +94,7 @@
 #include "lighting.h"
 #include "lighting_shaders.h"
 #include "gfxoptions.h"
+#include "water.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteCreateDevice   = 0x0068F4DE;
@@ -1385,6 +1386,10 @@ static HRESULT __stdcall SetPSHook(IDirect3DDevice9* d, IDirect3DPixelShader9* p
     return g_realSetPS(d, ps);
 }
 
+// water.cpp's per-draw hooks, registered by Water_Install (none: stock liquid)
+static WaterHooks g_water = {};
+void Lighting_SetWaterHooks(const WaterHooks& h) { g_water = h; }
+
 static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, UINT start, UINT count)
 {
     if (g_lightSpace) {                // the game's shadow scene: recorded, not drawn
@@ -1394,6 +1399,11 @@ static HRESULT __stdcall DrawPrimHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, U
     if (g_capturing && !g_inPass)
         CaptureDraw(d, false, p, 0, 0, 0, start, count);
     if (g_curPl && !g_inPass) PlHarvest();
+    if (g_water.armed && g_water.armed() && g_water.before(d)) {     // a liquid draw (water.cpp)
+        HRESULT hr = g_realDrawPrim(d, p, start, count);
+        g_water.after(d, false, p, 0, 0, 0, start, count);
+        return hr;
+    }
     return g_realDrawPrim(d, p, start, count);
 }
 
@@ -1407,6 +1417,11 @@ static HRESULT __stdcall DrawIdxHook(IDirect3DDevice9* d, D3DPRIMITIVETYPE p, IN
     if (g_capturing && !g_inPass)
         CaptureDraw(d, true, p, base, minIndex, numVerts, start, count);
     if (g_curPl && !g_inPass) PlHarvest();
+    if (g_water.armed && g_water.armed() && g_water.before(d)) {
+        HRESULT hr = g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
+        g_water.after(d, true, p, base, minIndex, numVerts, start, count);
+        return hr;
+    }
     return g_realDrawIdx(d, p, base, minIndex, numVerts, start, count);
 }
 

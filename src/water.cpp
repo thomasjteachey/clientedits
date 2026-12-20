@@ -1,0 +1,1004 @@
+// water.cpp - Forever-style water for the 3.3.5a world (the centurionWater
+// switch, on the Video > Effects > Centurion World page). [Water].
+//
+// WHAT IT DOES
+//   The client still draws its own liquid, unchanged; this pass draws over it.
+//   Around the world's liquid call (0x4F9170):
+//     1. at the first liquid draw of the frame: the frame so far (everything
+//        opaque, the lighting pass included) is copied to a texture, and the
+//        depth buffer is copied twice: into an R32F texture (the floor under
+//        the water) and into our own INTZ depth buffer;
+//     2. every liquid draw is drawn once more, with the game's own shaders and
+//        state, into a class mask (water / ocean / magma+slime, one channel
+//        each, told apart by the draw's pixel shader) and into our depth buffer
+//        (depth writes on, colour of the game's shader thrown away), so we get
+//        the nearest liquid surface per pixel without touching the game's depth;
+//     3. after the call: the frame (now with the client's water) is copied, and
+//        one full-screen draw rebuilds every liquid pixel (water_shaders.hlsl):
+//        refraction of the floor bent by waves, a depth colour that is clear in
+//        the shallows and the client's own liquid colour in the deep, screen-
+//        space reflections (the sky where the ray leaves the screen) weighted by
+//        Fresnel, the sun's glint, foam and a soft edge along the shore. Far
+//        water fades back to the client's own (its fog is in it). Magma and
+//        slime keep the client's look, with a soft edge and a dull glint.
+//   With the camera under water the client takes another path (0x4F91B0) that
+//   is not hooked: stock water. Fixed-function liquid (no pixel shader) is left
+//   stock too.
+//
+// SWITCH
+//   Runs while the master centurionGraphics (lighting.cpp's CVar, polled every
+//   250 ms; [Lighting] Enabled before it exists) AND [Water] Enabled are on.
+//   [Water] Enabled / Reflections / Waves come from the Centurion World page
+//   (gfxoptions.cpp writes the CVars centurionWater, centurionWaterReflections,
+//   centurionWaterWaves to them); re-read when the ini changes. Off = stock water,
+//   and our targets are released. [Water] Hooks = 0 leaves the call site alone.
+//   [Water] Debug = 1 shows the class mask, 2 thickness / depth / foam.
+//
+// WOW.EXE 3.3.5a 12340 ADDRESSES (read statically 2026-12-19, docs/WATER_RE.md)
+//   0x004F9170  `call 0x77F020` in the world orchestrator 0x4F8EA0: the liquid
+//               pass (0x77F020 jmp 0x790A80: the liquid renderer 0x8A2240 with
+//               the camera 0xCD8F5C when [0xCD774C] & 0x1000000, then 0x79D5E0).
+//               Re-pointed to LiquidThunk: arm, the original, composite.
+//               The camera-under-water order calls it from 0x4F91B0 instead
+//               (left stock).
+//   0x00D44C0C  CGxShader* psLiquidWater       (CMaterialWater ctor 0x8A3F70)
+//   0x00D44BF8  CGxShader* psLiquidWaterNoSpec (CMaterialWaterNoSpec 0x8A4070)
+//   0x00D44C20  CGxShader* psLiquidProcWater%s (CMaterialProcWater 0x8A3E40;
+//               the procedural ocean / WMO water)
+//   0x00D44BF0  CGxShader* psLiquidMagma       (CMaterialMagma 0x8A4190;
+//               magma and slime)
+//               Each is created by CGxDevice vtable +0x110 (out, type 4 = pixel,
+//               path, name, 1). The IDirect3DPixelShader9* sits inside the
+//               CGxShader; its offset is found at run time (the first liquid
+//               draw's shader, searched for in the four objects) and logged.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "water.h"
+#include "water_shaders.h"
+#include "gfxoptions.h"
+
+// ------------------------------------------------------------------ client ABI
+static const DWORD kSiteLiquid       = 0x004F9170;
+static const DWORD kLiquidPass       = 0x0077F020;
+static const BYTE  kLiquidPassSig[]  = { 0xE9, 0x5B, 0x1A, 0x01, 0x00 };   // jmp 0x790A80
+static const DWORD kGxDevicePtr      = 0x00C5DF88;
+static const DWORD kGx_D3DDevice     = 0x397C;
+static const DWORD kGx_DepthRange    = 0xF80;
+static const DWORD kGx_Projection    = 0xF88;
+static const DWORD kGx_ViewIndex     = 0x1AF8;
+static const DWORD kGx_ViewBase      = 0x1B00;
+static const DWORD kGx_ViewStride    = 64;
+static const DWORD kGx_ViewDepth     = 64;
+#define kViewGlobal    ((const float*)0x00ADF5E8)
+#define kProjGlobal    ((const float*)0x00ADF628)
+#define kCameraPos     ((const float*)0x00CD8F5C)
+#define kLightInfoPtr  0x00CE04A8
+static const DWORD kLight_Dir        = 0x7C;
+static const DWORD kAmbientColorAt   = 0x00D38BD4;
+static const DWORD kDirectColorAt    = 0x00D38BD8;
+#define kWorldFramePtr 0x00B7436C
+static const DWORD kWf_FarClip       = 0xB14;
+static const DWORD kCVarLookup       = 0x00767460;
+static const BYTE  kCVarLookupSig[]  = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x85, 0xC0 };
+static const int   kCVarValue        = 0x28;
+static const char  kMasterCVar[]     = "centurionGraphics";
+static const int   kVtReset          = 16;
+
+// the liquid pixel shaders: CGxShader** and the class each draws
+enum { kClassLake = 0, kClassOcean = 1, kClassMagma = 2, kClasses = 3 };
+static const DWORD kLiquidPs[4]    = { 0x00D44C0C, 0x00D44BF8, 0x00D44C20, 0x00D44BF0 };
+static const int   kLiquidClass[4] = { kClassLake, kClassLake, kClassOcean, kClassMagma };
+static const char* kLiquidName[4]  = { "psLiquidWater", "psLiquidWaterNoSpec", "psLiquidProcWater", "psLiquidMagma" };
+static const DWORD kClassChannel[kClasses] = { D3DCOLORWRITEENABLE_RED, D3DCOLORWRITEENABLE_GREEN,
+                                               D3DCOLORWRITEENABLE_BLUE };
+
+typedef void*   (__cdecl*  CVarLookup_t)(const char* name);
+typedef HRESULT (__stdcall* Reset_t)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+static const D3DFORMAT kIntz = (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');
+static const GUID kIidTexture = { 0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5 } };
+
+// ------------------------------------------------------------------ settings
+static int   g_hooks       = 1;
+static int   g_master      = 0;        // [Lighting] Enabled until the CVar is there
+static int   g_enabled     = 1;        // [Water] Enabled (centurionWater)
+static int   g_reflections = 1;
+static float g_waves       = 1.0f;
+static float g_fadeStart   = 0.3f;     // of the far clip: our water fades back to the client's
+static float g_fadeEnd     = 0.6f;
+static int   g_debug       = 0;
+static char  g_dir[MAX_PATH];
+static char  g_ini[MAX_PATH];
+static FILETIME g_iniTime;
+
+// ------------------------------------------------------------------ state
+static bool  g_installed = false;
+static bool  g_failed    = false;
+static bool  g_active    = false;      // the master switch, polled
+static bool  g_cvarOk    = false;
+static DWORD g_nextPoll  = 0, g_nextIni = 0;
+static bool  g_armed     = false;      // inside the liquid call, effect on
+static bool  g_busy      = false;      // our own device calls
+static bool  g_snapped   = false;      // this frame's copies are made
+static bool  g_skipFrame = false;      // something did not fit: stock this frame
+static int   g_liquidDraws[kClasses];
+static int   g_psOff     = -1;         // the D3D shader's offset in a CGxShader (-1 = not found yet)
+static void* g_psNow[4];
+static DWORD g_misses    = 0;
+static bool  g_saidMiss  = false, g_saidRun = false, g_saidDepth = false, g_saidTarget = false;
+static DWORD g_frames    = 0;
+
+struct Frame {
+    float view[16], proj[16];
+    float v2w[16];
+    float depthA, depthB, farLimit;
+    float sunV[3], sunW;              // toward the sun (view), glint strength
+    float sunCol[3], amb[3];
+    D3DVIEWPORT9 vp;
+};
+static Frame g_fr;
+
+static IDirect3DDevice9*            g_dev      = NULL;
+static IDirect3DTexture9*           g_sceneTex = NULL;   // the frame before the liquid
+static IDirect3DSurface9*           g_sceneSurf = NULL;
+static IDirect3DTexture9*           g_stockTex = NULL;   // the frame after the client's liquid
+static IDirect3DSurface9*           g_stockSurf = NULL;
+static IDirect3DTexture9*           g_opaqueTex = NULL;  // R32F depth before the liquid
+static IDirect3DSurface9*           g_opaqueSurf = NULL;
+static IDirect3DTexture9*           g_depthTex = NULL;   // our INTZ: that depth + the liquid surfaces
+static IDirect3DSurface9*           g_depthSurf = NULL;
+static IDirect3DTexture9*           g_maskTex  = NULL;   // class mask
+static IDirect3DSurface9*           g_maskSurf = NULL;
+static UINT                         g_w = 0, g_h = 0;
+static D3DFORMAT                    g_fmt = D3DFMT_UNKNOWN;
+static IDirect3DStateBlock9*        g_state = NULL;
+static IDirect3DVertexDeclaration9* g_decl = NULL;
+static IDirect3DVertexShader9*      g_vs = NULL;
+static IDirect3DPixelShader9*       g_psCopy = NULL;
+static IDirect3DPixelShader9*       g_psWater = NULL;
+static IDirect3DTexture9*           g_waveTex = NULL;    // managed: survives Reset
+static IDirect3DSurface9*           g_gameRT = NULL;     // held from the snapshot to the composite
+static IDirect3DSurface9*           g_gameDS = NULL;
+static Reset_t                      g_realReset = NULL;
+static DWORD                        g_frameOrig = kLiquidPass;
+
+// ------------------------------------------------------------------ helpers
+static void Log(const char* fmt, ...)
+{
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%sAnimSpeedFix.log", g_dir);
+    char msg[640];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(msg, sizeof(msg) - 2, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = (int)strlen(msg);
+    char line[760];
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE, "[water pid%lu] %s\r\n", GetCurrentProcessId(), msg);
+    if (len < 0) return;
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w;
+    WriteFile(h, line, (DWORD)len, &w, NULL);
+    CloseHandle(h);
+}
+
+static bool Readable(const void* p, size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    return (SIZE_T)((const BYTE*)p - (const BYTE*)mbi.BaseAddress) + n <= mbi.RegionSize;
+}
+
+static bool Sig(DWORD at, const BYTE* sig, size_t n, const char* what)
+{
+    if (Readable((const void*)at, n) && memcmp((const void*)at, sig, n) == 0)
+        return true;
+    Log("disabled: signature mismatch for %s at 0x%08X", what, at);
+    return false;
+}
+
+static bool CallTargets(DWORD site, DWORD expect)
+{
+    return Readable((void*)site, 5) && *(BYTE*)site == 0xE8 &&
+           site + 5 + *(LONG*)(site + 1) == expect;
+}
+
+static bool WriteCall(DWORD site, void* to)
+{
+    DWORD old = 0;
+    if (!VirtualProtect((void*)site, 5, PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    *(BYTE*)site = 0xE8;
+    *(LONG*)(site + 1) = (LONG)((DWORD)to - (site + 5));
+    VirtualProtect((void*)site, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void*)site, 5);
+    return true;
+}
+
+static float IniFloat(const char* key, float def, float lo, float hi)
+{
+    char buf[64], defs[32];
+    _snprintf_s(defs, sizeof(defs), _TRUNCATE, "%g", def);
+    GetPrivateProfileStringA("Water", key, defs, buf, sizeof(buf), g_ini);
+    float v = (float)atof(buf);
+    if (!(v >= lo)) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+
+static bool IniTime(FILETIME& t)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &a)) return false;
+    t = a.ftLastWriteTime;
+    return true;
+}
+
+static void ReadSettings()
+{
+    g_enabled     = GetPrivateProfileIntA("Water", "Enabled", 1, g_ini) != 0;
+    g_reflections = GetPrivateProfileIntA("Water", "Reflections", 1, g_ini) != 0;
+    g_waves       = IniFloat("Waves", 1.0f, 0.0f, 2.0f);
+    g_fadeStart   = IniFloat("FadeStart", 0.3f, 0.05f, 1.0f);
+    g_fadeEnd     = IniFloat("FadeEnd", 0.6f, 0.06f, 1.0f);
+    if (g_fadeEnd <= g_fadeStart) g_fadeEnd = g_fadeStart + 0.01f;
+    g_debug       = GetPrivateProfileIntA("Water", "Debug", 0, g_ini);
+}
+
+void Water_LoadSettings(const char* dir)
+{
+    strcpy_s(g_dir, sizeof(g_dir), dir ? dir : "");
+    _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sAnimSpeedFix.ini", g_dir);
+    g_hooks  = GetPrivateProfileIntA("Water", "Hooks", 1, g_ini);
+    g_master = GetPrivateProfileIntA("Lighting", "Enabled", 0, g_ini);
+    g_active = g_master != 0;
+    ReadSettings();
+    IniTime(g_iniTime);
+}
+
+// ------------------------------------------------------------ device objects
+static void SafeRelease(IUnknown*& p)
+{
+    if (p) { p->Release(); p = NULL; }
+}
+#define RELEASE(p) SafeRelease((IUnknown*&)(p))
+
+static void ReleaseFrameObjects()
+{
+    RELEASE(g_sceneSurf); RELEASE(g_sceneTex);
+    RELEASE(g_stockSurf); RELEASE(g_stockTex);
+    RELEASE(g_opaqueSurf); RELEASE(g_opaqueTex);
+    RELEASE(g_depthSurf); RELEASE(g_depthTex);
+    RELEASE(g_maskSurf); RELEASE(g_maskTex);
+    RELEASE(g_state);
+    RELEASE(g_gameRT); RELEASE(g_gameDS);
+    g_w = g_h = 0;
+    g_fmt = D3DFMT_UNKNOWN;
+    g_snapped = false;
+}
+
+static void ReleaseAll()
+{
+    ReleaseFrameObjects();
+    RELEASE(g_decl); RELEASE(g_vs); RELEASE(g_psCopy); RELEASE(g_psWater); RELEASE(g_waveTex);
+}
+
+static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
+{
+    if (dev == g_dev)
+        ReleaseFrameObjects();
+    return g_realReset(dev, pp);
+}
+
+// Chained like postfx.cpp's: whatever sits in the slot now is called after us.
+static bool HookReset(IDirect3DDevice9* dev)
+{
+    void** slot = &(*(void***)dev)[kVtReset];
+    if (*slot == (void*)&ResetHook)
+        return true;
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    g_realReset = (Reset_t)*slot;
+    *slot = (void*)&ResetHook;
+    VirtualProtect(slot, sizeof(void*), old, &old);
+    return true;
+}
+
+static bool MakeTarget(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt, DWORD usage, IDirect3DTexture9** tex,
+                       IDirect3DSurface9** surf)
+{
+    if (FAILED(dev->CreateTexture(w, h, 1, usage, fmt, D3DPOOL_DEFAULT, tex, NULL)))
+        return false;
+    if (FAILED((*tex)->GetSurfaceLevel(0, surf))) {
+        RELEASE(*tex);
+        return false;
+    }
+    return true;
+}
+
+// The wave texture: a tiling height field (sines on whole-number wave vectors,
+// so it wraps), stored as its slope (xy, 0.5 = flat) and a tiling foam noise
+// (b), every mip level filled here.
+static bool MakeWaves(IDirect3DDevice9* dev)
+{
+    const int N = 128, levels = 8;
+    if (FAILED(dev->CreateTexture(N, N, levels, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_waveTex, NULL)))
+        return false;
+    struct Wave { float kx, ky, amp, ph; };
+    Wave w[14], f[10];
+    unsigned seed = 12345u;
+    auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.0f / 16777216.0f); };
+    for (int i = 0; i < 14; ++i) {
+        int kx = (int)(rnd() * 9) - 4, ky = (int)(rnd() * 9) - 4;
+        if (!kx && !ky) kx = 1 + i % 3;
+        float k = sqrtf((float)(kx * kx + ky * ky));
+        Wave v = { (float)kx, (float)ky, 1.0f / (k * k + 0.5f), rnd() * 6.2831853f };
+        w[i] = v;
+    }
+    for (int i = 0; i < 10; ++i) {
+        int kx = (int)(rnd() * 17) - 8, ky = (int)(rnd() * 17) - 8;
+        if (!kx && !ky) ky = 3;
+        Wave v = { (float)kx, (float)ky, 1.0f, rnd() * 6.2831853f };
+        f[i] = v;
+    }
+    float* sx = (float*)malloc(N * N * sizeof(float) * 3);
+    if (!sx) { RELEASE(g_waveTex); return false; }
+    float* sy = sx + N * N;
+    float* fo = sy + N * N;
+    float maxS = 1e-6f, fLo = 1e9f, fHi = -1e9f;
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            float u = 6.2831853f * x / N, v = 6.2831853f * y / N;
+            float ax = 0, ay = 0, fv = 0;
+            for (int i = 0; i < 14; ++i) {
+                float c = cosf(w[i].kx * u + w[i].ky * v + w[i].ph) * w[i].amp;
+                ax += c * w[i].kx;                     // d/du of amp * sin(...)
+                ay += c * w[i].ky;
+            }
+            for (int i = 0; i < 10; ++i)
+                fv += sinf(f[i].kx * u + f[i].ky * v + f[i].ph);
+            sx[y * N + x] = ax; sy[y * N + x] = ay; fo[y * N + x] = fv;
+            maxS = fmaxf(maxS, fmaxf(fabsf(ax), fabsf(ay)));
+            fLo = fminf(fLo, fv); fHi = fmaxf(fHi, fv);
+        }
+    for (int lv = 0; lv < levels; ++lv) {
+        int n = N >> lv, step = 1 << lv;
+        D3DLOCKED_RECT lr;
+        if (FAILED(g_waveTex->LockRect(lv, &lr, NULL, 0))) { free(sx); RELEASE(g_waveTex); return false; }
+        for (int y = 0; y < n; ++y) {
+            DWORD* row = (DWORD*)((BYTE*)lr.pBits + y * lr.Pitch);
+            for (int x = 0; x < n; ++x) {
+                float ax = 0, ay = 0, fv = 0;
+                for (int j = 0; j < step; ++j)
+                    for (int i = 0; i < step; ++i) {
+                        int k = (y * step + j) * N + x * step + i;
+                        ax += sx[k]; ay += sy[k]; fv += fo[k];
+                    }
+                float inv = 1.0f / (step * step);
+                ax *= inv / maxS; ay *= inv / maxS; fv = (fv * inv - fLo) / (fHi - fLo);
+                int r = (int)(127.5f + 127.0f * ax), g = (int)(127.5f + 127.0f * ay), b = (int)(255.0f * fv + 0.5f);
+                r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b;
+                row[x] = D3DCOLOR_ARGB(255, r, g, b);
+            }
+        }
+        g_waveTex->UnlockRect(lv);
+    }
+    free(sx);
+    return true;
+}
+
+static bool FormatOk(IDirect3DDevice9* dev, D3DFORMAT fmt, DWORD usage)
+{
+    IDirect3D9* d3d = NULL;
+    D3DDEVICE_CREATION_PARAMETERS cp;
+    D3DDISPLAYMODE mode;
+    if (FAILED(dev->GetCreationParameters(&cp)) || FAILED(dev->GetDisplayMode(0, &mode)) ||
+        FAILED(dev->GetDirect3D(&d3d)) || !d3d)
+        return false;
+    bool ok = SUCCEEDED(d3d->CheckDeviceFormat(cp.AdapterOrdinal, cp.DeviceType, mode.Format, usage,
+                                               D3DRTYPE_TEXTURE, fmt));
+    d3d->Release();
+    return ok;
+}
+
+static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
+{
+    if (dev != g_dev) {
+        g_sceneTex = NULL; g_sceneSurf = NULL; g_stockTex = NULL; g_stockSurf = NULL;
+        g_opaqueTex = NULL; g_opaqueSurf = NULL; g_depthTex = NULL; g_depthSurf = NULL;
+        g_maskTex = NULL; g_maskSurf = NULL; g_state = NULL; g_decl = NULL; g_vs = NULL;
+        g_psCopy = NULL; g_psWater = NULL; g_waveTex = NULL; g_gameRT = NULL; g_gameDS = NULL;
+        g_w = g_h = 0; g_fmt = D3DFMT_UNKNOWN;
+        D3DDEVICE_CREATION_PARAMETERS cp;
+        if (SUCCEEDED(dev->GetCreationParameters(&cp)) && (cp.BehaviorFlags & D3DCREATE_PUREDEVICE)) {
+            Log("the device is PUREDEVICE (no state reads): water off");
+            g_failed = true;
+            return false;
+        }
+        if (!FormatOk(dev, D3DFMT_R32F, D3DUSAGE_RENDERTARGET) || !FormatOk(dev, kIntz, D3DUSAGE_DEPTHSTENCIL)) {
+            Log("no R32F render targets or INTZ depth textures: water off");
+            g_failed = true;
+            return false;
+        }
+        if (!HookReset(dev)) {
+            Log("could not hook Reset: water off");
+            g_failed = true;
+            return false;
+        }
+        g_dev = dev;
+    }
+    if (!g_decl) {
+        static const D3DVERTEXELEMENT9 el[] = {
+            { 0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+            D3DDECL_END()
+        };
+        if (FAILED(dev->CreateVertexDeclaration(el, &g_decl)) ||
+            FAILED(dev->CreateVertexShader((const DWORD*)kWaterVS, &g_vs)) ||
+            FAILED(dev->CreatePixelShader((const DWORD*)kWaterCopyDepthPS, &g_psCopy)) ||
+            FAILED(dev->CreatePixelShader((const DWORD*)kWaterPS, &g_psWater)) || !MakeWaves(dev)) {
+            Log("creating the shaders or the wave texture failed (needs shader model 3): water off");
+            ReleaseAll();
+            g_failed = true;
+            return false;
+        }
+    }
+    D3DFORMAT fmt = (d.Format == D3DFMT_X8R8G8B8 || d.Format == D3DFMT_A8R8G8B8) ? d.Format : D3DFMT_A8R8G8B8;
+    if (!g_sceneTex || g_w != d.Width || g_h != d.Height || g_fmt != fmt) {
+        ReleaseFrameObjects();
+        if (!MakeTarget(dev, d.Width, d.Height, fmt, D3DUSAGE_RENDERTARGET, &g_sceneTex, &g_sceneSurf) ||
+            !MakeTarget(dev, d.Width, d.Height, fmt, D3DUSAGE_RENDERTARGET, &g_stockTex, &g_stockSurf) ||
+            !MakeTarget(dev, d.Width, d.Height, D3DFMT_R32F, D3DUSAGE_RENDERTARGET, &g_opaqueTex, &g_opaqueSurf) ||
+            !MakeTarget(dev, d.Width, d.Height, D3DFMT_A8R8G8B8, D3DUSAGE_RENDERTARGET, &g_maskTex, &g_maskSurf) ||
+            !MakeTarget(dev, d.Width, d.Height, kIntz, D3DUSAGE_DEPTHSTENCIL, &g_depthTex, &g_depthSurf)) {
+            Log("creating the %ux%u water targets failed: water off for now", d.Width, d.Height);
+            ReleaseFrameObjects();
+            return false;
+        }
+        g_w = d.Width; g_h = d.Height; g_fmt = fmt;
+    }
+    if (!g_state && FAILED(dev->CreateStateBlock(D3DSBT_ALL, &g_state))) {
+        Log("CreateStateBlock failed: water off");
+        g_failed = true;
+        return false;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ the frame
+static bool Finite(const float* v, int n)
+{
+    for (int i = 0; i < n; ++i)
+        if (!_finite(v[i])) return false;
+    return true;
+}
+
+static bool IsPerspective(const float* p)
+{
+    return Finite(p, 16) && fabsf(p[11] - 1.0f) < 1e-3f && fabsf(p[15]) < 1e-3f && p[0] > 0 && p[5] > 0;
+}
+
+static void Colour(DWORD at, float out[3])
+{
+    out[0] = out[1] = out[2] = 0.5f;
+    if (!Readable((const void*)at, 4)) return;
+    DWORD c = *(const DWORD*)at;
+    out[0] = ((c >> 16) & 255) / 255.0f; out[1] = ((c >> 8) & 255) / 255.0f; out[2] = (c & 255) / 255.0f;
+}
+
+// What the composite needs from the client, read as the liquid pass starts;
+// a pointer so the offline test can stand in.
+static bool ReadFrame(Frame& f)
+{
+    BYTE* gx = Readable((void*)kGxDevicePtr, 4) ? *(BYTE**)kGxDevicePtr : NULL;
+    if (!gx || !Readable(gx + kGx_ViewBase, kGx_ViewStride * kGx_ViewDepth)) return false;
+    DWORD index = *(DWORD*)(gx + kGx_ViewIndex);
+    bool ok = false;
+    if (index < kGx_ViewDepth) {
+        memcpy(f.view, gx + kGx_ViewBase + index * kGx_ViewStride, 64);
+        memcpy(f.proj, gx + kGx_Projection, 64);
+        ok = Finite(f.view, 16) && IsPerspective(f.proj);
+    }
+    if (!ok) {
+        memcpy(f.view, kViewGlobal, 64);
+        memcpy(f.proj, kProjGlobal, 64);
+        if (!Finite(f.view, 16) || !IsPerspective(f.proj)) return false;
+    }
+    // view -> world: the rigid inverse, plus the camera when the client draws
+    // camera-relative (as lighting.cpp does)
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i)
+            f.v2w[j * 4 + i] = f.view[i * 4 + j];
+    f.v2w[3] = f.v2w[7] = f.v2w[11] = 0;
+    for (int i = 0; i < 3; ++i)
+        f.v2w[12 + i] = -(f.view[12] * f.view[i * 4 + 0] + f.view[13] * f.view[i * 4 + 1] +
+                          f.view[14] * f.view[i * 4 + 2]);
+    f.v2w[15] = 1;
+    if (fabsf(f.view[12]) + fabsf(f.view[13]) + fabsf(f.view[14]) < 1.0f && Finite(kCameraPos, 3))
+        for (int i = 0; i < 3; ++i) f.v2w[12 + i] += kCameraPos[i];
+
+    f.farLimit = 1e5f;
+    BYTE* wf = Readable((void*)kWorldFramePtr, 4) ? *(BYTE**)kWorldFramePtr : NULL;
+    if (wf && Readable(wf + kWf_FarClip, 4)) {
+        float fc = *(float*)(wf + kWf_FarClip);
+        if (_finite(fc) && fc > 10.0f) f.farLimit = fc * 0.98f;
+    }
+    // the sun: against the client's shadow direction (lighting.cpp's reading)
+    f.sunV[0] = 0; f.sunV[1] = 1; f.sunV[2] = 0; f.sunW = 0;
+    BYTE* li = Readable((void*)kLightInfoPtr, 4) ? *(BYTE**)kLightInfoPtr : NULL;
+    if (li && Readable(li + kLight_Dir, 12)) {
+        const float* l = (const float*)(li + kLight_Dir);
+        float len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+        if (_finite(len) && len > 1e-4f) {
+            float s[3] = { -l[0] / len, -l[1] / len, -l[2] / len };
+            for (int j = 0; j < 3; ++j)
+                f.sunV[j] = s[0] * f.view[0 * 4 + j] + s[1] * f.view[1 * 4 + j] + s[2] * f.view[2 * 4 + j];
+            float up = s[2] * 4.0f;
+            f.sunW = up < 0 ? 0 : up > 1 ? 1 : up;
+        }
+    }
+    Colour(kDirectColorAt, f.sunCol);
+    Colour(kAmbientColorAt, f.amb);
+    float range[2];
+    memcpy(range, gx + kGx_DepthRange, sizeof(range));
+    f.vp.MinZ = 0; f.vp.MaxZ = 1;
+    if (Finite(range, 2) && range[0] >= 0.0f && range[1] <= 1.0f && range[1] - range[0] > 0.01f) {
+        f.vp.MinZ = range[0]; f.vp.MaxZ = range[1];
+    }
+    return true;
+}
+static bool (*g_readFrame)(Frame&) = ReadFrame;
+
+// The D3D shader the four liquid CGxShaders hold, once its offset is known.
+static void ReadLiquidShaders()
+{
+    for (int i = 0; i < 4; ++i) {
+        g_psNow[i] = NULL;
+        if (g_psOff < 0 || !Readable((void*)kLiquidPs[i], 4)) continue;
+        BYTE* obj = *(BYTE**)kLiquidPs[i];
+        if (obj && Readable(obj + g_psOff, 4)) g_psNow[i] = *(void**)(obj + g_psOff);
+    }
+}
+static void (*g_readLiquidShaders)() = ReadLiquidShaders;
+
+// The class of the draw's pixel shader (-1: not a liquid). Until the offset is
+// known, each liquid CGxShader's first 0x100 bytes are searched for it.
+static int LiquidClass(IDirect3DPixelShader9* ps)
+{
+    if (!ps) return -1;
+    for (int i = 0; i < 4; ++i)
+        if (g_psNow[i] == ps) return kLiquidClass[i];
+    if (g_psOff >= 0) return -1;
+    for (int i = 0; i < 4; ++i) {
+        if (!Readable((void*)kLiquidPs[i], 4)) continue;
+        BYTE* obj = *(BYTE**)kLiquidPs[i];
+        if (!obj || !Readable(obj, 0x100)) continue;
+        for (int off = 0; off < 0x100; off += 4)
+            if (*(void**)(obj + off) == (void*)ps) {
+                g_psOff = off;
+                Log("the liquid shaders' D3D pixel shader sits at CGxShader+0x%X (found through %s)", off,
+                    kLiquidName[i]);
+                g_readLiquidShaders();
+                return kLiquidClass[i];
+            }
+    }
+    if (++g_misses == 20000 && !g_saidMiss) {
+        g_saidMiss = true;
+        Log("20000 draws in the liquid pass, none with a liquid shader: is the liquid fixed-function?");
+    }
+    return -1;
+}
+
+// One triangle over the whole target, half a pixel up-left (xy = clip).
+static void DrawFull(IDirect3DDevice9* dev, UINT w, UINT h)
+{
+    float ox = -1.0f / w, oy = 1.0f / h;
+    const float tri[3][4] = {
+        { -1 + ox,  1 + oy, 0, 1 },
+        {  3 + ox,  1 + oy, 0, 1 },
+        { -1 + ox, -3 + oy, 0, 1 },
+    };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
+}
+
+static void Sampler(IDirect3DDevice9* dev, DWORD s, IDirect3DBaseTexture9* tex, bool linear, bool wrap = false)
+{
+    dev->SetTexture(s, tex);
+    D3DTEXTUREFILTERTYPE f = linear ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+    dev->SetSamplerState(s, D3DSAMP_MINFILTER, f);
+    dev->SetSamplerState(s, D3DSAMP_MAGFILTER, f);
+    dev->SetSamplerState(s, D3DSAMP_MIPFILTER, wrap ? D3DTEXF_LINEAR : D3DTEXF_NONE);
+    D3DTEXTUREADDRESS a = wrap ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
+    dev->SetSamplerState(s, D3DSAMP_ADDRESSU, a);
+    dev->SetSamplerState(s, D3DSAMP_ADDRESSV, a);
+    dev->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
+    dev->SetSamplerState(s, D3DSAMP_MAXMIPLEVEL, 0);
+    dev->SetSamplerState(s, D3DSAMP_MIPMAPLODBIAS, 0);
+}
+
+// Our full-screen state over the game's (the state block holds the game's).
+static void OwnState(IDirect3DDevice9* dev)
+{
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    dev->SetVertexDeclaration(g_decl);
+    dev->SetVertexShader(g_vs);
+}
+
+// Put the game's state back, and set the shaders again through the device
+// hooks so their trackers match the device (as postfx.cpp does).
+static void GameState(IDirect3DDevice9* dev, IDirect3DSurface9* rt, IDirect3DSurface9* ds)
+{
+    for (DWORD s = 0; s < 6; ++s) dev->SetTexture(s, NULL);
+    dev->SetRenderTarget(0, rt);
+    dev->SetDepthStencilSurface(ds);
+    g_state->Apply();
+    IDirect3DVertexShader9* vs = NULL;
+    if (SUCCEEDED(dev->GetVertexShader(&vs))) {
+        dev->SetVertexShader(vs);
+        if (vs) vs->Release();
+    }
+    IDirect3DPixelShader9* ps = NULL;
+    if (SUCCEEDED(dev->GetPixelShader(&ps))) {
+        dev->SetPixelShader(ps);
+        if (ps) ps->Release();
+    }
+}
+
+// Before the frame's first liquid draw: the scene, its depth (R32F and our
+// INTZ), a white mask. False: this frame stays stock.
+static bool Snapshot(IDirect3DDevice9* dev)
+{
+    IDirect3DSurface9* rt = NULL, *ds = NULL;
+    IDirect3DTexture9* depthTex = NULL;
+    D3DSURFACE_DESC rd = {}, dd = {};
+    bool ok = SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt && SUCCEEDED(dev->GetDepthStencilSurface(&ds)) && ds;
+    if (ok) { rt->GetDesc(&rd); ds->GetDesc(&dd); }
+    if (ok && (dd.Format != kIntz || FAILED(ds->GetContainer(kIidTexture, (void**)&depthTex)) || !depthTex)) {
+        if (!g_saidDepth)
+            Log("the depth buffer is not readable (format 0x%08X, multisample %d): water stays stock. Needs "
+                "Centurion graphics' INTZ depth (gxApi d3d9, no multisampling)", (unsigned)dd.Format,
+                (int)dd.MultiSampleType);
+        g_saidDepth = true;
+        ok = false;
+    }
+    if (ok && (rd.Width != dd.Width || rd.Height != dd.Height || rd.MultiSampleType != D3DMULTISAMPLE_NONE)) {
+        if (!g_saidTarget)
+            Log("the liquid draws into a %ux%u target with a %ux%u depth buffer: water stays stock", rd.Width,
+                rd.Height, dd.Width, dd.Height);
+        g_saidTarget = true;
+        ok = false;
+    }
+    D3DVIEWPORT9 vp;
+    ok = ok && SUCCEEDED(dev->GetViewport(&vp)) && vp.Width && vp.Height && EnsureObjects(dev, rd) &&
+         SUCCEEDED(dev->StretchRect(rt, NULL, g_sceneSurf, NULL, D3DTEXF_NONE));
+    if (!ok) {
+        if (depthTex) depthTex->Release();
+        if (ds) ds->Release();
+        if (rt) rt->Release();
+        return false;
+    }
+    g_fr.vp.X = vp.X; g_fr.vp.Y = vp.Y; g_fr.vp.Width = vp.Width; g_fr.vp.Height = vp.Height;
+    g_fr.vp.MinZ = vp.MinZ; g_fr.vp.MaxZ = vp.MaxZ;     // as the liquid draws with it
+    float ext = vp.MaxZ - vp.MinZ;
+    if (!(ext > 0.01f)) { g_fr.vp.MinZ = 0; ext = 1; }
+    g_fr.depthA = g_fr.vp.MinZ + ext * (1.0f + g_fr.proj[10]) * 0.5f;
+    g_fr.depthB = ext * g_fr.proj[14] * 0.5f;
+
+    g_state->Capture();
+    OwnState(dev);
+    // the depth before the liquid: R32F + our INTZ (every pixel: z always)
+    dev->SetRenderTarget(0, g_opaqueSurf);
+    dev->SetDepthStencilSurface(g_depthSurf);
+    D3DVIEWPORT9 full = { 0, 0, g_w, g_h, 0.0f, 1.0f };
+    dev->SetViewport(&full);
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+    float c0[4] = { (float)g_w, (float)g_h, 1.0f / g_w, 1.0f / g_h };
+    dev->SetPixelShaderConstantF(0, c0, 1);
+    dev->SetPixelShader(g_psCopy);
+    Sampler(dev, 0, depthTex, false);
+    DrawFull(dev, g_w, g_h);
+    // the mask: white (no liquid)
+    dev->SetRenderTarget(0, g_maskSurf);
+    dev->SetViewport(&full);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0);
+    GameState(dev, rt, ds);
+
+    RELEASE(g_gameRT); RELEASE(g_gameDS);
+    g_gameRT = rt;                     // our references, released after the composite
+    g_gameDS = ds;
+    depthTex->Release();
+    return true;
+}
+
+bool Water_Armed()
+{
+    return g_armed && !g_busy && !g_skipFrame;
+}
+
+bool Water_BeforeDraw(IDirect3DDevice9* dev)
+{
+    if (!g_armed || g_busy || g_skipFrame) return false;
+    bool liquid = false;
+    g_busy = true;
+    __try {
+        IDirect3DPixelShader9* ps = NULL;
+        if (SUCCEEDED(dev->GetPixelShader(&ps)) && ps) {
+            liquid = LiquidClass(ps) >= 0;
+            ps->Release();
+        }
+        if (liquid && !g_snapped) {
+            if (Snapshot(dev)) g_snapped = true;
+            else { g_skipFrame = true; liquid = false; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_failed = true; g_armed = false; liquid = false;
+        Log("fault 0x%08lX before a liquid draw: water off for this session", GetExceptionCode());
+    }
+    g_busy = false;
+    return liquid;
+}
+
+// The draw once more into the mask (its class channel to 0) and our depth
+// (written), with everything else the game set; then the game's targets and
+// states back.
+void Water_AfterDraw(IDirect3DDevice9* dev, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                     UINT numVerts, UINT start, UINT count)
+{
+    if (!g_armed || g_busy || !g_snapped || g_skipFrame) return;
+    g_busy = true;
+    __try {
+        IDirect3DPixelShader9* ps = NULL;
+        int cls = -1;
+        if (SUCCEEDED(dev->GetPixelShader(&ps)) && ps) { cls = LiquidClass(ps); ps->Release(); }
+        IDirect3DSurface9* rt = NULL, *ds = NULL;
+        if (cls >= 0 && SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt) {
+            dev->GetDepthStencilSurface(&ds);
+            if (rt != g_gameRT || ds != g_gameDS) {
+                // drawn somewhere else (a reflection target?): leave it
+                cls = -1;
+            }
+        }
+        if (cls >= 0) {
+            static const D3DRENDERSTATETYPE kRs[] = {
+                D3DRS_COLORWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
+                D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_STENCILENABLE,
+                D3DRS_SRGBWRITEENABLE,
+            };
+            const int n = sizeof(kRs) / sizeof(kRs[0]);
+            DWORD saved[n];
+            for (int i = 0; i < n; ++i) dev->GetRenderState(kRs[i], &saved[i]);
+            D3DVIEWPORT9 vp;
+            dev->GetViewport(&vp);
+            dev->SetRenderTarget(0, g_maskSurf);
+            dev->SetDepthStencilSurface(g_depthSurf);
+            dev->SetViewport(&vp);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, kClassChannel[cls]);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+            dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+            dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+            if (indexed) dev->DrawIndexedPrimitive(prim, base, minIndex, numVerts, start, count);
+            else         dev->DrawPrimitive(prim, start, count);
+            dev->SetRenderTarget(0, rt);
+            dev->SetDepthStencilSurface(ds);
+            dev->SetViewport(&vp);
+            for (int i = 0; i < n; ++i) dev->SetRenderState(kRs[i], saved[i]);
+            ++g_liquidDraws[cls];
+        }
+        if (ds) ds->Release();
+        if (rt) rt->Release();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_failed = true; g_armed = false;
+        Log("fault 0x%08lX after a liquid draw: water off for this session", GetExceptionCode());
+    }
+    g_busy = false;
+}
+
+// After the liquid pass: the frame with the client's liquid, then our draw
+// over every liquid pixel.
+static void Composite(IDirect3DDevice9* dev)
+{
+    IDirect3DSurface9* rt = g_gameRT, *ds = g_gameDS;
+    IDirect3DSurface9* cur = NULL;
+    bool same = SUCCEEDED(dev->GetRenderTarget(0, &cur)) && cur == rt;
+    if (cur) cur->Release();
+    if (!same || FAILED(dev->StretchRect(rt, NULL, g_stockSurf, NULL, D3DTEXF_NONE)))
+        return;
+    const Frame& f = g_fr;
+    float c[14][4] = {};
+    c[0][0] = (float)g_w; c[0][1] = (float)g_h; c[0][2] = 1.0f / g_w; c[0][3] = 1.0f / g_h;
+    c[1][0] = (float)f.vp.X; c[1][1] = (float)f.vp.Y; c[1][2] = (float)f.vp.Width; c[1][3] = (float)f.vp.Height;
+    c[2][0] = f.proj[0]; c[2][1] = f.proj[5]; c[2][2] = f.proj[8]; c[2][3] = f.proj[9];
+    c[3][0] = f.depthA; c[3][1] = f.depthB; c[3][2] = f.farLimit;
+    for (int i = 0; i < 3; ++i) {                       // world.i = sum_j v[j] * v2w[j][i] + t[i]
+        c[4 + i][0] = f.v2w[0 * 4 + i]; c[4 + i][1] = f.v2w[1 * 4 + i]; c[4 + i][2] = f.v2w[2 * 4 + i];
+        c[4 + i][3] = f.v2w[12 + i];
+        // world -> view rotation: view.i = sum_j w[j] * view[j][i]
+        c[7 + i][0] = f.view[0 * 4 + i]; c[7 + i][1] = f.view[1 * 4 + i]; c[7 + i][2] = f.view[2 * 4 + i];
+    }
+    c[10][0] = f.sunV[0]; c[10][1] = f.sunV[1]; c[10][2] = f.sunV[2]; c[10][3] = f.sunW;
+    c[11][0] = f.sunCol[0]; c[11][1] = f.sunCol[1]; c[11][2] = f.sunCol[2];
+    c[11][3] = (float)(GetTickCount() % 3600000u) / 1000.0f;
+    c[12][0] = g_reflections ? 1.0f : 0.0f; c[12][1] = g_waves;
+    c[12][2] = f.farLimit * g_fadeStart; c[12][3] = f.farLimit * g_fadeEnd;
+    c[13][0] = f.amb[0]; c[13][1] = f.amb[1]; c[13][2] = f.amb[2]; c[13][3] = (float)g_debug;
+
+    g_state->Capture();
+    OwnState(dev);
+    dev->SetRenderTarget(0, rt);
+    dev->SetDepthStencilSurface(NULL);
+    D3DVIEWPORT9 full = { 0, 0, g_w, g_h, 0.0f, 1.0f };
+    dev->SetViewport(&full);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    dev->SetPixelShader(g_psWater);
+    dev->SetPixelShaderConstantF(0, &c[0][0], 14);
+    Sampler(dev, 0, g_sceneTex, true);
+    Sampler(dev, 1, g_stockTex, false);
+    Sampler(dev, 2, g_opaqueTex, false);
+    Sampler(dev, 3, g_depthTex, false);
+    Sampler(dev, 4, g_maskTex, false);
+    Sampler(dev, 5, g_waveTex, true, true);
+    DrawFull(dev, g_w, g_h);
+    GameState(dev, rt, ds);
+    if (!g_saidRun) {
+        g_saidRun = true;
+        Log("first water frame: %ux%u, viewport %lu,%lu %lux%lu z %.3f..%.3f, depth A %.6f B %.6f, far %.0f; "
+            "liquid draws lake %d ocean %d magma %d", g_w, g_h, f.vp.X, f.vp.Y, f.vp.Width, f.vp.Height, f.vp.MinZ,
+            f.vp.MaxZ, f.depthA, f.depthB, f.farLimit, g_liquidDraws[0], g_liquidDraws[1], g_liquidDraws[2]);
+    }
+}
+
+// ------------------------------------------------------------------ the switch
+static void Poll()
+{
+    GfxOptions_Poll();
+    DWORD now = GetTickCount();
+    if ((int)(now - g_nextPoll) >= 0) {
+        g_nextPoll = now + 250;
+        if (g_cvarOk) {
+            BYTE* cv = (BYTE*)((CVarLookup_t)kCVarLookup)(kMasterCVar);
+            const char* v = cv ? *(const char**)(cv + kCVarValue) : NULL;
+            if (v && *v) {
+                bool on = atoi(v) != 0;
+                if (on != g_active) {
+                    g_active = on;
+                    Log("%s = %s: water %s", kMasterCVar, v, on && g_enabled ? "on" : "off");
+                    if (!on) ReleaseFrameObjects();
+                }
+            }
+        }
+    }
+    if ((int)(now - g_nextIni) >= 0) {
+        g_nextIni = now + 1000;
+        FILETIME t;
+        if (IniTime(t) && CompareFileTime(&t, &g_iniTime) != 0) {
+            g_iniTime = t;
+            int was = g_enabled;
+            ReadSettings();
+            if (was != g_enabled || g_debug)
+                Log("ini: Enabled %d, Reflections %d, Waves %.2f, Debug %d", g_enabled, g_reflections, g_waves,
+                    g_debug);
+            if (!g_enabled) ReleaseFrameObjects();
+        }
+    }
+}
+
+static IDirect3DDevice9* GameDevice()
+{
+    BYTE* gx = *(BYTE**)kGxDevicePtr;
+    return gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
+}
+static IDirect3DDevice9* (*g_getDevice)() = GameDevice;   // the offline test stands in
+
+static void __cdecl Water_Pre()
+{
+    g_armed = false;
+    g_snapped = false;
+    g_skipFrame = false;
+    if (g_failed) return;
+    __try {
+        Poll();
+        if (!g_active || !g_enabled) return;
+        IDirect3DDevice9* dev = g_getDevice();
+        if (!dev || dev->TestCooperativeLevel() != D3D_OK) return;
+        if (!g_readFrame(g_fr)) return;
+        g_readLiquidShaders();
+        memset(g_liquidDraws, 0, sizeof(g_liquidDraws));
+        ++g_frames;
+        g_armed = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_failed = true;
+        Log("fault 0x%08lX arming the water pass: off for this session", GetExceptionCode());
+    }
+}
+
+static void __cdecl Water_Post()
+{
+    bool run = g_armed && g_snapped && !g_skipFrame && !g_failed;
+    g_armed = false;
+    if (!run) { g_snapped = false; return; }
+    g_busy = true;
+    __try {
+        IDirect3DDevice9* dev = g_getDevice();
+        if (dev && dev == g_dev) Composite(dev);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_failed = true;
+        Log("fault 0x%08lX in the water composite: off for this session", GetExceptionCode());
+    }
+    g_busy = false;
+    g_snapped = false;
+    RELEASE(g_gameRT); RELEASE(g_gameDS);
+}
+
+// Replaces `call 0x77F020` at 0x4F9170: arm, the liquid pass, composite.
+static __declspec(naked) void LiquidThunk()
+{
+    __asm {
+        pushad
+        pushfd
+        call Water_Pre
+        popfd
+        popad
+        call dword ptr [g_frameOrig]
+        pushad
+        pushfd
+        call Water_Post
+        popfd
+        popad
+        ret
+    }
+}
+
+void Water_Install()
+{
+    if (g_installed) return;
+    g_installed = true;
+    if (!g_hooks) {
+        Log("[Water] Hooks = 0: the liquid pass is left stock");
+        return;
+    }
+    if (!Sig(kLiquidPass, kLiquidPassSig, sizeof(kLiquidPassSig), "liquid pass 0x77F020"))
+        return;
+    if (!CallTargets(kSiteLiquid, kLiquidPass)) {
+        Log("disabled: 0x%08X is not `call 0x%08X` (another mod patched it?)", kSiteLiquid, kLiquidPass);
+        return;
+    }
+    g_cvarOk = Sig(kCVarLookup, kCVarLookupSig, sizeof(kCVarLookupSig), "CVar lookup");
+    if (!WriteCall(kSiteLiquid, (void*)&LiquidThunk)) {
+        Log("disabled: could not patch 0x%08X", kSiteLiquid);
+        return;
+    }
+    WaterHooks hooks = { &Water_Armed, &Water_BeforeDraw, &Water_AfterDraw };
+    Lighting_SetWaterHooks(hooks);
+    Log("installed at 0x%08X (master %s now %s; Enabled %d, Reflections %d, Waves %.2f)", kSiteLiquid, kMasterCVar,
+        g_active ? "on" : "off", g_enabled, g_reflections, g_waves);
+}

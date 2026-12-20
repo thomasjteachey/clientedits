@@ -1,6 +1,6 @@
 -- CenturionWorld.lua: Video Options > Centurion Graphics > World, the subpage of
 -- Centurion graphics for what the client-tweaks DLL adds to the world itself:
--- lights (src/lighting.cpp), and the water, sky and fog to come. The first page
+-- lights (src/lighting.cpp), water (src/water.cpp), and the sky and fog to come. The first page
 -- (CenturionGraphics.lua) keeps the master switch and the Lighting and Image pages.
 --
 -- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
@@ -23,8 +23,13 @@ local function Get(cvar)
 	end
 end
 
+-- Each section shows only when the DLL has its CVars, so a DLL that has one
+-- feature and not yet another still gets a page with what it has.
+local HAS_LIGHTS = Get("centurionPointLights") ~= nil;
+local HAS_WATER = Get("centurionWater") ~= nil;
+
 if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
-	or Get("centurionPointLights") == nil ) then
+	or not (HAS_LIGHTS or HAS_WATER) ) then
 	return;
 end
 
@@ -85,25 +90,50 @@ local function Slider(name, cvar, label, tip, lo, hi, step, anchor, x, y)
 	return slider;
 end
 
+-- Everything follows the master switch; a slider follows its box too.
+local owners = {};
+
 -- Left column: lights
 local lights = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
 lights:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -14);
 lights:SetText("Lights");
 
-local pointLights = Check("PointLights", "centurionPointLights", "Point lights",
-	"Torches, braziers, lamps, fires and spells light the ground, walls and everyone near them, "..
-	"pixel by pixel, in their own colour.", lights, -2, -6);
-local pointStrength = Slider("PointLightStrength", "centurionPointLightStrength", "Light strength",
-	"How brightly torches, fires and spells light what is around them.", 0, 2, 0.05, pointLights, 4, -18);
+if ( HAS_LIGHTS ) then
+	local pointLights = Check("PointLights", "centurionPointLights", "Point lights",
+		"Torches, braziers, lamps, fires and spells light the ground, walls and everyone near them, "..
+		"pixel by pixel, in their own colour.", lights, -2, -6);
+	local pointStrength = Slider("PointLightStrength", "centurionPointLightStrength", "Light strength",
+		"How brightly torches, fires and spells light what is around them.", 0, 2, 0.05, pointLights, 4, -18);
+	owners[pointStrength] = pointLights;
+else
+	lights:Hide();
+end
 
--- Everything follows the master switch; a slider follows its box too.
-local owners = { [pointStrength] = pointLights };
+-- Right column: water (src/water.cpp)
+if ( HAS_WATER ) then
+	local water = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+	water:SetPoint("TOPLEFT", lights, "TOPLEFT", 200, 0);
+	water:SetText("Water");
+
+	local waterBox = Check("Water", "centurionWater", "Realistic water",
+		"Lakes, rivers and the sea show what lies under them, clear in the shallows and deep in their own "..
+		"colour, with waves, foam along the shore and the sun glinting on them. Magma and slime keep their "..
+		"look, with soft edges.\n\nOff gives the game's own water back.", water, -2, -6);
+	local reflections = Check("WaterReflections", "centurionWaterReflections", "Reflections",
+		"The water mirrors the sky, the shore and everything standing by it.", waterBox, 0, -2);
+	local waves = Slider("WaterWaves", "centurionWaterWaves", "Wave strength",
+		"How strongly waves ripple the surface, its reflections and what you see through it.",
+		0, 2, 0.05, reflections, 4, -18);
+	owners[waves] = waterBox;
+	-- Reflections follow the water box like a slider does.
+	reflections.owner = waterBox;
+end
 
 local function Refresh(self)
 	local on = Get(MASTER) == "1";
 	for _, check in ipairs(checks) do
 		check:SetChecked(Get(check.cvar) == "1");
-		if ( on ) then
+		if ( on and (not check.owner or check.owner:GetChecked()) ) then
 			BlizzardOptionsPanel_CheckButton_Enable(check, true);
 		else
 			BlizzardOptionsPanel_CheckButton_Disable(check);
@@ -121,9 +151,16 @@ local function Refresh(self)
 	end
 end
 
-local DEFAULTS = {
-	centurionPointLights = "1", centurionPointLightStrength = "1.00",
-};
+local DEFAULTS = {};
+if ( HAS_LIGHTS ) then
+	DEFAULTS.centurionPointLights = "1";
+	DEFAULTS.centurionPointLightStrength = "1.00";
+end
+if ( HAS_WATER ) then
+	DEFAULTS.centurionWater = "1";
+	DEFAULTS.centurionWaterReflections = "1";
+	DEFAULTS.centurionWaterWaves = "1.00";
+end
 
 -- Changes apply at once, so Okay and Cancel have nothing to do; Defaults puts
 -- this page back to how it ships.

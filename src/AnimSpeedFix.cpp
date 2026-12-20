@@ -58,6 +58,7 @@
 #include "gamepad.h"
 #include "lighting.h"
 #include "postfx.h"
+#include "water.h"
 #include "gfxoptions.h"
 
 #define DEFAULT_LOCK_ANIMS   "119,223"     // StealthWalk, StealthRun
@@ -599,6 +600,13 @@ static void Install(HMODULE self)
     // centurionGraphics CVar; [PostFX] AntiAlias / Sharpen switch each half.
     PostFx_LoadSettings(g_dir);
     PostFx_Install();
+
+    // Forever-style water over the client's own liquid (refraction, depth colour,
+    // reflections, foam, sun glint): the centurionWater switch on the Centurion
+    // World page, under the same master switch. Its per-draw hooks ride on
+    // lighting.cpp's device hooks, so it installs after Lighting_Install.
+    Water_LoadSettings(g_dir);
+    Water_Install();
 }
 
 // -------------------------------------------------------- dinput8.dll proxy
