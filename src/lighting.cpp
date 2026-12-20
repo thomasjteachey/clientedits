@@ -176,6 +176,7 @@ static int   g_smSize        = 2048;  // texels per cascade side
 static int   g_smCascades    = 2;
 static float g_smSplit       = 25.0f;   // view depth where the far cascade takes over (yards)
 static float g_smDistance    = 150.0f;  // no map shadow beyond this view depth (yards)
+static int   g_smDynamic     = 0;       // 1 = replay draws that read dynamic buffers too
 static float g_smReach       = 120.0f;  // casters this far towards the sun beyond a cascade (yards)
 static float g_smBias        = 0.05f;   // yards along the light
 static float g_smSlopeBias   = 3.0f;    // D3DRS_SLOPESCALEDEPTHBIAS while drawing casters (the filter reaches 2 texels)
@@ -239,7 +240,7 @@ struct FrameDiag {
     float center[2][3], radius[2];
     float lsT[2][3];                        // the game's light space: its origin in the world
     int   rel[2], ok[2];
-    unsigned lsDraws[2], capDraws, rDraws;
+    unsigned lsDraws[2], capDraws, rDraws, dyn[2], dynSkipped;
     float depthA, depthB, sunV[3];
     int   light, drawSeen;
 };
@@ -381,6 +382,7 @@ static void ReadSettings()
     g_smBias        = IniFloat("ShadowBias",      0.05f, 0.0f, 2.0f);
     g_smSlopeBias   = IniFloat("ShadowSlopeBias", 3.0f,  0.0f, 16.0f);
     g_smNormalOffset = IniFloat("ShadowNormalOffset", 1.5f, 0.0f, 8.0f);
+    g_smDynamic     = IniInt  ("ShadowDynamic",   0,     0, 1);
     g_contactLength = IniFloat("ContactLength",   1.0f,  0.0f, 60.0f);
     if (g_smCascades > 1 && g_smSize * 2 > 4096) g_smSize = 2048;
     if (g_aoFadeEnd <= g_aoFadeStart) g_aoFadeEnd = g_aoFadeStart + 1.0f;
@@ -613,12 +615,34 @@ struct DrawRec {
     UINT minIndex, numVerts, start, count;
     BYTE indexed, layout, alphaRef;
     BYTE space;                          // 0 = the camera's own draw; k = the game's shadow scene, cascade k - 1
+    BYTE dyn;                            // reads a dynamic vertex or index buffer (rewritten within a frame)
 };
 static const size_t kCapLimit = 96u << 20;
 static BYTE*  g_cap = NULL;
 static size_t g_capLen = 0, g_capSize = 0;
 static bool   g_capOverflow = false;
 static unsigned g_capDraws = 0, g_capByLayout[3], g_capSkipProj = 0, g_capSkipFvf = 0;
+static unsigned g_capDyn[2];           // draws reading a dynamic buffer: the camera's, the shadow scene's
+static unsigned g_dynSkipped = 0;      // of them, left out of the last replay
+
+// Whether a buffer was made dynamic. The game rewrites dynamic buffers (discard /
+// no-overwrite rings) during the frame, so a draw recorded early and replayed at
+// our pass may read other vertices: garbage triangles in the shadow map. A small
+// cache per frame keeps GetDesc off most draws.
+static void* g_dynKey[64];
+static BYTE  g_dynVal[64];
+static bool IsDynamic(IUnknown* buf, bool vertex)
+{
+    if (!buf) return false;
+    unsigned h = (unsigned)(((UINT_PTR)buf >> 4) & 63);
+    if (g_dynKey[h] == buf) return g_dynVal[h] != 0;
+    DWORD usage = 0;
+    if (vertex) { D3DVERTEXBUFFER_DESC d; if (SUCCEEDED(((IDirect3DVertexBuffer9*)buf)->GetDesc(&d))) usage = d.Usage; }
+    else        { D3DINDEXBUFFER_DESC d;  if (SUCCEEDED(((IDirect3DIndexBuffer9*)buf)->GetDesc(&d)))  usage = d.Usage; }
+    g_dynKey[h] = buf;
+    g_dynVal[h] = (usage & D3DUSAGE_DYNAMIC) ? 1 : 0;
+    return g_dynVal[h] != 0;
+}
 static float  g_capInitF[256][4];     // the constants when recording began
 static int    g_capInitI[16][4];
 static BOOL   g_capInitB[16];
@@ -719,6 +743,8 @@ static void DropRecording()
     g_capturing = false;
     g_capDraws = g_capSkipProj = g_capSkipFvf = 0;
     memset(g_capByLayout, 0, sizeof(g_capByLayout));
+    memset(g_capDyn, 0, sizeof(g_capDyn));
+    memset(g_dynKey, 0, sizeof(g_dynKey));
     memset(g_capProjSeen, 0, sizeof(g_capProjSeen));
     memset(g_ls, 0, sizeof(g_ls));
     g_lsDone = false;
@@ -781,6 +807,10 @@ static bool AppendDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim,
     r.layout = layout;
     r.alphaRef = (BYTE)(at && r.tex ? (ref > 255 ? 255 : ref) : 0);
     r.space = space;
+    for (UINT s = 0; s < 4 && !r.dyn; ++s)
+        if (r.vb[s] && IsDynamic(r.vb[s], true)) r.dyn = 1;
+    if (!r.dyn && r.indexed && IsDynamic(r.ib, false)) r.dyn = 1;
+    if (r.dyn) ++g_capDyn[space ? 1 : 0];
     if (!space && g_readDrawState)
         g_readDrawState();
     RecHead h = { kRecDraw, 1, 0 };
@@ -1227,6 +1257,7 @@ static unsigned g_lastReplayDraws = 0;
 static bool RenderShadowMap(IDirect3DDevice9* dev, const FrameInputs& in, const Cascade* cas, int count)
 {
     g_lastReplayDraws = 0;
+    g_dynSkipped = 0;
     float sign[3][3] = {};
     bool layoutOk[3] = { false, false, false };
     for (int L = 1; L <= 2; ++L)
@@ -1323,6 +1354,7 @@ static bool RenderShadowMap(IDirect3DDevice9* dev, const FrameInputs& in, const 
             } else {
                 const DrawRec& r = *(const DrawRec*)(g_cap + pos);
                 pos += sizeof(DrawRec);
+                if (r.dyn && !g_smDynamic) { if (c == 0) ++g_dynSkipped; continue; }
                 const float* projRegs;
                 if (r.space) {
                     if (r.space != c + 1 || !lightOk[c]) continue;
@@ -1873,10 +1905,10 @@ static void LogDiag(const char* tag, DWORD frame, const FrameDiag& f)
              f.camDraw[0], f.camDraw[1], f.camDraw[2], f.camShadow[0], f.camShadow[1], f.camShadow[2]);
     LS_EVENT("  %s frame %lu: cascades %.1f %.1f %.1f r %.1f / %.1f %.1f %.1f r %.1f; light %d, space 0 ok %d rel %d "
              "origin %.1f %.1f %.1f draws %u, space 1 ok %d rel %d origin %.1f %.1f %.1f draws %u; recorded %u (%u "
-             "terrain); depth A %.6f B %.6f; sun view %.3f %.3f %.3f", tag, frame, f.center[0][0], f.center[0][1],
+             "terrain, dynamic %u camera / %u scene, %u left out); depth A %.6f B %.6f; sun view %.3f %.3f %.3f", tag, frame, f.center[0][0], f.center[0][1],
              f.center[0][2], f.radius[0], f.center[1][0], f.center[1][1], f.center[1][2], f.radius[1], f.light,
              f.ok[0], f.rel[0], f.lsT[0][0], f.lsT[0][1], f.lsT[0][2], f.lsDraws[0], f.ok[1], f.rel[1], f.lsT[1][0],
-             f.lsT[1][1], f.lsT[1][2], f.lsDraws[1], f.capDraws, f.rDraws, f.depthA, f.depthB, f.sunV[0], f.sunV[1],
+             f.lsT[1][1], f.lsT[1][2], f.lsDraws[1], f.capDraws, f.rDraws, f.dyn[0], f.dyn[1], f.dynSkipped, f.depthA, f.depthB, f.sunV[0], f.sunV[1],
              f.sunV[2]);
 }
 
@@ -2004,6 +2036,8 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         }
     }
     if (g_logLeft > 0 || (g_frameNo % 3600) == 0) {
+        Log("frame %lu: draws reading a dynamic buffer: %u of the camera's, %u of the shadow scene's (%s)",
+            g_frameNo, g_capDyn[0], g_capDyn[1], g_smDynamic ? "replayed" : "left out of the shadow map");
         Log("frame %lu: shadow map %s: %u draws recorded (%u model/building, %u terrain; %u other projection, "
             "%u FVF), %u replayed in %.2f ms CPU, log %lu KB%s; cascades %.1f / %.1f yd radius, split %.0f, "
             "distance %.0f; shaders seen %u/%u/%u (none/model/terrain)",
@@ -2086,6 +2120,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         }
         f.capDraws = g_capDraws;
         f.rDraws = g_capByLayout[kLayoutR];
+        f.dyn[0] = g_capDyn[0]; f.dyn[1] = g_capDyn[1]; f.dynSkipped = g_dynSkipped;
         f.depthA = in.depthA; f.depthB = in.depthB;
         memcpy(f.sunV, in.sunV, 12);
         f.light = LightCastersCover() ? 1 : 0;
