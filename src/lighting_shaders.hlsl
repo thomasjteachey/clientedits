@@ -20,6 +20,7 @@
 sampler2D sDepth  : register(s0);  // INTZ: the client's depth, 0..1, point
 sampler2D sTerms  : register(s1);  // pass-1 output, point
 sampler2D sShadow : register(s2);  // INTZ shadow atlas (cascades side by side), point
+sampler2D sFar    : register(s3);  // INTZ far shadow map (ShadowQuality 2 and 3), point
 
 float4 cDepthSize  : register(c0);  // w, h, 1/w, 1/h of the depth buffer
 float4 cViewport   : register(c1);  // the world viewport: x, y, w, h (pixels)
@@ -37,6 +38,13 @@ float4 cShadow     : register(c16); // cascade split (view z), shadow distance, 
 float4 cAtlas      : register(c17); // atlas w, h, 1/w, 1/h (a cascade is h x h, side by side)
 float4 cShadowB    : register(c18); // texel size in yards for cascade 0, 1; depth bias for cascade 0, 1
 float4 cShadowN    : register(c19); // normal offset (texels), cascade count, blend start (view z), side band (texels)
+
+// composite only: soft shadows and the far map (ShadowQuality 2 and 3)
+float4 cSoft       : register(c46); // penumbra taps (0 = the fixed 3x3 filter), widest radius (texels),
+                                    // penumbra yards per yard from the caster, 0
+float4 cFarCasc[3] : register(c47); // far map: texel u, texel v, depth = dot(row, float4(view pos, 1))
+float4 cFar        : register(c50); // on (0/1), far distance (view z), far map side (texels), depth bias
+float4 cFarB       : register(c51); // texel size (yards), the game's fog start, end (yards), 0
 
 float4 cAlphaRef   : register(c0);  // PS_ShadowAlpha only: alpha reference (0..1) in x
 sampler2D sCaster  : register(s0);  // PS_ShadowAlpha only: the draw's texture 0
@@ -249,6 +257,99 @@ float SampleCascade(float3 p, float4 rowU, float4 rowV, float4 rowD, float lo, f
     return vis / 9;
 }
 
+// --- soft shadows (PCSS): the penumbra widens with the distance from the caster
+// to the surface it falls on. A blocker search gives that distance, then a disk
+// of 2x2 compare-and-blend taps of that radius. The disk is turned by a fixed
+// per-pixel noise (no temporal filter here, so it must not move). Every tap's
+// reference depth follows the receiver's own plane (grad, depth per texel), so a
+// wide radius does not shadow sloping ground.
+float AtlasDepth(float2 tx, float lo, float size)
+{
+    tx = clamp(tx, float2(lo, 0), float2(lo + size - 1, size - 1));
+    return tex2Dlod(sShadow, float4((tx + 0.5) * cAtlas.zw, 0, 0)).r;
+}
+
+float SoftFilter(float2 t, float depth, float2 grad, float lo, float size, float radiusPerDepth, float2 pixel,
+                 float tight)
+{
+    float rot = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))) * 6.2831853;
+    float widest = cSoft.y;
+    float sum = 0, n = 0;
+    [unroll] for (int i = 0; i < 9; ++i) {
+        float a = i * 2.3999632 + rot;
+        float2 off = i == 0 ? float2(0, 0) : float2(cos(a), sin(a)) * (sqrt(i / 8.0) * widest);
+        float2 tx = floor(t + off + 0.5);
+        float tilt = dot(grad, tx - t);
+        float s = AtlasDepth(tx, lo, size);
+        float hit = s < depth + tilt ? 1 : 0;
+        sum += (s - tilt) * hit;
+        n += hit;
+    }
+    if (n < 0.5)
+        return tight;       // no caster near: the fixed filter has this pixel right
+    if (n > 8.5 && tight <= 0)
+        return 0;           // casters all round and the middle dark: the umbra
+    float radius = clamp((depth - sum / n) * radiusPerDepth, 1.0, widest);
+    float taps = max(cSoft.x, 4);
+    float vis = 0;
+    [loop] for (float j = 0; j < taps; j += 1) {
+        float a = j * 2.3999632 + rot;
+        float2 at = t + float2(cos(a), sin(a)) * (sqrt((j + 0.5) / taps) * radius);
+        float2 b = floor(at);
+        float2 f = at - b;
+        float ref = depth + dot(grad, at - t);
+        float4 s = float4(AtlasDepth(b, lo, size), AtlasDepth(b + float2(1, 0), lo, size),
+                          AtlasDepth(b + float2(0, 1), lo, size), AtlasDepth(b + float2(1, 1), lo, size));
+        float4 c = step(ref, s);
+        vis += lerp(lerp(c.x, c.y, f.x), lerp(c.z, c.w, f.x), f.y);
+    }
+    return vis / taps;
+}
+
+// The far map: the same 3 x 3-texel tent as a cascade (its texels are half a
+// yard wide, soft enough by themselves). Lit off the map's edge.
+float SampleFar(float3 p)
+{
+    float4 p1 = float4(p, 1);
+    float2 t = float2(dot(cFarCasc[0], p1), dot(cFarCasc[1], p1));
+    float depth = dot(cFarCasc[2], p1) - cFar.w;
+    float size = cFar.z;
+    if (!(t.x >= 1 && t.x <= size - 2 && t.y >= 1 && t.y <= size - 2 && depth < 1))
+        return 1;
+    float2 b = floor(t);
+    float2 f = t - b;
+    float vis = 0;
+    [loop] for (int y = 0; y < 4; ++y) {
+        float wy = y == 0 ? 1 - f.y : (y == 3 ? f.y : 1);
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float wx = x == 0 ? 1 - f.x : (x == 3 ? f.x : 1);
+            float s = tex2Dlod(sFar, float4((b + float2(x - 1, y - 1) + 0.5) / size, 0, 0)).r;
+            vis += (depth <= s ? 1.0 : 0.0) * wx * wy;
+        }
+    }
+    return vis / 9;
+}
+
+// A cascade's answer: the 3 x 3 tent, or the soft filter around it.
+float CascadeVisibility(float3 p, float3 n, float4 rowU, float4 rowV, float4 rowD, float lo, float bias,
+                        float texelYards, float2 pixel, out float inside, out float edge)
+{
+    float tight = SampleCascade(p, rowU, rowV, rowD, lo, bias, inside, edge);
+    if (cSoft.x <= 0 || inside <= 0)
+        return tight;
+    float4 p1 = float4(p, 1);
+    float2 t = float2(dot(rowU, p1), dot(rowV, p1));
+    float perYard = length(rowD.xyz);
+    float nd = dot(n, rowD.xyz);
+    nd = nd < 0 ? min(nd, -0.15 * perYard) : max(nd, 0.15 * perYard);
+    float2 grad = -float2(dot(n, rowU.xyz) / dot(rowU.xyz, rowU.xyz), dot(n, rowV.xyz) / dot(rowV.xyz, rowV.xyz)) *
+                  (perYard * perYard / nd);
+    float most = 2.5 * texelYards * perYard;
+    grad = clamp(grad, -most, most);
+    return SoftFilter(t, dot(rowD, p1) - bias, grad, lo, cAtlas.y,
+                      cSoft.z / max(perYard * texelYards, 1e-9), pixel, tight);
+}
+
 // Sun visibility from the shadow map (1 = lit). The near cascade answers up to
 // the split and the far one beyond it; between the blend start and the split
 // (and within a band of texels from the near cascade's sides) the two are
@@ -256,17 +357,17 @@ float SampleCascade(float3 p, float4 rowU, float4 rowV, float4 rowD, float lo, f
 // than at a line. Faded to lit towards the shadow distance. The point is
 // pushed off its surface by about a texel along the normal, so a surface does
 // not shadow itself.
-float MapVisibility(float3 p, float3 n)
+float CascadesVisibility(float3 p, float3 n, float2 pixel)
 {
-    if (cShadow.w <= 0 || p.z >= cShadow.y)
+    if (p.z >= cShadow.y)
         return 1;
     bool two = cShadowN.y > 1.5;
     float nearVis = 1, farVis = 1;
     float farW = two ? 1 : 0;            // how much the far cascade counts
     float inside = 0, edge = 0;
     if (p.z < cShadow.x || !two) {
-        nearVis = SampleCascade(p + n * (cShadowB.x * cShadowN.x), cCasc[0], cCasc[1], cCasc[2], 0, cShadowB.z,
-                                inside, edge);
+        nearVis = CascadeVisibility(p + n * (cShadowB.x * cShadowN.x), n, cCasc[0], cCasc[1], cCasc[2], 0,
+                                    cShadowB.z, cShadowB.x, pixel, inside, edge);
         if (inside <= 0)
             farW = 1;
         else if (two)
@@ -275,13 +376,33 @@ float MapVisibility(float3 p, float3 n)
             farW = 0;
     }
     if (two && farW > 0) {
-        farVis = SampleCascade(p + n * (cShadowB.y * cShadowN.x), cCasc[3], cCasc[4], cCasc[5], cAtlas.y, cShadowB.w,
-                               inside, edge);
+        farVis = CascadeVisibility(p + n * (cShadowB.y * cShadowN.x), n, cCasc[3], cCasc[4], cCasc[5], cAtlas.y,
+                                   cShadowB.w, cShadowB.y, pixel, inside, edge);
         if (inside <= 0)
             farVis = 1;
     }
-    float vis = lerp(nearVis, farVis, farW);
-    return lerp(vis, 1, smoothstep(cShadow.z, cShadow.y, p.z));
+    return lerp(nearVis, farVis, farW);
+}
+
+// The cascades, handing over to the far map (or to lit) at their far end. The
+// far map's shadows fade out with the game's fog, which the pass would otherwise
+// darken, and towards the far distance.
+float MapVisibility(float3 p, float3 n, float2 pixel)
+{
+    bool farOn = cFar.x > 0;
+    if (cShadow.w <= 0 || p.z >= (farOn ? max(cFar.y, cShadow.y) : cShadow.y))
+        return 1;
+    float vis = CascadesVisibility(p, n, pixel);
+    float w = smoothstep(cShadow.z, cShadow.y, p.z);
+    if (w <= 0)
+        return vis;
+    float beyond = 1;
+    if (farOn && p.z < cFar.y) {
+        float clearAir = cFarB.z > cFarB.y ? saturate((cFarB.z - p.z) / (cFarB.z - cFarB.y)) : 1;
+        float keep = clearAir * (1 - smoothstep(cFar.y * 0.85, cFar.y, p.z));
+        beyond = lerp(1, SampleFar(p + n * (cFarB.x * cShadowN.x)), keep);
+    }
+    return lerp(vis, beyond, w);
 }
 
 float4 PS_Composite(float2 vpos : VPOS) : COLOR
@@ -322,7 +443,7 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
     float mapVis = 1;
     float sun = 1;
     if (cSun.w > 0 && ndl > 0.02) {
-        mapVis = MapVisibility(p, n);
+        mapVis = MapVisibility(p, n, vpos);
         float vis = min(mapVis, terms.g);
         float lit = cLight.x + cLight.y * ndl;
         float ratio = lit > 1e-4 ? cLight.x / lit : 1;

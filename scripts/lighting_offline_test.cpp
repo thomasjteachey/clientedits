@@ -29,11 +29,13 @@
 // Build + run: scripts\lighting_offline_test.bat
 #include "../src/lighting.cpp"
 void GfxOptions_Poll() {}          // gfxoptions.cpp: the page's CVars (no client here)
+bool Atmosphere_BeforeDraw(IDirect3DDevice9*) { return false; }   // atmosphere.cpp: soft particles
+void Atmosphere_AfterDraw(IDirect3DDevice9*) {}
 #include <d3dcommon.h>     // ID3DBlob, for compiling the test's geometry shaders
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
 
-static const UINT W = 320, H = 200;
+static UINT W = 320, H = 200;       // "bench" renders larger
 static int g_failures = 0;
 
 static void Check(const char* what, bool ok, float v)
@@ -155,12 +157,16 @@ static void SaveBmp(IDirect3DSurface9* src, UINT w, UINT h, const char* name)
     src->UnlockRect();
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    bool lowQuality = argc > 1 && !strcmp(argv[1], "low");     // ShadowQuality 1: the fixed filter, no far map
+    bool bench = argc > 1 && !strcmp(argv[1], "bench");        // GPU time of the passes at 2560x1440
+    if (bench) { W = 2560; H = 1440; }
     GetCurrentDirectoryA(MAX_PATH, g_dir);
     strcat_s(g_dir, "\\");
     _snprintf_s(g_ini, sizeof(g_ini), _TRUNCATE, "%sno-such.ini", g_dir);   // defaults
     ReadSettings();
+    if (lowQuality) { g_smQuality = 1; g_softTaps = 0; g_farDistance = 0; }
     g_logLeft = 0;
     BuildCamera();
 
@@ -299,6 +305,10 @@ int main()
     memcpy(g_testV2W, in.viewToWorld, 64);
     memcpy(g_testCamProj, in.proj, 64);
     g_readCamNow = TestReadCam;
+    g_readFog = NULL;
+    int camFloat = 0;                        // the floating box among the camera's draws: 1 as terrain, 2 as a model
+    IDirect3DQuery9 *tsBegin = NULL, *tsEnd = NULL, *tsFreq = NULL, *tsDisjoint = NULL;
+    double passMs = 0;
     unsigned lsDraws[2] = {}, lsT = 0, lsClears = 0;
     bool lsOk[2] = {};
     // a fully transparent texture: a blended caster drawn with it casts nothing
@@ -443,11 +453,15 @@ int main()
         dev->SetVertexShaderConstantF(0, g_view, 4);
         dev->SetVertexShaderConstantF(4, pd, 4);
         dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, groundVerts / 3);
+        if (camFloat == 1)
+            dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts + nearBoxVerts, floatVerts / 3);
         // models: c2..c5 projection columns, c31..c33 modelview columns
         dev->SetVertexShader(modelVs);
         dev->SetVertexShaderConstantF(2, &modelRegs[0][0], 4);
         dev->SetVertexShaderConstantF(31, &mvCols[0][0], 3);
         dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts, nearBoxVerts / 3);
+        if (camFloat == 2)
+            dev->DrawPrimitive(D3DPT_TRIANGLELIST, groundVerts + nearBoxVerts, floatVerts / 3);
         dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
         unsigned recorded = g_capDraws;
         lsDraws[0] = g_ls[0].draws; lsDraws[1] = g_ls[1].draws;
@@ -455,11 +469,21 @@ int main()
         lsT = g_capByLayout[kLayoutT];
         lsClears = g_lsClears;
         g_logLeft = 1;
+        if (tsBegin) { tsDisjoint->Issue(D3DISSUE_BEGIN); tsFreq->Issue(D3DISSUE_END); tsBegin->Issue(D3DISSUE_END); }
         bool ok = RenderLighting(dev, depth, depthTex, dd, scene, in);
+        if (tsBegin) { tsEnd->Issue(D3DISSUE_END); tsDisjoint->Issue(D3DISSUE_END); }
         dev->EndScene();
         low = Readback(dev, g_lowSurf, g_lowW, g_lowH);
         out = Readback(dev, scene, W, H);
-        return ok && recorded == (withScene ? 1u + lsDraws[0] + lsDraws[1] : 2u);
+        if (tsBegin) {
+            UINT64 b = 0, e = 0, f = 0; BOOL dj = TRUE;
+            while (tsBegin->GetData(&b, 8, D3DGETDATA_FLUSH) == S_FALSE) {}
+            while (tsEnd->GetData(&e, 8, D3DGETDATA_FLUSH) == S_FALSE) {}
+            while (tsFreq->GetData(&f, 8, D3DGETDATA_FLUSH) == S_FALSE) {}
+            while (tsDisjoint->GetData(&dj, sizeof(dj), D3DGETDATA_FLUSH) == S_FALSE) {}
+            passMs = (!dj && f) ? (double)(e - b) * 1000.0 / (double)f : -1;
+        }
+        return ok && (camFloat || recorded == (withScene ? 1u + lsDraws[0] + lsDraws[1] : 2u));
     };
 
     float scale = 0;
@@ -472,6 +496,41 @@ int main()
         comp = Channel(out, px, py, 16);
         printf("  %-34s pixel %3d,%3d  ao %.3f  contact %.3f  composite %.3f\n", what, px, py, ao, contact, comp);
     };
+
+    if (bench) {
+        dev->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &tsBegin);
+        dev->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &tsEnd);
+        dev->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &tsFreq);
+        dev->CreateQuery(D3DQUERYTYPE_TIMESTAMPDISJOINT, &tsDisjoint);
+        if (!tsBegin || !tsEnd || !tsFreq || !tsDisjoint) { printf("no timestamp queries\n"); return 2; }
+        D3DADAPTER_IDENTIFIER9 id = {};
+        d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &id);
+        printf("GPU time of the lighting passes, %ux%u, %s (tiny scene: fill cost only, not the casters' draws)\n",
+               W, H, id.Description);
+        static char ini[MAX_PATH];
+        _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%sbench.ini", g_dir);
+        const char* names[3] = { "Low (the shadows as before)", "High", "Ultra" };
+        for (int round = 0; round < 3; ++round)          // the first warms the GPU's clocks up
+        for (int q = 1; q <= 3; ++q) {
+            char v[4];
+            _snprintf_s(v, sizeof(v), _TRUNCATE, "%d", q);
+            WritePrivateProfileStringA("Lighting", "ShadowQuality", v, ini);
+            strcpy_s(g_ini, sizeof(g_ini), ini);
+            ReadSettings();
+            g_logLeft = 0;
+            double sum = 0;
+            int count = 0;
+            for (int i = 0; i < 220; ++i) {
+                frame(g_smSplit, 0, true);
+                if (i >= 20 && passMs > 0) { sum += passMs; ++count; }
+            }
+            if (round)
+                printf("  quality %d %-28s %.3f ms  (atlas %ux%u %s, far map %u, %u draws)\n", q, names[q - 1],
+                       count ? sum / count : -1.0, g_smW, g_smH, g_lastLive ? "live" : "replayed", g_farW, g_farDraws);
+        }
+        DeleteFileA(ini);
+        return 0;
+    }
 
     Check("frame 1: two draws recorded, passes ran", frame(25.0f, 0), (float)g_lastReplayDraws);
     scale = (float)g_lowW / W;
@@ -584,6 +643,73 @@ int main()
         Check(what, comp < 0.8f, comp);
     }
     floatMode = 0;
+
+    // the soft filter: a high caster's penumbra is wider than the fixed filter's
+    {
+        auto partial = [&](int taps) -> int {
+            int keep = g_softTaps;
+            g_softTaps = taps;
+            frame(25.0f, 4, true);
+            g_softTaps = keep;
+            int count = 0, cx, cy;
+            ToPixel(Vec{ 14, 6, 0 }, cx, cy);
+            for (int y = cy - 14; y <= cy + 14; ++y)
+                for (int x = cx - 40; x <= cx + 40; ++x) {
+                    if (x < 0 || y < 0 || x >= (int)W || y >= (int)H) continue;
+                    float v = Channel(out, x, y, 16);
+                    if (v > 0.08f && v < 0.92f) ++count;
+                }
+            return count;
+        };
+        int hard = partial(0), soft = partial(14);
+        Check("soft shadows: more penumbra under a 40 yd caster", soft > hard * 3 / 2, (float)(soft * 1000 + hard));
+    }
+
+    // the far map: cascades end at 12 yd, the floating box's shadow is at 14
+    if (!lowQuality) {
+        float keepDist = g_smDistance, keepFar = g_farDistance;
+        int keepModels = g_farModels;
+        g_smDistance = 12.0f;
+        g_farDistance = 200.0f;
+        for (int live = 0; live < 2; ++live) {
+            const char* how = live ? "drawn as the game draws" : "cascades replayed";
+            char what[96];
+            camFloat = 1;
+            g_farModels = 0;
+            frame(4.0f, 0, live != 0);
+            frame(4.0f, 0, live != 0);
+            at("far: under the floating box", Vec{ 14, 6, 0 }, ao, ct, comp);
+            _snprintf_s(what, sizeof(what), _TRUNCATE, "far map, %s: terrain casts past the cascades", how);
+            Check(what, comp < 0.8f, comp);
+            at("far: open ground", Vec{ 16, -4, 0 }, ao, ct, comp);
+            _snprintf_s(what, sizeof(what), _TRUNCATE, "far map, %s: open ground lit (no acne)", how);
+            Check(what, comp > 0.95f, comp);
+            g_farDistance = 0;
+            frame(4.0f, 0, live != 0);
+            at("far off: under the floating box", Vec{ 14, 6, 0 }, ao, ct, comp);
+            _snprintf_s(what, sizeof(what), _TRUNCATE, "far map off, %s: nothing past the cascades", how);
+            Check(what, comp > 0.95f, comp);
+            g_farDistance = 200.0f;
+            camFloat = 2;
+            frame(4.0f, 0, live != 0);
+            at("far: model caster, terrain only", Vec{ 14, 6, 0 }, ao, ct, comp);
+            _snprintf_s(what, sizeof(what), _TRUNCATE, "far map, %s, High: a model casts nothing", how);
+            Check(what, comp > 0.95f, comp);
+            g_farModels = 1;
+            frame(4.0f, 0, live != 0);
+            at("far: model caster, models on", Vec{ 14, 6, 0 }, ao, ct, comp);
+            _snprintf_s(what, sizeof(what), _TRUNCATE, "far map, %s, Ultra: the model casts", how);
+            Check(what, comp < 0.8f, comp);
+            if (live) {
+                _snprintf_s(what, sizeof(what), _TRUNCATE, "far map, %s: the game's target, depth, states back", how);
+                Check(what, sceneStateOk, sceneStateOk ? 1.0f : 0.0f);
+            }
+        }
+        camFloat = 0;
+        g_smDistance = keepDist;
+        g_farDistance = keepFar;
+        g_farModels = keepModels;
+    }
 
     // for a look by eye: the AO term and the shadow-map visibility alone
     frame(25.0f, 1);

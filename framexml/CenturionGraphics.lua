@@ -309,7 +309,8 @@ end
 -- ------------------------------------------------------------------- Lighting
 local lighting = CenturionGraphics_NewPage("VideoOptionsCenturionLightingPanel", "Lighting", PARENT, "Lighting",
 	"Shadows and occlusion from the sun, the moon and everything nearby.",
-	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1" });
+	{ centurionAO = "1", centurionSunShadows = "1", centurionContactShadows = "1",
+	  centurionShadowQuality = "2.00" });
 
 local shadows = lighting:Header("Shadows", lighting.subtitle, 0, -14);
 local ao = lighting:Check("AmbientOcclusion", "centurionAO", "Ambient occlusion",
@@ -319,6 +320,21 @@ local sun = lighting:Check("SunShadows", "centurionSunShadows", "Sun shadows",
 	"Off gives the game's own shadows back.", ao, 0, -2);
 lighting:Check("ContactShadows", "centurionContactShadows", "Contact shadows",
 	"Fine shadows from small details the sun shadows are too coarse for.", sun, 0, -2);
+-- Sun shadow quality (lighting.cpp): 1 Low, 2 High, 3 Ultra. Only on a DLL that
+-- registers it.
+if ( Get("centurionShadowQuality") ) then
+	local QUALITY = { "Low", "High", "Ultra" };
+	local quality = lighting:Slider("ShadowQuality", "centurionShadowQuality", "Sun shadow quality",
+		"Low: sharp shadows out to 150 yards.\n\n"..
+		"High: shadows soften the farther they fall from what casts them, and hills still shade the land out "..
+		"to 500 yards.\n\n"..
+		"Ultra: sharper and softer, out to 900 yards, with distant buildings and trees too.\n\n"..
+		"Higher costs frame rate and memory.", 1, 3, 1, sun, 4, -48);
+	_G[quality:GetName().."High"]:SetText("Ultra");
+	quality:HookScript("OnValueChanged", function(self, value)
+		_G[self:GetName().."Text"]:SetText("Sun shadow quality: "..(QUALITY[math.floor(value + 0.5)] or "High"));
+	end);
+end
 
 -- ---------------------------------------------------------------------- Image
 local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Image", PARENT, "Image",

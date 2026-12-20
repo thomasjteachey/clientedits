@@ -207,6 +207,17 @@ static float g_plStrength    = 1.0f;
 static int   g_plMax         = 32;      // lights drawn per frame, nearest first (8 per draw)
 static float g_plRadius      = 40.0f;   // no light reaches further (yards)
 static int   g_plDebug       = 0;       // 1 = the light gain as grey
+// Sun shadow quality (centurionShadowQuality, ShadowQuality): 1 = Low, the two
+// cascades with their fixed 3x3 filter, sized by the ShadowMapSize / ShadowSplit /
+// ShadowDistance keys as before; 2 = High and 3 = Ultra set those themselves and
+// add soft penumbrae (PCSS) and a far shadow map (see "the far map").
+static int   g_smQuality     = 2;
+static float g_farDistance   = 0.0f;    // far map reach, view depth (yards); 0 = no far map
+static int   g_farSize       = 2048;
+static int   g_farModels     = 0;       // the far map also takes the camera's model and building draws
+static float g_softSun       = 0.045f;  // penumbra yards per yard between caster and receiver
+static int   g_softTaps      = 0;       // 0 = the fixed 3x3 filter
+static float g_softRadius    = 6.0f;    // the widest penumbra radius (texels)
 #define SM_ON (g_smEnabled && g_optSun)
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
@@ -282,6 +293,10 @@ static IDirect3DTexture9*      g_smTex     = NULL;   // INTZ atlas, cascades sid
 static IDirect3DSurface9*      g_smSurf    = NULL;
 static IDirect3DSurface9*      g_smColor   = NULL;   // the colour target D3D9 insists on (NULL format if it can)
 static UINT                    g_smW = 0, g_smH = 0;
+static IDirect3DTexture9*      g_farTex    = NULL;   // the far map (INTZ, its own colour target)
+static IDirect3DSurface9*      g_farSurf   = NULL;
+static IDirect3DSurface9*      g_farColor  = NULL;
+static UINT                    g_farW = 0;
 static IDirect3DPixelShader9*  g_psSmSolid = NULL;
 static IDirect3DPixelShader9*  g_psSmAlpha = NULL;
 static bool                    g_stockOk   = false;  // the client's shadow-quality setter checked
@@ -419,7 +434,23 @@ static void ReadSettings()
     g_plMax         = IniInt  ("PointLightMax",   32,    0, 32);
     g_plRadius      = IniFloat("PointLightRadius", 40.0f, 1.0f, 100.0f);
     g_plDebug       = IniInt  ("PointLightDebug", 0,     0, 1);
-    if (g_smCascades > 1 && g_smSize * 2 > 4096) g_smSize = 2048;
+    g_smQuality     = IniInt  ("ShadowQuality",   2,     1, 3);
+    g_softSun       = IniFloat("ShadowSoftness",  0.045f, 0.0f, 0.5f);
+    g_farDistance   = 0.0f;
+    g_farModels     = 0;
+    g_softTaps      = 0;
+    if (g_smQuality >= 2) {
+        bool ultra = g_smQuality == 3;
+        g_smSize      = ultra ? 3072 : 2048;
+        g_smSplit     = ultra ? 35.0f : 30.0f;
+        g_smDistance  = ultra ? 180.0f : 150.0f;
+        g_farDistance = IniFloat("FarShadowDistance", ultra ? 900.0f : 500.0f, 0.0f, 2000.0f);
+        g_farSize     = ultra ? 4096 : 2048;
+        g_farModels   = IniInt  ("FarShadowModels", ultra ? 1 : 0, 0, 1);
+        g_softTaps    = ultra ? 24 : 14;
+        g_softRadius  = ultra ? 10.0f : 6.0f;
+    } else if (g_smCascades > 1 && g_smSize * 2 > 8192)
+        g_smSize = 2048;
     if (g_aoFadeEnd <= g_aoFadeStart) g_aoFadeEnd = g_aoFadeStart + 1.0f;
     if (g_shFadeEnd <= g_shFadeStart) g_shFadeEnd = g_shFadeStart + 1.0f;
     g_logLeft = g_logFrames;
@@ -455,6 +486,10 @@ static void ReleaseFrameObjects()
     RELEASE(g_smSurf);
     RELEASE(g_smTex);
     RELEASE(g_smColor);
+    RELEASE(g_farSurf);
+    RELEASE(g_farTex);
+    RELEASE(g_farColor);
+    g_farW = 0;
     for (int k = 0; k < kCountKinds; ++k)
         for (int i = 0; i < kCountRing; ++i)
             RELEASE(g_cq[k][i]);
@@ -757,6 +792,8 @@ static int g_lsCount = 0;             // cascades the scene was asked for this f
 static int g_terrReady = 0;           // this frame's terrain matrices: 0 not yet, 1 ready, -1 none
 static float g_terrRegs[2][4][4];
 static unsigned g_terrDraws = 0;
+static int      g_farState = 0;        // this frame's far map: 0 not started, 1 being drawn, -1 none
+static unsigned g_farDraws = 0;
 static int  g_lightSpace = 0;         // the game's shadow scene is drawing cascade g_lightSpace - 1
 static bool g_lsDone     = false;     // it ran this frame for every cascade, no fault
 static unsigned g_lsClears = 0;       // its clears, swallowed
@@ -843,6 +880,8 @@ static void DropRecording()
     g_lsCount = 0;
     g_terrReady = 0;
     g_terrDraws = 0;
+    g_farState = 0;
+    g_farDraws = 0;
     g_lsDone = false;
     g_lsClears = 0;
 }
@@ -851,6 +890,10 @@ static void DrawTerrainNow(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE p
                            UINT numVerts, UINT start, UINT count);
 static bool OwnBegin(IDirect3DDevice9* dev, bool hold);
 static void OwnEnd();
+static void DrawFarNow(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                       UINT numVerts, UINT start, UINT count, BYTE layout);
+static void FarDrawInside(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                          UINT numVerts, UINT start, UINT count, BYTE layout);
 
 // The game's casters cover the models and buildings this frame: the camera's
 // own model draws are then not needed (terrain still comes from the camera).
@@ -953,7 +996,8 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
         return;
     if (prim != D3DPT_TRIANGLELIST && prim != D3DPT_TRIANGLESTRIP && prim != D3DPT_TRIANGLEFAN)
         return;
-    if (layout == kLayoutT && LightCastersCover())
+    bool farTakes = g_farDistance > 0 && (layout == kLayoutR || g_farModels);
+    if (layout == kLayoutT && LightCastersCover() && !farTakes)
         return;                                    // the game's shadow scene drew these from the sun
     DWORD z = 0, zw = 0, blend = 0;
     d->GetRenderState(D3DRS_ZENABLE, &z);
@@ -972,8 +1016,13 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
         return;
     }
     if (layout == kLayoutR && LightMapLive(g_lsCount)) {
-        DrawTerrainNow(d, indexed, prim, base, minIndex, numVerts, start, count);
+        DrawTerrainNow(d, indexed, prim, base, minIndex, numVerts, start, count);   // the far map too
         return;
+    }
+    if (farTakes) {
+        DrawFarNow(d, indexed, prim, base, minIndex, numVerts, start, count, layout);
+        if (layout == kLayoutT && LightCastersCover())
+            return;
     }
     if (AppendDraw(d, indexed, prim, base, minIndex, numVerts, start, count, layout, 0))
         ++g_capByLayout[layout];
@@ -1528,6 +1577,7 @@ struct Cascade {
     double w[16];           // world -> light clip (the game's shadow scene draws in world terms)
     float rowU[4], rowV[4], rowD[4];   // view -> atlas texel u, v and depth
     float texelYards, biasDepth, radius;
+    float depthPerYard;
     float centerW[3];       // the sphere's centre in the world
 };
 
@@ -1544,6 +1594,69 @@ static bool  g_colSunSeen = false;
 static DWORD g_prevAmbC = 0, g_prevDirC = 0;
 static float g_prevShadowW = -1, g_prevSunV[3];
 
+// One cascade around the frustum's slice zn..zf, seen along the light's axes
+// (right, up, forward): view -> clip (m), world -> clip (w), its sphere.
+static void FitCascade(const float* vw, const float* p, const double axes[3][3], double zn, double zf, int size,
+                       double reach, Cascade& k)
+{
+    // view -> light coordinate along each axis: v . A[k] + T[k]
+    double A[3][3], T[3];
+    for (int a = 0; a < 3; ++a) {
+        for (int j = 0; j < 3; ++j)
+            A[a][j] = vw[j * 4 + 0] * axes[a][0] + vw[j * 4 + 1] * axes[a][1] + vw[j * 4 + 2] * axes[a][2];
+        T[a] = vw[12] * axes[a][0] + vw[13] * axes[a][1] + vw[14] * axes[a][2];
+    }
+    double corner[8][3], ctr[3] = { 0, 0, 0 };
+    for (int i = 0; i < 8; ++i) {
+        double zz = (i & 4) ? zf : zn, sx = (i & 1) ? 1 : -1, sy = (i & 2) ? 1 : -1;
+        corner[i][0] = (sx - p[8]) / p[0] * zz;
+        corner[i][1] = (sy - p[9]) / p[5] * zz;
+        corner[i][2] = zz;
+        for (int a = 0; a < 3; ++a) ctr[a] += corner[i][a] / 8;
+    }
+    double rad = 0;
+    for (int i = 0; i < 8; ++i) {
+        double dx = corner[i][0] - ctr[0], dy = corner[i][1] - ctr[1], dz = corner[i][2] - ctr[2];
+        double dd = sqrt(dx * dx + dy * dy + dz * dz);
+        if (dd > rad) rad = dd;
+    }
+    rad = ceil(rad * 2) / 2;                          // steady while the camera only turns
+    double lc[3];
+    for (int a = 0; a < 3; ++a)
+        lc[a] = ctr[0] * A[a][0] + ctr[1] * A[a][1] + ctr[2] * A[a][2] + T[a];
+    double texel = 2 * rad / size;
+    lc[0] = floor(lc[0] / texel) * texel;             // whole texels in a world-fixed frame:
+    lc[1] = floor(lc[1] / texel) * texel;             // edges do not crawl as the camera moves
+    double zmin = lc[2] - rad - reach, zr = 2 * rad + reach;
+    float* m = k.m;
+    for (int j = 0; j < 3; ++j) {
+        m[j * 4 + 0] = (float)(A[0][j] / rad);
+        m[j * 4 + 1] = (float)(A[1][j] / rad);
+        m[j * 4 + 2] = (float)(A[2][j] / zr);
+        m[j * 4 + 3] = 0;
+    }
+    m[12] = (float)((T[0] - lc[0]) / rad);
+    m[13] = (float)((T[1] - lc[1]) / rad);
+    m[14] = (float)((T[2] - zmin) / zr);
+    m[15] = 1;
+    double* w = k.w;
+    for (int j = 0; j < 3; ++j) {
+        w[j * 4 + 0] = axes[0][j] / rad;
+        w[j * 4 + 1] = axes[1][j] / rad;
+        w[j * 4 + 2] = axes[2][j] / zr;
+        w[j * 4 + 3] = 0;
+    }
+    w[12] = -lc[0] / rad;
+    w[13] = -lc[1] / rad;
+    w[14] = -zmin / zr;
+    w[15] = 1;
+    for (int a = 0; a < 3; ++a)
+        k.centerW[a] = (float)(ctr[0] * vw[0 * 4 + a] + ctr[1] * vw[1 * 4 + a] + ctr[2] * vw[2 * 4 + a] + vw[12 + a]);
+    k.texelYards = (float)texel;
+    k.radius = (float)rad;
+    k.depthPerYard = (float)(1.0 / zr);
+}
+
 static bool BuildCascades(const FrameInputs& in, Cascade* cas, int count, float& split, float& distance)
 {
     distance = g_smDistance < in.farLimit ? g_smDistance : in.farLimit;
@@ -1558,74 +1671,18 @@ static bool BuildCascades(const FrameInputs& in, Cascade* cas, int count, float&
     double rl = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
     for (int i = 0; i < 3; ++i) r[i] /= rl;
     double u[3] = { r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0] };
-    const double* axes[3] = { r, u, f };
-    const float* vw = in.viewToWorld;
-    // view -> light coordinate along each axis: v . A[k] + T[k]
-    double A[3][3], T[3];
-    for (int k = 0; k < 3; ++k) {
-        for (int j = 0; j < 3; ++j)
-            A[k][j] = vw[j * 4 + 0] * axes[k][0] + vw[j * 4 + 1] * axes[k][1] + vw[j * 4 + 2] * axes[k][2];
-        T[k] = vw[12] * axes[k][0] + vw[13] * axes[k][1] + vw[14] * axes[k][2];
-    }
-    const float* p = in.proj;
     for (int c = 0; c < count; ++c) {
         double zn = c == 0 ? 0.25 : split, zf = (c == 0 && count > 1) ? split : distance;
-        double corner[8][3], ctr[3] = { 0, 0, 0 };
-        for (int i = 0; i < 8; ++i) {
-            double zz = (i & 4) ? zf : zn, sx = (i & 1) ? 1 : -1, sy = (i & 2) ? 1 : -1;
-            corner[i][0] = (sx - p[8]) / p[0] * zz;
-            corner[i][1] = (sy - p[9]) / p[5] * zz;
-            corner[i][2] = zz;
-            for (int k = 0; k < 3; ++k) ctr[k] += corner[i][k] / 8;
-        }
-        double rad = 0;
-        for (int i = 0; i < 8; ++i) {
-            double dx = corner[i][0] - ctr[0], dy = corner[i][1] - ctr[1], dz = corner[i][2] - ctr[2];
-            double dd = sqrt(dx * dx + dy * dy + dz * dz);
-            if (dd > rad) rad = dd;
-        }
-        rad = ceil(rad * 2) / 2;                          // steady while the camera only turns
-        double lc[3];
-        for (int k = 0; k < 3; ++k)
-            lc[k] = ctr[0] * A[k][0] + ctr[1] * A[k][1] + ctr[2] * A[k][2] + T[k];
-        double texel = 2 * rad / g_smSize;
-        lc[0] = floor(lc[0] / texel) * texel;             // whole texels in a world-fixed frame:
-        lc[1] = floor(lc[1] / texel) * texel;             // edges do not crawl as the camera moves
-        double zmin = lc[2] - rad - g_smReach, zr = 2 * rad + g_smReach;
-        float* m = cas[c].m;
-        for (int j = 0; j < 3; ++j) {
-            m[j * 4 + 0] = (float)(A[0][j] / rad);
-            m[j * 4 + 1] = (float)(A[1][j] / rad);
-            m[j * 4 + 2] = (float)(A[2][j] / zr);
-            m[j * 4 + 3] = 0;
-        }
-        m[12] = (float)((T[0] - lc[0]) / rad);
-        m[13] = (float)((T[1] - lc[1]) / rad);
-        m[14] = (float)((T[2] - zmin) / zr);
-        m[15] = 1;
-        double* w = cas[c].w;
-        for (int j = 0; j < 3; ++j) {
-            w[j * 4 + 0] = axes[0][j] / rad;
-            w[j * 4 + 1] = axes[1][j] / rad;
-            w[j * 4 + 2] = axes[2][j] / zr;
-            w[j * 4 + 3] = 0;
-        }
-        w[12] = -lc[0] / rad;
-        w[13] = -lc[1] / rad;
-        w[14] = -zmin / zr;
-        w[15] = 1;
-        for (int k = 0; k < 3; ++k)
-            cas[c].centerW[k] = (float)(ctr[0] * vw[0 * 4 + k] + ctr[1] * vw[1 * 4 + k] + ctr[2] * vw[2 * 4 + k] +
-                                        vw[12 + k]);
+        const double axes[3][3] = { { r[0], r[1], r[2] }, { u[0], u[1], u[2] }, { f[0], f[1], f[2] } };
+        FitCascade(in.viewToWorld, in.proj, axes, zn, zf, g_smSize, g_smReach, cas[c]);
         double hs = 0.5 * g_smSize, lo = (double)c * g_smSize;
+        const float* m = cas[c].m;
         for (int j = 0; j < 4; ++j) {
             cas[c].rowU[j] = (float)(m[j * 4 + 0] * hs + (j == 3 ? hs + lo : 0));
             cas[c].rowV[j] = (float)(-m[j * 4 + 1] * hs + (j == 3 ? hs : 0));
             cas[c].rowD[j] = m[j * 4 + 2];
         }
-        cas[c].texelYards = (float)texel;
-        cas[c].biasDepth = (float)(g_smBias / zr);
-        cas[c].radius = (float)rad;
+        cas[c].biasDepth = (float)(g_smBias * cas[c].depthPerYard);
     }
     return true;
 }
@@ -1678,6 +1735,10 @@ static bool EnsureShadowMap(IDirect3DDevice9* dev, UINT w, UINT h)
          FAILED(dev->CreateRenderTarget(w, h, D3DFMT_R5G6B5, D3DMULTISAMPLE_NONE, 0, FALSE, &g_smColor, NULL)))) {
         RELEASE(g_smSurf); RELEASE(g_smTex); RELEASE(g_smColor);
         Log("shadow map: could not create the %ux%u atlas", w, h);
+        if (g_smSize > 2048) {
+            g_smSize = 2048;
+            Log("shadow map: cascades of 2048 from here on");
+        }
         return false;
     }
     g_smW = w;
@@ -2368,6 +2429,14 @@ static bool ReadCamNow(float* v2w, float* proj)
 }
 static bool (*g_readCamNow)(float*, float*) = ReadCamNow;
 
+// The game's linear fog (the same globals atmosphere.cpp reads).
+static void ReadFog(float& start, float& end)
+{
+    float s = *(const float*)0x00D38B90, e = *(const float*)0x00D38B94;
+    if (_finite(s) && _finite(e) && e > s) { start = s; end = e; }
+}
+static void (*g_readFog)(float&, float&) = ReadFog;
+
 // A terrain draw of the camera's, into every cascade now (our state for the
 // moment of the draw, the game's put back), with the cascade's light projection
 // in the terrain shader's projection rows (c4..c7).
@@ -2406,6 +2475,8 @@ static void DrawTerrainNow(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE p
         else         g_realDrawPrim(d, prim, start, count);
     }
     g_realSetConstF(d, 4, &saved[0][0], 4);
+    if (g_farDistance > 0)
+        FarDrawInside(d, indexed, prim, base, minIndex, numVerts, start, count, kLayoutR);
     OwnEnd();
     ++g_terrDraws;
     ++g_capByLayout[kLayoutR];
@@ -2439,10 +2510,149 @@ static bool LightCascades(const FrameInputs& in, Cascade* out, int count)
         if (!(sx > 0) || !(sz > 0)) return false;
         k.texelYards = (float)(2.0 / (sx * g_smSize));
         k.biasDepth = (float)(g_smBias * sz);
+        k.depthPerYard = (float)sz;
         k.radius = s.extent;
         memcpy(k.centerW, s.center, sizeof(k.centerW));
     }
     return true;
+}
+
+// --- the far map (ShadowQuality 2 and 3)
+// A third shadow map past the cascades, from ShadowSplit-distance to
+// FarShadowDistance, filled from the camera's own draws as the game draws them
+// (the same reason as the live cascades: the client rewrites its buffers within
+// the frame). Terrain only at High; Ultra adds the camera's building and model
+// draws. Casters out of view cast nothing this far out, which at these ranges
+// is a hill just off screen at a low angle. It has its own light matrix, fitted
+// to this frame's camera at its first draw, along last frame's sun.
+static Cascade g_farCas;
+static float g_farRegs[3][4][4];       // per layout (kLayoutT, kLayoutR): the projection registers
+static int   g_farSignOk[3];           // 0 not judged, 1 fitted, -1 left out
+
+static bool EnsureFarMap(IDirect3DDevice9* dev)
+{
+    if (g_farTex && g_farW != (UINT)g_farSize) {
+        RELEASE(g_farSurf); RELEASE(g_farTex); RELEASE(g_farColor);
+    }
+    if (g_farTex)
+        return true;
+    UINT n = (UINT)g_farSize;
+    if (FAILED(dev->CreateTexture(n, n, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &g_farTex, NULL)) ||
+        FAILED(g_farTex->GetSurfaceLevel(0, &g_farSurf)) ||
+        (FAILED(dev->CreateRenderTarget(n, n, (D3DFORMAT)MAKEFOURCC('N', 'U', 'L', 'L'), D3DMULTISAMPLE_NONE, 0,
+                                        FALSE, &g_farColor, NULL)) &&
+         FAILED(dev->CreateRenderTarget(n, n, D3DFMT_R5G6B5, D3DMULTISAMPLE_NONE, 0, FALSE, &g_farColor, NULL)))) {
+        RELEASE(g_farSurf); RELEASE(g_farTex); RELEASE(g_farColor);
+        Log("far shadow map: could not create %ux%u", n, n);
+        if (g_farSize > 2048) g_farSize = 2048;
+        else g_farDistance = 0;
+        return false;
+    }
+    g_farW = n;
+    Log("far shadow map: %ux%u INTZ to %.0f yd (%s)", n, n, g_farDistance,
+        g_farModels ? "terrain, buildings, models in view" : "terrain in view");
+    return true;
+}
+
+// This frame's far matrix, and the far map cleared. Runs inside our own state.
+static bool FarStart(IDirect3DDevice9* d)
+{
+    float v2w[16], proj[16];
+    if (!g_prevCasOk || !g_readCamNow || !g_readCamNow(v2w, proj) || !EnsureFarMap(d))
+        return false;
+    double f[3] = { g_prevTravel[0], g_prevTravel[1], g_prevTravel[2] };
+    double fl = sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (!(fl > 1e-4)) return false;
+    for (int i = 0; i < 3; ++i) f[i] /= fl;
+    double up[3] = { 0, 0, 1 };
+    if (fabs(f[2]) > 0.99) { up[0] = 1; up[2] = 0; }
+    double r[3] = { f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0] };
+    double rl = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    for (int i = 0; i < 3; ++i) r[i] /= rl;
+    double u[3] = { r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0] };
+    const double axes[3][3] = { { r[0], r[1], r[2] }, { u[0], u[1], u[2] }, { f[0], f[1], f[2] } };
+    double from = g_smDistance * 0.8, to = g_farDistance;
+    if (!(to > from + 10)) return false;
+    FitCascade(v2w, proj, axes, from, to, g_farSize, 600.0, g_farCas);
+    g_farCas.biasDepth = 0.3f * g_farCas.depthPerYard;
+    memset(g_farSignOk, 0, sizeof(g_farSignOk));
+    return true;
+}
+
+// The projection registers for one layout: S . (this camera's view -> far clip).
+static bool FarRegs(int layout)
+{
+    if (g_farSignOk[layout])
+        return g_farSignOk[layout] > 0;
+    float v2w[16], proj[16], sg[3];
+    g_farSignOk[layout] = -1;
+    if (!g_readCamNow(v2w, proj) || !ProjectionSigns(layout, proj, sg))
+        return false;
+    float sm[16];
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 4; ++k) {
+            double v = 0;
+            for (int j = 0; j < 4; ++j) v += (double)v2w[r * 4 + j] * g_farCas.w[j * 4 + k];
+            sm[r * 4 + k] = (float)(v * (r < 3 ? sg[r] : 1.0f));
+        }
+    for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 4; ++k)
+            g_farRegs[layout][i][k] = layout == kLayoutT ? sm[k * 4 + i] : sm[i * 4 + k];   // T: columns, R: rows
+    g_farSignOk[layout] = 1;
+    return true;
+}
+
+// One draw into the far map, with our own state already set (OwnBegin); the
+// caller's OwnEnd puts the game's target, depth, viewport and states back.
+static void FarDrawInside(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                          UINT numVerts, UINT start, UINT count, BYTE layout)
+{
+    if (g_farState < 0) return;
+    if (g_farState == 0 && !FarStart(d)) { g_farState = -1; return; }
+    bool fresh = g_farState == 0;
+    g_farState = 1;
+    g_realSetRT(d, 0, g_farColor);
+    g_realSetDS(d, g_farSurf);
+    D3DVIEWPORT9 vp = { 0, 0, g_farW, g_farW, 0.0f, 1.0f };
+    g_realSetVP(d, &vp);
+    if (fresh)
+        d->Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+    if (!FarRegs(layout)) return;
+    UINT reg = (UINT)kLayoutBase[layout];
+    float saved[4][4], savedRef[4] = {};
+    if (FAILED(d->GetVertexShaderConstantF(reg, &saved[0][0], 4))) return;
+    DWORD ref = 0;
+    IDirect3DBaseTexture9* tex = NULL;
+    if (GameRS(d, D3DRS_ALPHATESTENABLE)) {
+        d->GetRenderState(D3DRS_ALPHAREF, &ref);
+        d->GetTexture(0, &tex);
+    }
+    bool alpha = tex != NULL;
+    if (tex) tex->Release();
+    IDirect3DPixelShader9* want = alpha ? g_psSmAlpha : g_psSmSolid;
+    if (want != g_ownPs) { g_realSetPS(d, want); g_ownPs = want; }
+    if (alpha) {
+        d->GetPixelShaderConstantF(0, savedRef, 1);
+        float c0[4] = { (ref > 255 ? 255 : ref) / 255.0f, 0, 0, 0 };
+        d->SetPixelShaderConstantF(0, c0, 1);
+    }
+    g_realSetConstF(d, reg, &g_farRegs[layout][0][0], 4);
+    if (indexed) g_realDrawIdx(d, prim, base, minIndex, numVerts, start, count);
+    else         g_realDrawPrim(d, prim, start, count);
+    g_realSetConstF(d, reg, &saved[0][0], 4);
+    if (alpha) d->SetPixelShaderConstantF(0, savedRef, 1);
+    ++g_farDraws;
+}
+
+// A camera draw the cascades do not take as it is drawn (models and buildings,
+// or terrain on a frame the cascades are replayed): into the far map alone.
+static void DrawFarNow(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
+                       UINT numVerts, UINT start, UINT count, BYTE layout)
+{
+    if (g_farState < 0 || !OwnBegin(d, false))
+        return;
+    FarDrawInside(d, indexed, prim, base, minIndex, numVerts, start, count, layout);
+    OwnEnd();
 }
 
 static float Luminance(DWORD bgra)
@@ -2771,7 +2981,8 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     QueryPerformanceCounter(&t0);
     bool fitted = SM_ON && g_smHooked && in.shadowW > 0 && BuildCascades(in, cas, cascades, split, distance);
     Cascade lcas[2] = {};
-    bool live = fitted && g_smTex && LightMapLive(cascades) && LightCascades(in, lcas, cascades);
+    bool live = fitted && g_smTex && g_smH == (UINT)g_smSize && LightMapLive(cascades) &&
+                LightCascades(in, lcas, cascades);
     g_lastLive = live;
     g_lastLiveTerrain = g_terrDraws;
     bool map;
@@ -2893,6 +3104,37 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         { g_smNormalOffset, (float)cascades, split * (1.0f - g_smBlend), g_smSize * 0.1f },
     };
 
+    // the far map, in this frame's view (on only when this frame drew into it)
+    bool farMap = map && g_farDistance > 0 && g_farState == 1 && g_farDraws > 0 && g_farTex;
+    float farC[6][4] = {
+        { (float)g_softTaps, g_softRadius, g_softSun, 0.0f },
+        { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 },
+        { 0, 0, 1, 0 },
+        { 0, 0, 0, 0 },
+    };
+    if (farMap) {
+        double hs = 0.5 * g_farW;
+        for (int j = 0; j < 4; ++j) {
+            double col[3];
+            for (int k = 0; k < 3; ++k) {
+                double v = 0;
+                for (int i = 0; i < 4; ++i) v += (double)in.viewToWorld[j * 4 + i] * g_farCas.w[i * 4 + k];
+                col[k] = v;
+            }
+            farC[1][j] = (float)(col[0] * hs + (j == 3 ? hs : 0));
+            farC[2][j] = (float)(-col[1] * hs + (j == 3 ? hs : 0));
+            farC[3][j] = (float)col[2];
+        }
+        float reach = g_farDistance < in.farLimit ? g_farDistance : in.farLimit;
+        float fogStart = 0, fogEnd = 0;
+        if (g_readFog) g_readFog(fogStart, fogEnd);
+        farC[4][0] = 1.0f; farC[4][1] = reach; farC[4][2] = (float)g_farW; farC[4][3] = g_farCas.biasDepth;
+        farC[5][0] = g_farCas.texelYards; farC[5][1] = fogStart; farC[5][2] = fogEnd;
+    }
+    if (g_logLeft > 0 || (g_frameNo % 3600) == 0)
+        Log("frame %lu: shadow quality %d: far map %s (%u draws, to %.0f yd, fog %.0f..%.0f)", g_frameNo,
+            g_smQuality, farMap ? "on" : "off", g_farDraws, farC[4][1], farC[5][1], farC[5][2]);
+
     // pass 1: occlusion + contact shadow into the small target
     dev->SetDepthStencilSurface(NULL);
     dev->SetRenderTarget(0, g_lowSurf);
@@ -2972,8 +3214,18 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         dev->SetSamplerState(2, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
         dev->SetSamplerState(2, D3DSAMP_SRGBTEXTURE, FALSE);
     }
+    if (farMap) {
+        dev->SetTexture(3, g_farTex);
+        dev->SetSamplerState(3, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(3, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(3, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(3, D3DSAMP_SRGBTEXTURE, FALSE);
+    }
     dev->SetPixelShader(g_psCmp);
     dev->SetPixelShaderConstantF(0, &c[0][0], 20);
+    dev->SetPixelShaderConstantF(46, &farC[0][0], 6);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
                                                 D3DCOLORWRITEENABLE_BLUE);
     if (g_debug) {
@@ -3001,6 +3253,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     dev->SetTexture(0, NULL);
     dev->SetTexture(1, NULL);
     dev->SetTexture(2, NULL);
+    dev->SetTexture(3, NULL);
     dev->SetDepthStencilSurface(depth);
     g_state->Apply();
     g_inPass = false;

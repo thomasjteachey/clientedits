@@ -86,6 +86,8 @@ def page_lighting(c, on):
     for label in ('Ambient occlusion', 'Sun shadows', 'Contact shadows'):
         checkbox(c, lx, y, label, True, enabled=on)
         y += 28
+    # under them: the shadow quality slider, owned by Sun shadows (1 Low, 2 High, 3 Ultra)
+    slider(c, lx + 6, y + 16, 'Sun shadow quality', 'High', 'Low', 'Ultra', enabled=on, w=160)
 
 
 def page_image(c, on):
