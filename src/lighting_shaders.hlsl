@@ -187,7 +187,7 @@ float4 PS_Occlusion(float2 vpos : VPOS) : COLOR
     float hit = 0;
     float ndl = dot(n, cSun.xyz);
     float shadowFade = 1 - smoothstep(cFades.z, cFades.w, p.z);
-    if (cSun.w > 0 && ndl > 0.02 && shadowFade > 0) {
+    if (cSun.w > 0 && ndl > 0.02 && shadowFade > 0 && cRadii.z > 0) {
         float steps = max(cCounts.y, 1);
         float3 stepVec = cSun.xyz * (cRadii.z / steps);
         float3 start = p + n * (cCounts.z * (1 + p.z * 0.01));
@@ -314,7 +314,23 @@ float4 PS_Composite(float2 vpos : VPOS) : COLOR
 
     float debug = cLight.z;
     float value = debug == 1 ? terms.r : debug == 2 ? sun : debug == 4 ? mapVis : terms.r * sun;
+    // a pixel left (almost) as it is is not written: the occlusion query around
+    // this draw then counts the pixels the pass darkens
+    if (debug == 0)
+        clip(0.99 - value);
     return float4(value, value, value, 1);
+}
+
+// Counting pass over the pass-1 target (colour writes off, inside an occlusion
+// query): a texel passes when dot(terms, cCountSel) < cCountSel.w, e.g. the
+// contact march's hits (G) or dark ambient occlusion (R).
+float4 cCountSel : register(c20);
+
+float4 PS_Count(float2 vpos : VPOS) : COLOR
+{
+    float4 t = tex2Dlod(sTerms, float4((vpos + 0.5) * cLowSize.zw, 0, 0));
+    clip(cCountSel.w - dot(t.rgb, cCountSel.rgb));
+    return 0;
 }
 
 // ------------------------------------------------------------ shadow casters

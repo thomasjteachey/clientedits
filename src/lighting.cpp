@@ -209,6 +209,22 @@ static IDirect3DVertexDeclaration9* g_decl = NULL;
 static IDirect3DVertexShader9* g_vs        = NULL;
 static IDirect3DPixelShader9*  g_psOcc     = NULL;
 static IDirect3DPixelShader9*  g_psCmp     = NULL;
+static IDirect3DPixelShader9*  g_psCount   = NULL;
+// Pixel counts from the GPU, read a few frames late (occlusion queries): what the
+// pass darkens, so a frame where the whole scene dims shows up in the log.
+// 0 = contact-march hits, 1 = dark ambient occlusion (both pass-1 texels),
+// 2 = frame pixels the composite darkens by more than 1%.
+enum { kCountKinds = 3, kCountRing = 4 };
+static IDirect3DQuery9*        g_cq[kCountKinds][kCountRing];
+static DWORD                   g_cqFrame[kCountRing];
+static bool                    g_cqUsed[kCountRing];
+static DWORD                   g_cqTotal[kCountRing][kCountKinds];
+static int                     g_cqSlot = 0;
+static bool                    g_cqOff = false;      // no occlusion queries on this device
+static double                  g_cqPrev[kCountKinds];
+static bool                    g_cqPrevOk = false;
+static int                     g_cqFollow = 0;       // frames still logged after a jump
+static double                  g_cqLast[kCountKinds];
 static Reset_t                 g_realReset = NULL;
 static DWORD                   g_frameOrig = kFrameTarget;
 
@@ -378,6 +394,11 @@ static void ReleaseFrameObjects()
     RELEASE(g_smSurf);
     RELEASE(g_smTex);
     RELEASE(g_smColor);
+    for (int k = 0; k < kCountKinds; ++k)
+        for (int i = 0; i < kCountRing; ++i)
+            RELEASE(g_cq[k][i]);
+    memset(g_cqUsed, 0, sizeof(g_cqUsed));
+    g_cqPrevOk = false;
     g_lowW = g_lowH = 0;
     g_smW = g_smH = 0;
 }
@@ -1644,6 +1665,19 @@ static bool EnsureObjects(IDirect3DDevice9* dev, UINT depthW, UINT depthH)
         return false;
     if (!g_psCmp && FAILED(dev->CreatePixelShader((const DWORD*)kLightingComposite, &g_psCmp)))
         return false;
+    if (!g_psCount && FAILED(dev->CreatePixelShader((const DWORD*)kLightingCount, &g_psCount)))
+        return false;
+    if (!g_cqOff && !g_cq[0][0]) {
+        if (FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, NULL))) {
+            g_cqOff = true;
+            Log("occlusion queries not supported: the frame pixel counts stay off");
+        } else {
+            for (int k = 0; k < kCountKinds && !g_cqOff; ++k)
+                for (int i = 0; i < kCountRing; ++i)
+                    if (FAILED(dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &g_cq[k][i]))) { g_cqOff = true; break; }
+            memset(g_cqUsed, 0, sizeof(g_cqUsed));
+        }
+    }
     if (!g_state && FAILED(dev->CreateStateBlock(D3DSBT_ALL, &g_state)))
         return false;
     UINT w = (UINT)ceilf(depthW * g_resolution), h = (UINT)ceilf(depthH * g_resolution);
@@ -1795,6 +1829,46 @@ static void DrawFullScreen(IDirect3DDevice9* dev)
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
 }
 
+// The counts of the frame this ring slot holds (issued kCountRing frames ago),
+// compared with the frame before: a sharp change is logged, with the next frames.
+static void HarvestCounts(int slot)
+{
+    if (!g_cqUsed[slot])
+        return;
+    g_cqUsed[slot] = false;
+    double frac[kCountKinds];
+    for (int k = 0; k < kCountKinds; ++k) {
+        DWORD n = 0;
+        if (!g_cq[k][slot] || g_cq[k][slot]->GetData(&n, sizeof(n), 0) != S_OK) {
+            g_cqPrevOk = false;          // not ready: skip, and do not compare across the gap
+            return;
+        }
+        frac[k] = g_cqTotal[slot][k] ? (double)n / g_cqTotal[slot][k] : 0.0;
+    }
+    bool jump = false;
+    if (g_cqPrevOk)
+        for (int k = 0; k < kCountKinds; ++k) {
+            double a = g_cqPrev[k], b = frac[k], lo = a < b ? a : b, hi = a < b ? b : a;
+            if (hi - lo > 0.03 && hi > lo * 1.5)
+                jump = true;
+        }
+    if (jump || g_cqFollow > 0) {
+        LS_EVENT("frame %lu: pixels darkened %.1f%% (was %.1f%%), contact-march hits %.1f%% (was %.1f%%), dark "
+                 "occlusion %.1f%% (was %.1f%%)%s", g_cqFrame[slot], frac[2] * 100, g_cqPrev[2] * 100,
+                 frac[0] * 100, g_cqPrev[0] * 100, frac[1] * 100, g_cqPrev[1] * 100, jump ? " JUMP" : "");
+        g_cqFollow = jump ? 3 : g_cqFollow - 1;
+    }
+    memcpy(g_cqPrev, frac, sizeof(frac));
+    memcpy(g_cqLast, frac, sizeof(frac));
+    g_cqPrevOk = true;
+    static DWORD said = 0;
+    if (g_cqFrame[slot] - said >= 3600) {
+        said = g_cqFrame[slot];
+        Log("frame %lu: pixels darkened %.1f%%, contact-march hits %.1f%%, dark occlusion %.1f%% (GPU counts)",
+            g_cqFrame[slot], frac[2] * 100, frac[0] * 100, frac[1] * 100);
+    }
+}
+
 // The passes, given the frame's inputs: the shadow map (when recorded), the
 // occlusion pass, the composite. depth is the bound depth surface (rebound at the
 // end), rt the world's colour target. Everything else comes back from the state
@@ -1925,6 +1999,28 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     dev->SetPixelShaderConstantF(0, &c[0][0], 10);
     DrawFullScreen(dev);
 
+    // count pass-1 texels (colour writes off, into the frame's target, which
+    // is at least as large): contact-march hits, dark occlusion
+    int slot = g_cqSlot;
+    bool counting = !g_cqOff && g_cq[0][0] && g_psCount;
+    if (counting) {
+        HarvestCounts(slot);
+        g_cqFrame[slot] = g_frameNo;
+        dev->SetRenderTarget(0, rt);
+        dev->SetViewport(&lowVp);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+        dev->SetTexture(1, g_lowTex);
+        dev->SetPixelShader(g_psCount);
+        static const float sel[2][4] = { { 0, 1, 0, 0.5f }, { 1, 0, 0, 0.7f } };
+        for (int k = 0; k < 2; ++k) {
+            dev->SetPixelShaderConstantF(20, sel[k], 1);
+            g_cq[k][slot]->Issue(D3DISSUE_BEGIN);
+            DrawFullScreen(dev);
+            g_cq[k][slot]->Issue(D3DISSUE_END);
+            g_cqTotal[slot][k] = g_lowW * g_lowH;
+        }
+    }
+
     // pass 2: filter, shadow-map lookup, multiply into the frame
     dev->SetRenderTarget(0, rt);
     D3DVIEWPORT9 worldVp = in.vp;
@@ -1953,7 +2049,15 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO);
         dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
     }
+    if (counting) g_cq[2][slot]->Issue(D3DISSUE_BEGIN);
     DrawFullScreen(dev);
+    if (counting) {
+        g_cq[2][slot]->Issue(D3DISSUE_END);
+        g_cqTotal[slot][2] = in.vp.Width * in.vp.Height;
+        g_cqUsed[slot] = !g_debug;     // the debug views write every pixel
+        if (g_debug) g_cqPrevOk = false;
+        g_cqSlot = (slot + 1) % kCountRing;
+    }
 
     // put everything back
     dev->SetTexture(0, NULL);
@@ -2159,7 +2263,9 @@ static void __cdecl Lighting_Frame()
             // A device we did not create (d3d9ex, or created before us): forget
             // the old objects (their device is gone) and watch its Reset.
             g_lowTex = NULL; g_lowSurf = NULL; g_state = NULL;
-            g_decl = NULL; g_vs = NULL; g_psOcc = NULL; g_psCmp = NULL;
+            g_decl = NULL; g_vs = NULL; g_psOcc = NULL; g_psCmp = NULL; g_psCount = NULL;
+            memset(g_cq, 0, sizeof(g_cq));
+            memset(g_cqUsed, 0, sizeof(g_cqUsed));
             g_lowW = g_lowH = 0;
             g_dev = dev;
             HookReset(dev);
