@@ -1,0 +1,10 @@
+{
+  "name": "patch-enUS-A",
+  "change": "graphics-tree",
+  "stage": "/tmp/centmode/graphicstree/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "5d871f2ae65a1b84af9330549e83ec1d",
+    "Interface\\FrameXML\\CenturionWorld.lua": "b60a03b8f5c262d219c5ec83c8aa2292"
+  }
+}

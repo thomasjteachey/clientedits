@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Preview Video > Effects > Centurion Graphics (framexml/CenturionGraphics.lua,
-2026-12-19) in the real 648x520 options frame, panel area 413x428.
+"""Preview Video Options > Centurion Graphics (framexml/CenturionGraphics.lua and
+CenturionWorld.lua, 2026-12-19) in the real 648x520 options frame, panel area 413x428.
 
-Positions follow the Lua's anchors: title (16,-16), subtitle 8 under it (24 tall),
-master switch 10 under that, two columns 200 apart; checkboxes are 26 tall with
-2 between, section headers 14 under the control above, sliders 18 under their box.
+Centurion Graphics is a top-level entry right below Effects, with three subpages:
+Lighting, Image and World. One picture per page (on), plus the top page with the
+master switch off.
+
+Positions follow the Lua's anchors: title (16,-16), subtitle 8 under it (24 tall);
+a page's first header 14 under the subtitle (the top page: master switch 10 under
+it); two columns 200 apart; checkboxes are 26 tall with 2 between, section headers
+14 under the control above, sliders 18 under their box.
 """
 import os
 import sys
@@ -16,8 +21,12 @@ from centurion_pages_render import header, section, overflow_guard, PX, PY, PW, 
 W, H = 648, 520
 gr.W, gr.H = W, H
 
+# (name, indent): the category list as VideoOptionsFrame shows it
+CATEGORIES = [('Resolution', 0), ('Effects', 0), ('Centurion Graphics', 0),
+              ('Lighting', 1), ('Image', 1), ('World', 1)]
 
-def frame(c, selected='Centurion Graphics'):
+
+def frame(c, selected):
     bg = art('UI-DialogBox-Background.png')
     for yy in range(0, H, 64):
         for xx in range(0, W, 64):
@@ -26,82 +35,88 @@ def frame(c, selected='Centurion Graphics'):
     c.blit(art('UI-DialogBox-Header.png'), W / 2 - 128, -12, 256, 64)
     c.text('Video Options', W / 2, 2, 12, GOLD, anchor='ma')
     c.border(22, 40, 175, 429, 'UI-Tooltip-Border.png', 16, bg=(10, 10, 10, 200))
-    c.text('Resolution', 30, 50, 10, GOLD)
-    c.blit(art('UI-MinusButton-Up.png'), 180, 64.3, 12, 12)
-    c.text('Effects', 30, 65.3, 10, GOLD)
-    for i, name in enumerate(('Centurion Graphics', 'Centurion World')):
-        y = 80.6 + i * 15.3
+    for i, (name, indent) in enumerate(CATEGORIES):
+        y = 50 + i * 15.3
         if name == selected:
             c.rect(28, y - 2, 162, 14, (60, 60, 140, 160))
-        c.text(name, 38, y, 8, WHITE)
+        if indent:
+            c.text(name, 38, y, 8, WHITE)
+        else:
+            c.text(name, 30, y, 10, GOLD)
+        if name == 'Centurion Graphics':
+            c.blit(art('UI-MinusButton-Up.png'), 180, y - 1, 12, 12)
     c.border(PX, PY, PW, PH, 'UI-Tooltip-Border.png', 16, bg=(10, 10, 10, 200))
 
 
-def page(c, on):
+def top(c, title, sub):
     x0, y0 = PX, PY
-    c.text('Centurion Graphics', x0 + 16, y0 + 16, 16, GOLD)
-    c.wrap("Centurion's own lighting and image effects, on top of the game's. Every change takes effect at once.",
-           x0 + 16, y0 + 40, 10, WHITE, PW - 40)
+    c.text(title, x0 + 16, y0 + 16, 16, GOLD)
+    c.wrap(sub, x0 + 16, y0 + 40, 10, WHITE, PW - 40)
+    return x0 + 14, x0 + 214, y0 + 40 + 24 + 14      # left, right column, first header
+
+
+def page_main(c, on):
+    x0, y0 = PX, PY
+    top(c, 'Centurion Graphics',
+        "Centurion's own lighting and image effects, on top of the game's. Every change takes effect at once.")
     y = y0 + 74
     checkbox(c, x0 + 14, y, 'Centurion graphics', on)
-    # left column
-    lx, rx = x0 + 14, x0 + 214
     hy = y + 26 + 14
-    section(c, lx, hy, 'Lighting')
+    section(c, x0 + 16, hy, 'Pages')
+    gy = hy + 12 + 6
+    for name, what in (('Lighting', 'ambient occlusion, sun and contact shadows'),
+                       ('Image', 'anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom'),
+                       ('World', 'torches, fires and spells that light their surroundings')):
+        w = c.text(name, x0 + 16, gy, 9, GOLD)
+        c.wrap(what, x0 + 16 + w + 6, gy, 9, WHITE, PW - 56 - w)
+        gy += 21
+    vy = hy + 12 + 6 + 64 + 10
+    section(c, x0 + 16, vy, 'View')
+    # never greyed (it is the game's farclip)
+    slider(c, x0 + 20, vy + 12 + 18 - 2, 'View distance', '2500 yd', 'Near', 'Far', enabled=True, w=160)
+
+
+def page_lighting(c, on):
+    lx, rx, hy = top(c, 'Lighting', 'Shadows and occlusion from the sun, the moon and everything nearby.')
+    section(c, lx + 2, hy, 'Shadows')
     y = hy + 18
     for label in ('Ambient occlusion', 'Sun shadows', 'Contact shadows'):
         checkbox(c, lx, y, label, True, enabled=on)
         y += 28
-    section(c, lx, y + 12, 'Edges')
-    y += 12 + 18
+
+
+def page_image(c, on):
+    lx, rx, hy = top(c, 'Image', 'How the finished frame looks: its edges, its contrast and colour, and its glow.')
+    section(c, lx + 2, hy, 'Edges')
+    y = hy + 18
     for label in ('Anti-aliasing', 'Sharpening'):
         checkbox(c, lx, y, label, True, enabled=on)
         y += 28
     slider(c, lx + 6, y + 16, 'Sharpening strength', '', 'Low', 'High', enabled=on, w=160)
-    # right column
-    section(c, rx, hy, 'Look')
+    section(c, rx + 2, hy, 'Look')
     y = hy + 18
     for label in ('Filmic tone mapping', 'Color grading', 'Auto exposure', 'Bloom'):
         checkbox(c, rx, y, label, True, enabled=on)
         y += 28
     slider(c, rx + 6, y + 16, 'Bloom strength', '', 'Low', 'High', enabled=on, w=160)
-    # View: header 26 under the Bloom bar (bar = baseline+2 .. +19), slider bar
-    # 18 under the 12-tall header; never greyed (it is the game's farclip).
-    vy = y + 16 + 19 + 26
-    section(c, rx, vy, 'View')
-    slider(c, rx + 6, vy + 12 + 18 - 2, 'View distance', '2500 yd', 'Near', 'Far', enabled=True, w=160)
 
 
 def page_world(c, on):
-    """framexml/CenturionWorld.lua: no master switch here (it stays on the first
-    page); the Lights header 14 under the 24-tall subtitle."""
-    x0, y0 = PX, PY
-    c.text('Centurion World', x0 + 16, y0 + 16, 16, GOLD)
-    c.wrap("Lights and the world around you. Needs Centurion graphics on (Centurion Graphics page).",
-           x0 + 16, y0 + 40, 10, WHITE, PW - 40)
-    lx = x0 + 16
-    hy = y0 + 40 + 24 + 14
-    section(c, lx, hy, 'Lights')
+    lx, rx, hy = top(c, 'World', 'Lights and the world around you. Needs Centurion graphics on (the page above).')
+    section(c, lx + 2, hy, 'Lights')
     y = hy + 18
-    checkbox(c, lx - 2, y, 'Point lights', True, enabled=on)
+    checkbox(c, lx, y, 'Point lights', True, enabled=on)
     y += 28
-    slider(c, lx + 4, y + 16, 'Light strength', '', 'Low', 'High', enabled=on, w=160)
+    slider(c, lx + 6, y + 16, 'Light strength', '', 'Low', 'High', enabled=on, w=160)
 
 
-def render_world(out, on=True):
+PAGES = {'Centurion Graphics': page_main, 'Lighting': page_lighting, 'Image': page_image, 'World': page_world}
+
+
+def render(out, selected, on=True):
     c = Canvas()
-    frame(c, 'Centurion World')
-    page_world(c, on)
-    chrome_buttons(c)
-    overflow_guard(c)
-    c.im.convert('RGB').save(out)
-    print('wrote', out)
-
-
-def render(out, on=True):
-    c = Canvas()
-    frame(c)
-    page(c, on)
+    frame(c, selected)
+    PAGES[selected](c, on)
     chrome_buttons(c)
     overflow_guard(c)
     c.im.convert('RGB').save(out)
@@ -109,7 +124,9 @@ def render(out, on=True):
 
 
 if __name__ == '__main__':
-    render(os.path.join(HERE, 'centurion_graphics_preview.png'), True)
-    render(os.path.join(HERE, 'centurion_graphics_off_preview.png'), False)
-    render_world(os.path.join(HERE, 'centurion_world_preview.png'), True)
-    render_world(os.path.join(HERE, 'centurion_world_off_preview.png'), False)
+    render(os.path.join(HERE, 'centurion_graphics_preview.png'), 'Centurion Graphics', True)
+    render(os.path.join(HERE, 'centurion_graphics_off_preview.png'), 'Centurion Graphics', False)
+    render(os.path.join(HERE, 'centurion_lighting_preview.png'), 'Lighting', True)
+    render(os.path.join(HERE, 'centurion_image_preview.png'), 'Image', True)
+    render(os.path.join(HERE, 'centurion_world_preview.png'), 'World', True)
+    render(os.path.join(HERE, 'centurion_world_off_preview.png'), 'World', False)

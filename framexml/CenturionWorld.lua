@@ -1,7 +1,7 @@
--- CenturionWorld.lua: Video > Effects > Centurion World, the second page of
--- Centurion graphics, for what the client-tweaks DLL adds to the world itself:
+-- CenturionWorld.lua: Video Options > Centurion Graphics > World, the subpage of
+-- Centurion graphics for what the client-tweaks DLL adds to the world itself:
 -- lights (src/lighting.cpp), and the water, sky and fog to come. The first page
--- (CenturionGraphics.lua) is full; it keeps the master switch.
+-- (CenturionGraphics.lua) keeps the master switch and the Lighting and Image pages.
 --
 -- Each control is a CVar the DLL registers (gfxoptions.cpp, g_opts[]) before
 -- FrameXML loads. The DLL reads them every 250 ms and saves them to
@@ -23,19 +23,19 @@ local function Get(cvar)
 	end
 end
 
-if ( not VideoOptionsFrame or not VideoOptionsEffectsPanel or Get(MASTER) == nil
+if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
 	or Get("centurionPointLights") == nil ) then
 	return;
 end
 
 local panel = CreateFrame("Frame", "VideoOptionsCenturionWorldPanel", VideoOptionsFramePanelContainer);
-panel.name = "Centurion World";
-panel.parent = VideoOptionsEffectsPanel.name;
+panel.name = "World";
+panel.parent = VideoOptionsCenturionGraphicsPanel.name;
 panel:Hide();
 
 local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge");
 title:SetPoint("TOPLEFT", 16, -16);
-title:SetText("Centurion World");
+title:SetText("World");
 
 local subtitle = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall");
 subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8);
@@ -43,7 +43,7 @@ subtitle:SetPoint("RIGHT", panel, "RIGHT", -24, 0);
 subtitle:SetJustifyH("LEFT");
 subtitle:SetJustifyV("TOP");
 subtitle:SetHeight(24);
-subtitle:SetText("Lights and the world around you. Needs Centurion graphics on (Centurion Graphics page).");
+subtitle:SetText("Lights and the world around you. Needs Centurion graphics on (the page above).");
 
 local checks, sliders = {}, {};
 
@@ -140,10 +140,5 @@ panel:SetScript("OnShow", Refresh);
 
 OptionsFrame_AddCategory(VideoOptionsFrame, panel);
 
--- Listed under Effects without the player having to open its [+].
-for _, category in ipairs(VideoOptionsFrame.categoryList) do
-	if ( category.parent == VideoOptionsEffectsPanel.name ) then
-		category.hidden = false;
-	end
-end
-VideoOptionsFrame.categoryFrame:update();
+-- Listed under Centurion Graphics without the player having to open its [+].
+CenturionGraphics_ShowInList();
