@@ -287,6 +287,7 @@ int main()
     // a far-off "camera" and its view z is flipped in the shader, as a check that
     // both are worked out.
     g_lsReadGx = TestReadGx;
+    g_readDrawState = NULL;               // no client memory here
     unsigned lsDraws[2] = {}, lsT = 0, lsClears = 0;
     bool lsOk[2] = {};
     // a fully transparent texture: a blended caster drawn with it casts nothing

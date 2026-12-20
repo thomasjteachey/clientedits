@@ -195,6 +195,13 @@ static bool  g_ownDepth  = false;     // we replaced the automatic depth buffer
 static bool  g_saidNoDepth = false;
 static int   g_logLeft   = 0;
 static DWORD g_frameNo   = 0;
+static float g_drawView[16], g_drawCam[3];   // at the frame's last recorded world draw
+static bool  g_drawSeen = false;
+static float g_shadowCam[3];                 // when the game's shadow update ran
+// the view and camera position the world was drawn with (the last draw before
+// our pass); a pointer so the offline test, with no client, can leave it out
+static void ReadDrawState();
+static void (*g_readDrawState)() = ReadDrawState;
 static float g_outdoor   = 1.0f;      // smoothed 0..1
 static DWORD g_lastTick  = 0;
 
@@ -225,6 +232,21 @@ static double                  g_cqPrev[kCountKinds];
 static bool                    g_cqPrevOk = false;
 static int                     g_cqFollow = 0;       // frames still logged after a jump
 static double                  g_cqLast[kCountKinds];
+// what each counted frame was built from, printed when its count jumps
+struct FrameDiag {
+    float view[16], drawView[16];          // the view at our pass, at the last world draw
+    float camPass[3], camDraw[3], camShadow[3];
+    float center[2][3], radius[2];
+    float lsT[2][3];                        // the game's light space: its origin in the world
+    int   rel[2], ok[2];
+    unsigned lsDraws[2], capDraws, rDraws;
+    float depthA, depthB, sunV[3];
+    int   light, drawSeen;
+};
+static FrameDiag g_fd[kCountRing], g_fdPrev;
+static bool g_fdPrevOk = false;
+static DWORD g_fdPrevFrame = 0;
+
 static Reset_t                 g_realReset = NULL;
 static DWORD                   g_frameOrig = kFrameTarget;
 
@@ -674,6 +696,15 @@ static void ReleaseDrawRec(DrawRec& r)
     for (int s = 0; s < 4; ++s) RELEASE(r.vb[s]);
 }
 
+static void ReadDrawState()
+{
+    BYTE* gx = kGxDevice;
+    DWORD vi = gx ? *(DWORD*)(gx + kGx_ViewIndex) : kGx_ViewDepth;
+    if (vi < kGx_ViewDepth) memcpy(g_drawView, gx + kGx_ViewBase + vi * kGx_ViewStride, 64);
+    memcpy(g_drawCam, kCameraPos, 12);
+    g_drawSeen = true;
+}
+
 static void DropRecording()
 {
     size_t pos = 0;
@@ -750,6 +781,8 @@ static bool AppendDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim,
     r.layout = layout;
     r.alphaRef = (BYTE)(at && r.tex ? (ref > 255 ? 255 : ref) : 0);
     r.space = space;
+    if (!space && g_readDrawState)
+        g_readDrawState();
     RecHead h = { kRecDraw, 1, 0 };
     memcpy(g_cap + g_capLen, &h, sizeof(h));
     memcpy(g_cap + g_capLen + sizeof(h), &r, sizeof(r));
@@ -1534,6 +1567,7 @@ static void LightWindow()
 static void __cdecl SunShadowsHook()
 {
     g_colSun[0][0] = kAmbientColor; g_colSun[0][1] = kDirectColor;
+    memcpy(g_shadowCam, kCameraPos, 12);
     ((void(__cdecl*)())kSunShadows)();
     g_colSun[1][0] = kAmbientColor; g_colSun[1][1] = kDirectColor;
     LightWindow();
@@ -1829,6 +1863,23 @@ static void DrawFullScreen(IDirect3DDevice9* dev)
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
 }
 
+static void LogDiag(const char* tag, DWORD frame, const FrameDiag& f)
+{
+    LS_EVENT("  %s frame %lu: view fwd %.3f %.3f %.3f up %.3f %.3f %.3f t %.2f %.2f %.2f | at last world draw "
+             "fwd %.3f %.3f %.3f t %.2f %.2f %.2f%s | camera pass %.2f %.2f %.2f draw %.2f %.2f %.2f shadow update "
+             "%.2f %.2f %.2f", tag, frame, f.view[2], f.view[6], f.view[10], f.view[1], f.view[5], f.view[9],
+             f.view[12], f.view[13], f.view[14], f.drawView[2], f.drawView[6], f.drawView[10], f.drawView[12],
+             f.drawView[13], f.drawView[14], f.drawSeen ? "" : " (none)", f.camPass[0], f.camPass[1], f.camPass[2],
+             f.camDraw[0], f.camDraw[1], f.camDraw[2], f.camShadow[0], f.camShadow[1], f.camShadow[2]);
+    LS_EVENT("  %s frame %lu: cascades %.1f %.1f %.1f r %.1f / %.1f %.1f %.1f r %.1f; light %d, space 0 ok %d rel %d "
+             "origin %.1f %.1f %.1f draws %u, space 1 ok %d rel %d origin %.1f %.1f %.1f draws %u; recorded %u (%u "
+             "terrain); depth A %.6f B %.6f; sun view %.3f %.3f %.3f", tag, frame, f.center[0][0], f.center[0][1],
+             f.center[0][2], f.radius[0], f.center[1][0], f.center[1][1], f.center[1][2], f.radius[1], f.light,
+             f.ok[0], f.rel[0], f.lsT[0][0], f.lsT[0][1], f.lsT[0][2], f.lsDraws[0], f.ok[1], f.rel[1], f.lsT[1][0],
+             f.lsT[1][1], f.lsT[1][2], f.lsDraws[1], f.capDraws, f.rDraws, f.depthA, f.depthB, f.sunV[0], f.sunV[1],
+             f.sunV[2]);
+}
+
 // The counts of the frame this ring slot holds (issued kCountRing frames ago),
 // compared with the frame before: a sharp change is logged, with the next frames.
 static void HarvestCounts(int slot)
@@ -1841,6 +1892,7 @@ static void HarvestCounts(int slot)
         DWORD n = 0;
         if (!g_cq[k][slot] || g_cq[k][slot]->GetData(&n, sizeof(n), 0) != S_OK) {
             g_cqPrevOk = false;          // not ready: skip, and do not compare across the gap
+            g_fdPrevOk = false;
             return;
         }
         frac[k] = g_cqTotal[slot][k] ? (double)n / g_cqTotal[slot][k] : 0.0;
@@ -1856,8 +1908,15 @@ static void HarvestCounts(int slot)
         LS_EVENT("frame %lu: pixels darkened %.1f%% (was %.1f%%), contact-march hits %.1f%% (was %.1f%%), dark "
                  "occlusion %.1f%% (was %.1f%%)%s", g_cqFrame[slot], frac[2] * 100, g_cqPrev[2] * 100,
                  frac[0] * 100, g_cqPrev[0] * 100, frac[1] * 100, g_cqPrev[1] * 100, jump ? " JUMP" : "");
+        if (jump) {
+            if (g_fdPrevOk) LogDiag("before", g_fdPrevFrame, g_fdPrev);
+            LogDiag("this", g_cqFrame[slot], g_fd[slot]);
+        }
         g_cqFollow = jump ? 3 : g_cqFollow - 1;
     }
+    g_fdPrev = g_fd[slot];
+    g_fdPrevFrame = g_cqFrame[slot];
+    g_fdPrevOk = true;
     memcpy(g_cqPrev, frac, sizeof(frac));
     memcpy(g_cqLast, frac, sizeof(frac));
     g_cqPrevOk = true;
@@ -2006,6 +2065,31 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
     if (counting) {
         HarvestCounts(slot);
         g_cqFrame[slot] = g_frameNo;
+        FrameDiag& f = g_fd[slot];
+        memset(&f, 0, sizeof(f));
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                f.view[i * 4 + j] = in.viewToWorld[j * 4 + i];      // back to the view's own rows
+        for (int i = 0; i < 3; ++i) f.view[12 + i] = 0;
+        memcpy(f.drawView, g_drawView, sizeof(f.drawView));
+        f.drawSeen = g_drawSeen ? 1 : 0;
+        memcpy(f.camPass, in.viewToWorld + 12, 12);
+        memcpy(f.camDraw, g_drawCam, 12);
+        memcpy(f.camShadow, g_shadowCam, 12);
+        for (int c = 0; c < 2; ++c) {
+            memcpy(f.center[c], cas[c].centerW, 12);
+            f.radius[c] = cas[c].radius;
+            f.ok[c] = g_ls[c].ok ? 1 : 0;
+            f.rel[c] = g_ls[c].relative;
+            for (int i = 0; i < 3; ++i) f.lsT[c][i] = (float)g_ls[c].toWorld[12 + i];
+            f.lsDraws[c] = g_ls[c].draws;
+        }
+        f.capDraws = g_capDraws;
+        f.rDraws = g_capByLayout[kLayoutR];
+        f.depthA = in.depthA; f.depthB = in.depthB;
+        memcpy(f.sunV, in.sunV, 12);
+        f.light = LightCastersCover() ? 1 : 0;
+        g_drawSeen = false;
         dev->SetRenderTarget(0, rt);
         dev->SetViewport(&lowVp);
         dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
