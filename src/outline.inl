@@ -88,11 +88,12 @@ static void OutlineMaskDraw(IDirect3DDevice9* dev, D3DPRIMITIVETYPE p, INT base,
     DWORD blend = 0;
     dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
     if (blend) return;                 // glows, particles on the model, a stealthed unit
-    IDirect3DSurface9* rt = NULL, *bb = NULL;
+    IDirect3DSurface9* rt = NULL;
     if (FAILED(dev->GetRenderTarget(0, &rt)) || !rt) return;
     D3DSURFACE_DESC d = {};
-    // the back buffer only: not the shadow maps, portraits or reflections
-    if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb == rt &&
+    // the world's target only (the back buffer, or render scale's stand-in): not the shadow maps,
+    // portraits or reflections
+    if (RenderScale_IsWorldTarget(dev, rt) &&
         SUCCEEDED(rt->GetDesc(&d)) && d.MultiSampleType == D3DMULTISAMPLE_NONE && OutlineEnsureMask(dev, d)) {
         static const D3DRENDERSTATETYPE kRs[] = {
             D3DRS_COLORWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
@@ -128,7 +129,6 @@ static void OutlineMaskDraw(IDirect3DDevice9* dev, D3DPRIMITIVETYPE p, INT base,
         dev->SetViewport(&vp);
         for (int i = 0; i < n; ++i) dev->SetRenderState(kRs[i], saved[i]);
     }
-    if (bb) bb->Release();
     rt->Release();
 }
 
@@ -197,7 +197,8 @@ static void OutlineComposite(IDirect3DDevice9* dev)
     if (FAILED(dev->GetRenderTarget(0, &rt)) || !rt) return;
     D3DSURFACE_DESC d = {};
     rt->GetDesc(&d);
-    if (d.Width != g_maskW || d.Height != g_maskH || !EnsureObjects(dev, d) ||
+    // (under render scale the mask is smaller than the back buffer: sampled by uv)
+    if (!g_vs || !g_decl || !g_state ||
         (!g_psOutline && FAILED(dev->CreatePixelShader((const DWORD*)kPostFxOutlinePS, &g_psOutline)))) {
         rt->Release();
         return;

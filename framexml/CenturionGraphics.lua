@@ -4,7 +4,7 @@
 --
 --   Centurion Graphics   the master switch, view distance, grass and detail
 --     Lighting           ambient occlusion, sun and contact shadows (src/lighting.cpp)
---     Image              edges, the look of the frame and unit outlines (src/postfx.cpp)
+--     Image              edges, render scale, the look of the frame and unit outlines (src/postfx.cpp)
 --     World              lights, water, sky, fog (CenturionWorld.lua, loaded after this file)
 --
 -- Each control is a CVar the DLL registers (centurionGraphics in lighting.cpp,
@@ -374,7 +374,8 @@ local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Imag
 	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.60",
 	  centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
 	  centurionBloom = "1", centurionBloomAmount = "0.50",
-	  centurionBrightness = "50.00", centurionContrast = "50.00", centurionOutline = "1" });
+	  centurionBrightness = "50.00", centurionContrast = "50.00", centurionOutline = "1",
+	  centurionRenderScale = "100.00" });
 image.afterDefault = SyncGlow;
 
 -- Left column: edges
@@ -393,6 +394,21 @@ local brightness = image:Slider("Brightness", "centurionBrightness", "Brightness
 local contrast = image:Slider("Contrast", "centurionContrast", "Contrast",
 	"How far apart dark and light are. The middle leaves the picture as it is.", 0, 100, 1, sharpen, 4, -106);
 image.owners[brightness], image.owners[contrast] = master, master;
+
+-- Render scale (src/renderscale.cpp), on a DLL that has it: under Contrast.
+if ( Get("centurionRenderScale") ) then
+	local scale = image:Slider("RenderScale", "centurionRenderScale", "Render scale",
+		"Draws the world smaller and scales it back up with AMD FidelityFX Super Resolution 1.0: more "..
+		"frames per second for a slightly softer picture. The interface stays sharp.\n\n"..
+		"100% is off. About 77% is hard to tell apart, 50% is the fastest.\n\n"..
+		"With Sharpening on, its strength is used for the upscaled picture too.", 50, 100, 1, sharpen, 4, -150);
+	_G[scale:GetName().."Low"]:SetText("50%");
+	_G[scale:GetName().."High"]:SetText("100%");
+	image.owners[scale] = master;
+	scale:HookScript("OnValueChanged", function(self, value)
+		_G[self:GetName().."Text"]:SetText(format("Render scale: %d%%", math.floor(value + 0.5)));
+	end);
+end
 
 -- Right column: the look
 local look = image:Header("Look", edges, 200, 0);

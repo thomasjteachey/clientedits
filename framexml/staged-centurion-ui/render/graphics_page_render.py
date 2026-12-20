@@ -108,6 +108,8 @@ def page_image(c, on):
     slider(c, lx + 6, y + 16, 'Sharpening strength', '', 'Low', 'High', enabled=on, w=160)
     slider(c, lx + 6, y + 60, 'Brightness', '', 'Low', 'High', enabled=on, w=160)
     slider(c, lx + 6, y + 104, 'Contrast', '', 'Low', 'High', enabled=on, w=160)
+    slider(c, lx + 6, y + 148, 'Render scale', '77%', '50%', '100%', enabled=on, w=160)
+    assert y + 148 + 17 + 12 <= PY + PH, 'left column runs off the panel'
     section(c, rx + 2, hy, 'Look')
     y = hy + 18
     for label in ('Filmic tone mapping', 'Color grading', 'Auto exposure', 'Bloom'):

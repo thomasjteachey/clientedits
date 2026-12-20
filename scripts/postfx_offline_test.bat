@@ -17,7 +17,7 @@ call "%VCVARS%" >nul
 pushd "%~dp0.."
 if not exist out\postfx_test mkdir out\postfx_test
 cl /nologo /O2 /MT /W3 /EHsc /Fo:out\postfx_test\ /Fe:out\postfx_test\PostFxOfflineTest.exe ^
-   scripts\postfx_offline_test.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
+   scripts\postfx_offline_test.cpp src\renderscale.cpp /link /SUBSYSTEM:CONSOLE || (popd & exit /b 1)
 pushd out\postfx_test
 .\PostFxOfflineTest.exe
 set RC=!errorlevel!

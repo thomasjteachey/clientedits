@@ -33,6 +33,13 @@
 //       neighbours' range, so it cannot overshoot into halos.
 //   The UI is drawn afterwards, untouched: text and icons are never blurred.
 //
+// RENDER SCALE ([PostFX] RenderScale, 50..100; renderscale.cpp)
+//   Below 100 the world was drawn into smaller targets: the passes above run on
+//   that picture (without their sharpen), the real targets are put back, and
+//   FSR 1.0 brings it up to the back buffer: EASU into a full-size texture,
+//   then RCAS in place of our sharpen (Sharpen off: EASU alone). The outline's
+//   line is drawn after, at full size.
+//
 // SWITCH
 //   It follows the Video > Effects "Centurion graphics" box (the
 //   centurionGraphics CVar that lighting.cpp registers), polled every 250 ms;
@@ -41,7 +48,8 @@
 //   has its own [PostFX] key, set from Video > Effects > Centurion Graphics
 //   (gfxoptions.cpp writes the page's CVars to them; re-read when the ini
 //   changes): AntiAlias, Sharpen, SharpenAmount, ToneMap, ColorGrade, Bloom,
-//   BloomAmount, AutoExposure, Brightness, UserContrast, Outline (outline.inl); tuning keys under ReadSettings. On a multisampled back buffer the AA half
+//   BloomAmount, AutoExposure, Brightness, UserContrast, Outline (outline.inl), RenderScale; tuning keys under
+//   ReadSettings. On a multisampled back buffer the AA half
 //   stays off (the hardware already did it); sharpening still runs.
 //   [PostFX] Hooks = 0 leaves the call site alone.
 //
@@ -79,6 +87,7 @@
 #include "postfx.h"
 #include "postfx_shaders.h"
 #include "gfxoptions.h"
+#include "renderscale.h"
 
 // ------------------------------------------------------------------ client ABI
 static const DWORD kSiteWorldEnd     = 0x004F9281;
@@ -113,6 +122,8 @@ static int   g_exposure     = 1;
 static int   g_outline      = 1;       // the line around target and mouseover (outline.inl)
 static float g_brightness   = 50.0f;   // the page's sliders, 0..100, 50 = as drawn
 static float g_userContrast = 50.0f;
+static float g_renderScale  = 100.0f;  // percent; 100 = off
+static bool  g_scaleReady   = false;   // renderscale.cpp's client hooks are in
 static float g_bloomAmount  = 0.5f;    // the page's slider (0..1.5)
 static float g_bloomThresh  = 0.55f;   // linear brightness where bloom starts
 static float g_bloomKnee    = 0.25f;
@@ -172,6 +183,12 @@ static IDirect3DPixelShader9*       g_psLum   = NULL;
 static IDirect3DPixelShader9*       g_psAvg   = NULL;
 static IDirect3DPixelShader9*       g_psAdapt = NULL;
 static Reset_t                      g_realReset = NULL;
+static IDirect3DPixelShader9*       g_psEasu  = NULL;   // render scale: upscale
+static IDirect3DPixelShader9*       g_psRcas  = NULL;   // and sharpen
+static IDirect3DTexture9*           g_upTex   = NULL;   // the upscaled frame, full size
+static IDirect3DSurface9*           g_upSurf  = NULL;
+static UINT                         g_upW = 0, g_upH = 0;
+static bool                         g_saidScaled = false;
 
 // ------------------------------------------------------------------ helpers
 static void Log(const char* fmt, ...)
@@ -275,6 +292,7 @@ static void ReadSettings()
     g_outline       = GetPrivateProfileIntA("PostFX", "Outline", 1, g_ini) != 0;
     g_brightness    = IniFloat("Brightness", 50.0f, 0.0f, 100.0f);
     g_userContrast  = IniFloat("UserContrast", 50.0f, 0.0f, 100.0f);
+    g_renderScale   = IniFloat("RenderScale", 100.0f, 50.0f, 100.0f);
 }
 
 static bool AdjustOn()  { return g_brightness != 50.0f || g_userContrast != 50.0f; }
@@ -318,6 +336,8 @@ static void ReleaseFrameObjects()
     for (int i = 0; i < 2; ++i) { RELEASE(g_adS[i]); RELEASE(g_ad[i]); }
     g_adValid = false;
     RELEASE(g_state);
+    RELEASE(g_upSurf); RELEASE(g_upTex);
+    g_upW = g_upH = 0;
     OutlineReleaseFrame();
     g_w = g_h = 0;
     g_fmt = D3DFMT_UNKNOWN;
@@ -332,6 +352,7 @@ static void ReleaseAll()
     OutlineReleaseAll();
     RELEASE(g_psGrade); RELEASE(g_psPre); RELEASE(g_psDown); RELEASE(g_psUp);
     RELEASE(g_psLum); RELEASE(g_psAvg); RELEASE(g_psAdapt);
+    RELEASE(g_psEasu); RELEASE(g_psRcas);
 }
 
 static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
@@ -386,7 +407,8 @@ static bool MakeTarget(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt, IDi
     return true;
 }
 
-static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
+// The device, the shaders and the declaration (no frame-sized targets).
+static bool EnsureShaders(IDirect3DDevice9* dev)
 {
     if (dev != g_dev) {
         // A new device: its predecessor's objects went with it.
@@ -396,6 +418,7 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
         g_lum = NULL; g_lumS = NULL; g_avg = NULL; g_avgS = NULL;
         g_ad[0] = g_ad[1] = NULL; g_adS[0] = g_adS[1] = NULL; g_adValid = false;
         g_psGrade = g_psPre = g_psDown = g_psUp = g_psLum = g_psAvg = g_psAdapt = NULL;
+        g_psEasu = g_psRcas = NULL; g_upTex = NULL; g_upSurf = NULL; g_upW = g_upH = 0;
         g_blFmt = D3DFMT_UNKNOWN; g_lumFmt = D3DFMT_UNKNOWN;
         OutlineForget();
         g_w = g_h = 0;
@@ -429,13 +452,33 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
             FAILED(dev->CreatePixelShader((const DWORD*)kPostFxUpPS, &g_psUp)) ||
             FAILED(dev->CreatePixelShader((const DWORD*)kPostFxLumPS, &g_psLum)) ||
             FAILED(dev->CreatePixelShader((const DWORD*)kPostFxAvgPS, &g_psAvg)) ||
-            FAILED(dev->CreatePixelShader((const DWORD*)kPostFxAdaptPS, &g_psAdapt))) {
+            FAILED(dev->CreatePixelShader((const DWORD*)kPostFxAdaptPS, &g_psAdapt)) ||
+            FAILED(dev->CreatePixelShader((const DWORD*)kPostFxEasuPS, &g_psEasu)) ||
+            FAILED(dev->CreatePixelShader((const DWORD*)kPostFxRcasPS, &g_psRcas))) {
             Log("creating the shaders failed (needs shader model 3): post-processing off");
             ReleaseAll();
             g_failed = true;
             return false;
         }
     }
+    return true;
+}
+
+static bool EnsureState(IDirect3DDevice9* dev)
+{
+    if (!g_state && FAILED(dev->CreateStateBlock(D3DSBT_ALL, &g_state))) {
+        Log("CreateStateBlock failed: post-processing off");
+        g_failed = true;
+        return false;
+    }
+    return true;
+}
+
+// The frame copy, sized like the target the passes run on.
+static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
+{
+    if (!EnsureShaders(dev))
+        return false;
     D3DFORMAT fmt = (d.Format == D3DFMT_X8R8G8B8 || d.Format == D3DFMT_A8R8G8B8) ? d.Format : D3DFMT_A8R8G8B8;
     if (!g_tex || g_w != d.Width || g_h != d.Height || g_fmt != fmt) {
         ReleaseFrameObjects();
@@ -447,12 +490,7 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
         }
         g_w = d.Width; g_h = d.Height; g_fmt = fmt;
     }
-    if (!g_state && FAILED(dev->CreateStateBlock(D3DSBT_ALL, &g_state))) {
-        Log("CreateStateBlock failed: post-processing off");
-        g_failed = true;
-        return false;
-    }
-    return true;
+    return EnsureState(dev);
 }
 
 // The grading half's own targets, made when first needed; a part whose targets
@@ -712,6 +750,101 @@ static bool RunPass(IDirect3DDevice9* dev, bool aa, bool sharpen)
     return SUCCEEDED(hr);
 }
 
+// ------------------------------------------------------------------ upscale
+// The full-screen draw states shared with the pass above (the state block holds
+// the game's).
+static void UpscaleStates(IDirect3DDevice9* dev)
+{
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    dev->SetVertexDeclaration(g_decl);
+    dev->SetVertexShader(g_vs);
+}
+
+// RCAS's strength from the sharpening slider: its default 0.6 is FSR's own
+// recommended 0.2 stops (0.87), the top of the slider is the full filter.
+static float RcasStrength()
+{
+    float a = g_sharpenAmount;
+    float s = a <= 0.6f ? a / 0.6f * 0.87f : 0.87f + (a - 0.6f) / 0.9f * 0.13f;
+    return s < 0 ? 0 : s > 1 ? 1 : s;
+}
+
+// Put the real targets back and bring the scaled world up to the back buffer:
+// EASU, then RCAS when sharpening is on. Anything missing: a bilinear stretch.
+static bool Upscale(IDirect3DDevice9* dev)
+{
+    IDirect3DTexture9* scene = RenderScale_Scene();
+    RenderScale_End(false);
+    IDirect3DSurface9* rt = NULL;
+    if (!scene || FAILED(dev->GetRenderTarget(0, &rt)) || !rt)
+        return false;
+    D3DSURFACE_DESC d = {}, sd = {};
+    rt->GetDesc(&d);
+    scene->GetLevelDesc(0, &sd);
+    bool rcas = g_sharpen && g_sharpenAmount > 0;
+    bool ready = EnsureShaders(dev) && EnsureState(dev);
+    if (ready && rcas && (!g_upTex || g_upW != d.Width || g_upH != d.Height)) {
+        RELEASE(g_upSurf); RELEASE(g_upTex);
+        D3DFORMAT fmt = d.Format == D3DFMT_X8R8G8B8 ? d.Format : D3DFMT_A8R8G8B8;
+        if (MakeTarget(dev, d.Width, d.Height, fmt, &g_upTex, &g_upSurf)) {
+            g_upW = d.Width; g_upH = d.Height;
+        } else {
+            rcas = false;
+        }
+    }
+    bool drew = false;
+    if (ready) {
+        g_state->Capture();
+        UpscaleStates(dev);
+        float easu[4] = { (float)sd.Width, (float)sd.Height, 1.0f / sd.Width, 1.0f / sd.Height };
+        dev->SetPixelShader(g_psEasu);
+        dev->SetPixelShaderConstantF(0, easu, 1);
+        Sampler(dev, 0, scene, false);
+        HRESULT hr = DrawFull(dev, rcas ? g_upSurf : rt, d.Width, d.Height);
+        if (rcas && SUCCEEDED(hr)) {
+            float c[4] = { 1.0f / d.Width, 1.0f / d.Height, RcasStrength(), 0 };
+            dev->SetPixelShader(g_psRcas);
+            dev->SetPixelShaderConstantF(0, c, 1);
+            Sampler(dev, 0, g_upTex, false);
+            hr = DrawFull(dev, rt, d.Width, d.Height);
+        }
+        drew = SUCCEEDED(hr);
+        dev->SetTexture(0, NULL);
+        dev->SetRenderTarget(0, rt);
+        g_state->Apply();
+        // as after the main pass: tell the device hooks what the shaders are now
+        IDirect3DVertexShader9* vs = NULL;
+        if (SUCCEEDED(dev->GetVertexShader(&vs))) { dev->SetVertexShader(vs); if (vs) vs->Release(); }
+        IDirect3DPixelShader9* ps = NULL;
+        if (SUCCEEDED(dev->GetPixelShader(&ps))) { dev->SetPixelShader(ps); if (ps) ps->Release(); }
+    }
+    if (!drew) {
+        IDirect3DSurface9* src = NULL;
+        if (SUCCEEDED(scene->GetSurfaceLevel(0, &src))) {
+            dev->StretchRect(src, NULL, rt, NULL, D3DTEXF_LINEAR);
+            src->Release();
+        }
+    }
+    rt->Release();
+    if (drew && !g_saidScaled) {
+        g_saidScaled = true;
+        Log("render scale: %ux%u -> %ux%u, RCAS %s", sd.Width, sd.Height, d.Width, d.Height, rcas ? "on" : "off");
+    }
+    return drew;
+}
+
 #include "outline.inl"
 
 static void OutlineReleaseFrame()
@@ -750,40 +883,41 @@ static void Poll()
             g_iniTime = t;
             ReadSettings();
             Log("ini changed: AntiAlias %d, Sharpen %d (%.2f), ToneMap %d, ColorGrade %d (%.2f), Bloom %d (%.2f), "
-                "AutoExposure %d", g_aa, g_sharpen, g_sharpenAmount, g_tone, g_grade, g_gradeAmount, g_bloom,
-                g_bloomAmount, g_exposure);
+                "AutoExposure %d, RenderScale %.0f", g_aa, g_sharpen, g_sharpenAmount, g_tone, g_grade, g_gradeAmount,
+                g_bloom, g_bloomAmount, g_exposure, g_renderScale);
         }
     }
+    // the next frame's world (renderscale.cpp): only with Centurion graphics on
+    RenderScale_SetScale(g_scaleReady && g_active && !g_failed ? g_renderScale / 100.0f : 1.0f);
 }
 
 static void __cdecl WorldEndHook()
 {
-    ((void(__cdecl*)())kWorldEffects)();
-    if (g_failed)
+    ((void(__cdecl*)())kWorldEffects)();   // (under render scale: still in the scaled targets)
+    if (g_failed) {
+        RenderScale_SetScale(1.0f);
+        RenderScale_End(true);
         return;
+    }
     __try {
         Poll();
-        if (!g_active || !AnyOn()) {
+        bool scaled = RenderScale_Active();
+        if (!scaled && (!g_active || !AnyOn())) {
             OutlineEndFrame();
             return;
         }
         BYTE* gx = *(BYTE**)kGxDevicePtr;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev->TestCooperativeLevel() != D3D_OK)
-            return;
-        bool drew = RunPass(dev, g_aa != 0, g_sharpen != 0);
+            return;                        // renderscale.cpp closes a redirect left open
+        // RCAS does the sharpening of a scaled frame, after the upscale
+        bool drew = g_active && RunPass(dev, g_aa != 0, g_sharpen != 0 && !scaled);
+        if (scaled)
+            drew = Upscale(dev) || drew;
         // after the anti-aliasing: the line stays crisp. The device is taken
         // here too, so the outline works with every other part switched off.
-        if (g_outline) {
-            IDirect3DSurface9* rt = NULL;
-            D3DSURFACE_DESC d = {};
-            if (dev != g_dev && SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt) {
-                rt->GetDesc(&d);
-                EnsureObjects(dev, d);
-                rt->Release();
-            }
+        if (g_active && g_outline && EnsureShaders(dev) && EnsureState(dev))
             OutlineComposite(dev);
-        }
         OutlineEndFrame();
         if (drew && !g_saidRun) {
             g_saidRun = true;
@@ -793,6 +927,7 @@ static void __cdecl WorldEndHook()
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_failed = true;
+        RenderScale_SetScale(1.0f);
         Log("fault in the pass (0x%08lX): post-processing off for this session", GetExceptionCode());
     }
 }
@@ -821,4 +956,5 @@ void PostFx_Install()
         "AutoExposure %d)", kSiteWorldEnd, kCVarName, g_active ? "on" : "off", g_aa, g_sharpen, g_tone, g_grade,
         g_bloom, g_exposure);
     OutlineInstall();
+    g_scaleReady = RenderScale_Install(g_dir);
 }

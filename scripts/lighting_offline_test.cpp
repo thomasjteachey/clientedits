@@ -192,6 +192,7 @@ int main(int argc, char** argv)
         return 2;
     }
     // as CreateDeviceHook does for the client's device
+    RenderScale_HookDevice(dev);
     HookShadowDevice(dev);
     if (!g_smHooked) { printf("could not hook the device\n"); return 2; }
 
@@ -786,6 +787,37 @@ int main(int argc, char** argv)
     // composite*.bmp: the multiplier over the whole frame; terms.bmp: pass 1
     // (R = AO, G = contact visibility, B = N.L, A = hit)
     low->Release(); out->Release();
+    // render scale: its hooks sit under lighting's, so the depth tracker keeps
+    // the client's own surface through a redirect and a pass restoring ours
+    {
+        printf("render scale under the depth tracker\n");
+        IDirect3DSurface9* bb = NULL, *cur = NULL, *scaled = NULL;
+        dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+        dev->SetRenderTarget(0, bb);
+        dev->SetDepthStencilSurface(depth);
+        RenderScale_SetScale(0.5f);
+        Check("redirected over lighting's hooks", RenderScale_Begin(dev), 1.0f);
+        Check("tracker still on the world depth after the swap", g_curDepth == g_depthSurf, 0.0f);
+        dev->GetDepthStencilSurface(&scaled);
+        Check("a pass reads the scaled depth", scaled != depth, 0.0f);
+        dev->SetDepthStencilSurface(NULL);
+        dev->SetDepthStencilSurface(scaled);            // as a pass puts back what it read
+        Check("restoring it counts as the world depth", g_curDepth == g_depthSurf, 0.0f);
+        dev->SetRenderTarget(0, bb);
+        dev->SetDepthStencilSurface(depth);             // as the client after a texture target
+        dev->GetDepthStencilSurface(&cur);
+        Check("the client's depth binds the scaled one", cur == scaled, 0.0f);
+        cur->Release();
+        scaled->Release();
+        RenderScale_End(false);
+        dev->GetDepthStencilSurface(&cur);
+        Check("real depth back after the redirect", cur == depth && g_curDepth == g_depthSurf, 0.0f);
+        cur->Release();
+        bb->Release();
+        RenderScale_SetScale(1.0f);
+        RenderScale_Begin(dev);                         // gives the targets back
+    }
+
     printf("\n%s (%d failure%s)\n", g_failures ? "FAILED" : "ALL PASS", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

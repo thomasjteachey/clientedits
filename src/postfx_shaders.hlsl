@@ -321,3 +321,134 @@ float4 PS_Outline(float2 uv : TEXCOORD0) : COLOR
     float3 col = edge.r >= edge.g ? float3(1.0, 0.78, 0.15) : float3(0.75, 0.9, 1.0);
     return float4(col, max(edge.r, edge.g) * 0.95);
 }
+
+// ---------------------------------------------------------------- render scale
+// FSR 1.0 (renderscale.cpp draws the world smaller; this brings it back up):
+// EASU, the edge-adaptive 12-tap upscale, then RCAS, its contrast-adaptive
+// sharpening, at the output size. Ported to ps_3_0 from AMD FidelityFX FSR 1's
+// ffx_fsr1.h (Copyright (c) 2021 Advanced Micro Devices, Inc., MIT licence:
+// use, copy, modify and distribute freely, this notice kept; provided "as is",
+// without warranty of any kind). D3D9 has no Gather: 12 point samples.
+//
+//      b c        the kernel, in input texels around the pixel's position:
+//    e f g h      'f' is the texel up and left of it
+//    i j k l
+//      n o
+
+float4 cEasu : register(c0);   // input w, h, 1/w, 1/h
+
+// one of the four directions/lengths, weighted bilinearly
+void EasuSet(inout float2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE)
+{
+    //     A
+    //   B C D
+    //     E
+    float lenX = 1.0 / max(max(abs(lD - lC), abs(lC - lB)), 1.0 / 32768.0);
+    float dirX = lD - lB;
+    lenX = saturate(abs(dirX) * lenX);
+    float lenY = 1.0 / max(max(abs(lE - lC), abs(lC - lA)), 1.0 / 32768.0);
+    float dirY = lE - lA;
+    lenY = saturate(abs(dirY) * lenY);
+    dir += float2(dirX, dirY) * w;
+    len += (lenX * lenX + lenY * lenY) * w;
+}
+
+void EasuTap(inout float3 aC, inout float aW, float2 off, float2 dir, float2 len2, float lob, float clp, float3 c)
+{
+    float2 v = float2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len2;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4 * d2 - 1;
+    float wA = lob * d2 - 1;
+    wB *= wB;
+    wA *= wA;
+    wB = 25.0 / 16.0 * wB - (25.0 / 16.0 - 1);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+float3 EasuFetch(float2 fp, float x, float y)
+{
+    return tex2Dlod(Frame, float4((fp + float2(x, y) + 0.5) * cEasu.zw, 0, 0)).rgb;
+}
+
+float EasuLuma(float3 c) { return c.r * 0.5 + c.g + c.b * 0.5; }
+
+float4 PS_Easu(float2 uv : TEXCOORD0) : COLOR
+{
+    float2 pp = uv * cEasu.xy - 0.5;
+    float2 fp = floor(pp);
+    pp -= fp;
+    float3 b = EasuFetch(fp, 0, -1), c = EasuFetch(fp, 1, -1);
+    float3 e = EasuFetch(fp, -1, 0), f = EasuFetch(fp, 0, 0), g = EasuFetch(fp, 1, 0), h = EasuFetch(fp, 2, 0);
+    float3 i = EasuFetch(fp, -1, 1), j = EasuFetch(fp, 0, 1), k = EasuFetch(fp, 1, 1), l = EasuFetch(fp, 2, 1);
+    float3 n = EasuFetch(fp, 0, 2), o = EasuFetch(fp, 1, 2);
+    float bL = EasuLuma(b), cL = EasuLuma(c), eL = EasuLuma(e), fL = EasuLuma(f), gL = EasuLuma(g),
+          hL = EasuLuma(h), iL = EasuLuma(i), jL = EasuLuma(j), kL = EasuLuma(k), lL = EasuLuma(l),
+          nL = EasuLuma(n), oL = EasuLuma(o);
+
+    float2 dir = 0;
+    float len = 0;
+    EasuSet(dir, len, (1 - pp.x) * (1 - pp.y), bL, eL, fL, gL, jL);
+    EasuSet(dir, len, pp.x * (1 - pp.y),       cL, fL, gL, hL, kL);
+    EasuSet(dir, len, (1 - pp.x) * pp.y,       fL, iL, jL, kL, nL);
+    EasuSet(dir, len, pp.x * pp.y,             gL, jL, kL, lL, oL);
+
+    float dirR = dot(dir, dir);
+    bool zro = dirR < 1.0 / 32768.0;
+    dirR = zro ? 1.0 : rsqrt(dirR);
+    dir.x = zro ? 1.0 : dir.x;
+    dir *= dirR;
+    len *= 0.5;
+    len *= len;
+    float stretch = dot(dir, dir) / max(max(abs(dir.x), abs(dir.y)), 1.0 / 32768.0);
+    float2 len2 = float2(1 + (stretch - 1) * len, 1 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    float3 mn = min(min(f, g), min(j, k));
+    float3 mx = max(max(f, g), max(j, k));
+    float3 aC = 0;
+    float aW = 0;
+    EasuTap(aC, aW, float2( 0, -1) - pp, dir, len2, lob, clp, b);
+    EasuTap(aC, aW, float2( 1, -1) - pp, dir, len2, lob, clp, c);
+    EasuTap(aC, aW, float2(-1,  1) - pp, dir, len2, lob, clp, i);
+    EasuTap(aC, aW, float2( 0,  1) - pp, dir, len2, lob, clp, j);
+    EasuTap(aC, aW, float2( 0,  0) - pp, dir, len2, lob, clp, f);
+    EasuTap(aC, aW, float2(-1,  0) - pp, dir, len2, lob, clp, e);
+    EasuTap(aC, aW, float2( 1,  1) - pp, dir, len2, lob, clp, k);
+    EasuTap(aC, aW, float2( 2,  1) - pp, dir, len2, lob, clp, l);
+    EasuTap(aC, aW, float2( 2,  0) - pp, dir, len2, lob, clp, h);
+    EasuTap(aC, aW, float2( 1,  0) - pp, dir, len2, lob, clp, g);
+    EasuTap(aC, aW, float2( 1,  2) - pp, dir, len2, lob, clp, o);
+    EasuTap(aC, aW, float2( 0,  2) - pp, dir, len2, lob, clp, n);
+    return float4(min(mx, max(mn, aC / aW)), 1);      // no ringing past the four nearest
+}
+
+float4 cRcas : register(c0);   // 1/w, 1/h, sharpness 0..1
+
+float4 PS_Rcas(float2 uv : TEXCOORD0) : COLOR
+{
+    //   b
+    // d e f
+    //   h
+    float3 b = Tap(uv + float2(0, -cRcas.y));
+    float3 d = Tap(uv + float2(-cRcas.x, 0));
+    float3 e = Tap(uv);
+    float3 f = Tap(uv + float2(cRcas.x, 0));
+    float3 h = Tap(uv + float2(0, cRcas.y));
+    float bL = EasuLuma(b), dL = EasuLuma(d), eL = EasuLuma(e), fL = EasuLuma(f), hL = EasuLuma(h);
+    // less on a lone noisy pixel
+    float rangeL = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+    float nz = saturate(abs(0.25 * (bL + dL + fL + hL) - eL) / max(rangeL, 1.0 / 32768.0));
+    nz = 1 - 0.5 * nz;
+
+    float3 mn = min(min(b, d), min(f, h));
+    float3 mx = max(max(b, d), max(f, h));
+    // how much sharpening before a channel would clip
+    float3 hitMin = min(mn, e) / max(4 * mx, 1.0 / 32768.0);
+    float3 hitMax = (1 - max(mx, e)) / min(4 * mn - 4, -1.0 / 32768.0);
+    float3 lobeRgb = max(-hitMin, hitMax);
+    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRgb.r, max(lobeRgb.g, lobeRgb.b)), 0)) * cRcas.z * nz;
+    return float4((lobe * (b + d + f + h) + e) / (4 * lobe + 1), 1);
+}

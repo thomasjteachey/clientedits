@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "renderscale",
+  "stage": "/tmp/renderscale-pub/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "8a3c5e6a73242ce2def8456a6296c0ef"
+  }
+}
