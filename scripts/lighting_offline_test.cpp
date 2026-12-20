@@ -226,10 +226,9 @@ int main(int argc, char** argv)
         float rows[16] = { 1, 0, 0, 0,   0, 0, 1, 0,   0, 1, 0, 0,   100, 0, 0, 1 };   // view x = world x, view z = world y
         memcpy(fi.viewToWorld, rows, sizeof(rows));
         fi.farLimit = 1000.0f;
-        int cur = g_spCur ^ 1;
-        g_spN[cur] = 1;
-        g_sp[cur][0].w[0] = 110.0f; g_sp[cur][0].w[1] = 20.0f; g_sp[cur][0].w[2] = 5.0f;
-        g_sp[cur][0].col[0] = g_sp[cur][0].col[1] = g_sp[cur][0].col[2] = 1.0f; g_sp[cur][0].r = 6.0f;
+        g_spSmN = 1;
+        g_spSm[0].w[0] = 110.0f; g_spSm[0].w[1] = 20.0f; g_spSm[0].w[2] = 5.0f;
+        g_spSm[0].col[0] = g_spSm[0].col[1] = g_spSm[0].col[2] = 1.0f; g_spSm[0].r = 6.0f;
         bool spOk = g_spOk; g_spOk = true;
         PlUse use[4];
         int n = SpPrepare(fi, use, 0, 4);
@@ -238,9 +237,36 @@ int main(int argc, char** argv)
               fabsf(use[0].v[1] - 5.0f) < 0.01f, n ? use[0].v[2] : -1.0f);
         float fall = n ? 1.0f / (use[0].att[0] + use[0].att[2] * 36.0f) : 0;
         Check("spell light: falls to 2% at its radius", n && fabsf(fall - 0.02f) < 0.002f, fall);
-        g_sp[cur][0].w[1] = -20.0f;                          // behind the camera
+        g_spSm[0].w[1] = -20.0f;                             // behind the camera
         Check("spell light: behind the camera is left out", SpPrepare(fi, use, 0, 4) == 0, 0.0f);
-        g_spN[cur] = 0; g_spOk = spOk;
+        g_spSmN = 0; g_spOk = spOk;
+
+        // a sparkly shoulder emitter: on one frame, off the next, its centre
+        // jumping half a yard. Held over time, the light stays steady.
+        {
+            const float cam[3] = { 0, 0, 0 };
+            g_spSmN = 0;
+            float lo = 1e9f, hi = -1e9f, xlo = 1e9f, xhi = -1e9f;
+            for (int f = 0; f < 240; ++f) {
+                SpLight s = {};
+                s.w[0] = 5.0f + ((f % 3) ? 0.5f : 0.0f); s.w[1] = 3.0f; s.w[2] = 1.5f;
+                s.col[0] = 1.2f; s.col[1] = 0.6f; s.col[2] = 0.2f; s.r = 8.0f;
+                SpSmooth(&s, (f & 1) ? 1 : 0, 1.0f / 60.0f, cam);
+                if (f >= 120 && g_spSmN == 1) {
+                    lo = g_spSm[0].col[0] < lo ? g_spSm[0].col[0] : lo;
+                    hi = g_spSm[0].col[0] > hi ? g_spSm[0].col[0] : hi;
+                    xlo = g_spSm[0].w[0] < xlo ? g_spSm[0].w[0] : xlo;
+                    xhi = g_spSm[0].w[0] > xhi ? g_spSm[0].w[0] : xhi;
+                }
+            }
+            Check("spell light: a flickering emitter gives one held light", g_spSmN == 1, (float)g_spSmN);
+            Check("spell light: ... whose brightness barely moves (< 15%)", hi > 0 && (hi - lo) / hi < 0.15f,
+                  hi > 0 ? (hi - lo) / hi : -1.0f);
+            Check("spell light: ... and whose centre barely moves (< 0.3 yd)", xhi - xlo < 0.3f, xhi - xlo);
+            for (int f = 0; f < 120; ++f) SpSmooth(NULL, 0, 1.0f / 60.0f, cam);
+            Check("spell light: gone once its emitter stops", g_spSmN == 0, (float)g_spSmN);
+            g_spSmN = 0;
+        }
 
         // a full list (an arena of torches 230 yd off): a near torch still gets in,
         // in place of the farthest, whatever order the game draws them in

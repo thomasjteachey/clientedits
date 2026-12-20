@@ -1606,6 +1606,75 @@ static void SpAdd(const SpLight& L, const float* cam)
     ++g_spLit;
 }
 
+// The lights the pass draws: each frame's list eased in over time. A frame's
+// list is rebuilt from scratch from the particles alive in it, so a sparkly
+// emitter (glowing shoulders, a weapon enchant) gave a light whose brightness
+// and centre jumped every frame: it flickered hard (owner 12-20). A new light
+// joins the one it matches (within kSpMatch yd) and the colour eases toward
+// the frame's; a light no frame names any more fades out instead of vanishing.
+static SpLight   g_spSm[kSpCap];
+static int       g_spSmN = 0;
+static const float kSpMatch = 2.0f;
+
+// Pure: the offline test calls it. dt in seconds.
+static void SpSmooth(const SpLight* raw, int n, float dt, const float* cam)
+{
+    if (!(dt > 0.0f)) dt = 0.0f;
+    if (dt > 0.25f) dt = 0.25f;
+    float aPos  = 1.0f - expf(-dt * 20.0f);   // follows a moving caster closely
+    float aRise = 1.0f - expf(-dt * 8.0f);    // brightens over ~1/8 s
+    float aFall = 1.0f - expf(-dt * 5.0f);    // dims over ~1/5 s
+    bool used[kSpCap] = {};
+    bool seen[kSpCap] = {};
+    // each held light takes the nearest of the frame's within reach
+    for (int j = 0; j < g_spSmN; ++j) {
+        SpLight& h = g_spSm[j];
+        int best = -1;
+        float bestD = kSpMatch * kSpMatch;
+        for (int i = 0; i < n; ++i) {
+            if (used[i]) continue;
+            float dx = raw[i].w[0] - h.w[0], dy = raw[i].w[1] - h.w[1], dz = raw[i].w[2] - h.w[2];
+            float d = dx * dx + dy * dy + dz * dz;
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        if (best < 0) continue;
+        used[best] = seen[j] = true;
+        const SpLight& L = raw[best];
+        for (int k = 0; k < 3; ++k) {
+            h.w[k] += (L.w[k] - h.w[k]) * aPos;
+            float a = L.col[k] > h.col[k] ? aRise : aFall;
+            h.col[k] += (L.col[k] - h.col[k]) * a;
+        }
+        h.r += (L.r - h.r) * aRise;
+    }
+    // the rest fade; gone when too faint to see
+    int w = 0;
+    for (int j = 0; j < g_spSmN; ++j) {
+        SpLight h = g_spSm[j];
+        if (!seen[j]) for (int k = 0; k < 3; ++k) h.col[k] -= h.col[k] * aFall;
+        float m = h.col[0] > h.col[1] ? h.col[0] : h.col[1];
+        if (h.col[2] > m) m = h.col[2];
+        if (m > 0.02f) g_spSm[w++] = h;
+    }
+    g_spSmN = w;
+    // the frame's new ones start faint; full, the farthest held one gives way
+    for (int i = 0; i < n; ++i) {
+        if (used[i]) continue;
+        SpLight L = raw[i];
+        for (int k = 0; k < 3; ++k) L.col[k] *= aRise;
+        if (g_spSmN < kSpCap) { g_spSm[g_spSmN++] = L; continue; }
+        int drop = -1;
+        float farD = -1.0f;
+        for (int j = 0; j < g_spSmN; ++j) {
+            float dx = g_spSm[j].w[0] - cam[0], dy = g_spSm[j].w[1] - cam[1], dz = g_spSm[j].w[2] - cam[2];
+            float d = dx * dx + dy * dy + dz * dz;
+            if (d > farD) { farD = d; drop = j; }
+        }
+        float dx = L.w[0] - cam[0], dy = L.w[1] - cam[1], dz = L.w[2] - cam[2];
+        if (drop >= 0 && dx * dx + dy * dy + dz * dz < farD) g_spSm[drop] = L;
+    }
+}
+
 // The samples waiting for this draw -> one light per emitter.
 static void SpCollect()
 {
@@ -1715,6 +1784,18 @@ static HRESULT __stdcall PresentHook(IDirect3DDevice9* d, const RECT* a, const R
     g_plCount = 0;                     // point lights: a new frame's list
     g_spCur ^= 1;                      // spell lights: this frame's become the next pass's
     g_spN[g_spCur] = 0;
+    {
+        static LARGE_INTEGER s_last = {};
+        LARGE_INTEGER now, freq;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        float dt = s_last.QuadPart ? (float)((double)(now.QuadPart - s_last.QuadPart) / (double)freq.QuadPart) : 0.0f;
+        s_last = now;
+        float cam[3] = { 0, 0, 0 };
+        if (Finite(kCameraPos, 3)) memcpy(cam, kCameraPos, 12);
+        if (g_spOn && g_spOk) SpSmooth(g_sp[g_spCur ^ 1], g_spN[g_spCur ^ 1], dt, cam);
+        else g_spSmN = 0;
+    }
     g_spFillN = g_spSampN = 0;
     // a recording the game's shadow scene started this frame (it ran after our
     // pass) is kept: the frame it belongs to is the next one
@@ -3315,8 +3396,8 @@ static int PlPrepare(const FrameInputs& in, PlUse* use, int cap)
 static int SpPrepare(const FrameInputs& in, PlUse* use, int n, int cap)
 {
     if (!g_spOn || !g_spOk) return n;
-    const SpLight* list = g_sp[g_spCur ^ 1];
-    int count = g_spN[g_spCur ^ 1];
+    const SpLight* list = g_spSm;
+    int count = g_spSmN;
     const float* M = in.viewToWorld;
     for (int i = 0; i < count; ++i) {
         const SpLight& s = list[i];
@@ -3377,7 +3458,7 @@ static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, cons
 {
     g_plLastUsed = 0;
     g_spRefP0 = in.proj[0]; g_spRefP5 = in.proj[5];   // what spell lights count as the world camera
-    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f || !(g_plCount || g_spN[g_spCur ^ 1]))
+    if (!g_plOn || g_plMax <= 0 || !g_psPl || g_plStrength <= 0.0f || !(g_plCount || g_spSmN))
         return;
     PlUse use[32];
     int cap = g_plMax < 32 ? g_plMax : 32;
@@ -3387,7 +3468,7 @@ static void RenderPointLights(IDirect3DDevice9* dev, const FrameInputs& in, cons
         Log("frame %lu: point lights: %d harvested (%u harvests, %u dropped), %d in another camera, %d drawn%s; "
             "spell lights: %d last frame (%u emitters, %u lit, %u other camera, %u fills%s)",
             g_frameNo, g_plCount, g_plHarvests, g_plDropped, g_plLastOther, n,
-            n ? "" : " (none in reach)", g_spN[g_spCur ^ 1], g_spEmitters, g_spLit, g_spOtherCam, g_spFills,
+            n ? "" : " (none in reach)", g_spSmN, g_spEmitters, g_spLit, g_spOtherCam, g_spFills,
             g_spOk ? "" : ", not hooked");
     if (!n) return;
     // the frame's colour back to a surface colour: what the sun and sky light it with
@@ -3463,7 +3544,7 @@ static void PublishVolume(const FrameInputs& in, const Cascade* cas, bool map, i
     v.sunCol[0] = ((c >> 16) & 255) / 255.0f; v.sunCol[1] = ((c >> 8) & 255) / 255.0f; v.sunCol[2] = (c & 255) / 255.0f;
     float up = in.sunW[2] * 5.0f;
     v.sunWeight = (up < 0 ? 0 : up > 1 ? 1 : up) * g_outdoor;
-    if (g_plOn && g_plMax > 0 && (g_plCount || g_spN[g_spCur ^ 1])) {
+    if (g_plOn && g_plMax > 0 && (g_plCount || g_spSmN)) {
         PlUse use[16];
         int n = SpPrepare(in, use, PlPrepare(in, use, 16), 16);
         for (int i = 0; i < n; ++i) {
