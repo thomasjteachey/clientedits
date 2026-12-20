@@ -183,7 +183,8 @@ static int   g_indoorShadows = 0;
 static int   g_smEnabled     = 1;     // the sun shadow map (replaces the client's own)
 static int   g_smSize        = 2048;  // texels per cascade side
 static int   g_smCascades    = 2;
-static float g_smSplit       = 25.0f;   // view depth where the far cascade takes over (yards)
+static float g_smSplit       = 40.0f;   // view depth where the far cascade takes over (yards)
+static float g_smBlend       = 0.6f;    // the last part of the near cascade (of the split) mixed into the far one
 static float g_smDistance    = 150.0f;  // no map shadow beyond this view depth (yards)
 static int   g_smDynamic     = 0;       // 1 = replay draws that read dynamic buffers too
 static float g_smReach       = 120.0f;  // casters this far towards the sun beyond a cascade (yards)
@@ -385,7 +386,8 @@ static void ReadSettings()
     g_smEnabled     = IniInt  ("ShadowMap",       1,     0, 1);
     g_smSize        = IniInt  ("ShadowMapSize",   2048,  512, 4096);
     g_smCascades    = IniInt  ("ShadowCascades",  2,     1, 2);
-    g_smSplit       = IniFloat("ShadowSplit",     25.0f, 2.0f, 500.0f);
+    g_smSplit       = IniFloat("ShadowSplit",     40.0f, 2.0f, 500.0f);
+    g_smBlend       = IniFloat("ShadowBlend",     0.6f,  0.0f, 0.95f);
     g_smDistance    = IniFloat("ShadowDistance",  150.0f, 10.0f, 1000.0f);
     g_smReach       = IniFloat("ShadowReach",     120.0f, 0.0f, 1000.0f);
     g_smBias        = IniFloat("ShadowBias",      0.05f, 0.0f, 2.0f);
@@ -2502,7 +2504,7 @@ static bool RenderLighting(IDirect3DDevice9* dev, IDirect3DSurface9* depth, IDir
         { split, distance, distance * 0.85f, map ? 1.0f : 0.0f },
         { (float)g_smW, (float)g_smH, g_smW ? 1.0f / g_smW : 0.0f, g_smH ? 1.0f / g_smH : 0.0f },
         { use[0].texelYards, use[1].texelYards, use[0].biasDepth, use[1].biasDepth },
-        { g_smNormalOffset, (float)cascades, 0.0f, 0.0f },
+        { g_smNormalOffset, (float)cascades, split * (1.0f - g_smBlend), g_smSize * 0.1f },
     };
 
     // pass 1: occlusion + contact shadow into the small target

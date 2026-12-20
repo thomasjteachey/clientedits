@@ -36,7 +36,7 @@ float4 cCasc[6]    : register(c10); // per cascade: atlas texel u, texel v, dept
 float4 cShadow     : register(c16); // cascade split (view z), shadow distance, fade start, map on (0/1)
 float4 cAtlas      : register(c17); // atlas w, h, 1/w, 1/h (a cascade is h x h, side by side)
 float4 cShadowB    : register(c18); // texel size in yards for cascade 0, 1; depth bias for cascade 0, 1
-float4 cShadowN    : register(c19); // normal offset (texels), cascade count, 0, 0
+float4 cShadowN    : register(c19); // normal offset (texels), cascade count, blend start (view z), side band (texels)
 
 float4 cAlphaRef   : register(c0);  // PS_ShadowAlpha only: alpha reference (0..1) in x
 sampler2D sCaster  : register(s0);  // PS_ShadowAlpha only: the draw's texture 0
@@ -225,13 +225,15 @@ float4 PS_Occlusion(float2 vpos : VPOS) : COLOR
 // compared, weighted 1-f, 1, 1, f per axis). Texel i holds the depth the
 // rasteriser sampled at atlas coordinate i (D3D9 samples pixels at integer
 // positions), so t needs no half-texel shift. inside = 0 off the cascade's edge.
-float SampleCascade(float3 p, float4 rowU, float4 rowV, float4 rowD, float lo, float bias, out float inside)
+float SampleCascade(float3 p, float4 rowU, float4 rowV, float4 rowD, float lo, float bias, out float inside,
+                    out float edge)
 {
     float4 p1 = float4(p, 1);
     float2 t = float2(dot(rowU, p1), dot(rowV, p1));
     float depth = dot(rowD, p1) - bias;
     float size = cAtlas.y;
     inside = (t.x >= lo + 1 && t.x <= lo + size - 2 && t.y >= 1 && t.y <= size - 2 && depth < 1) ? 1 : 0;
+    edge = min(min(t.x - lo, lo + size - t.x), min(t.y, size - t.y));   // texels to its nearest side
     float2 b = floor(t);
     float2 f = t - b;
     float vis = 0;
@@ -247,23 +249,38 @@ float SampleCascade(float3 p, float4 rowU, float4 rowV, float4 rowD, float lo, f
     return vis / 9;
 }
 
-// Sun visibility from the shadow map (1 = lit): the near cascade up to the
-// split, the far one beyond (or where the near one runs out), faded to lit
-// towards the shadow distance. The point is pushed off its surface by about a
-// texel along the normal, so a surface does not shadow itself.
+// Sun visibility from the shadow map (1 = lit). The near cascade answers up to
+// the split and the far one beyond it; between the blend start and the split
+// (and within a band of texels from the near cascade's sides) the two are
+// mixed, so the sharper near shadows give way to the far ones gradually rather
+// than at a line. Faded to lit towards the shadow distance. The point is
+// pushed off its surface by about a texel along the normal, so a surface does
+// not shadow itself.
 float MapVisibility(float3 p, float3 n)
 {
     if (cShadow.w <= 0 || p.z >= cShadow.y)
         return 1;
-    float vis = 1;
-    float inside = 0;
-    if (p.z < cShadow.x || cShadowN.y < 1.5)
-        vis = SampleCascade(p + n * (cShadowB.x * cShadowN.x), cCasc[0], cCasc[1], cCasc[2], 0, cShadowB.z, inside);
-    if (inside <= 0 && cShadowN.y > 1.5)
-        vis = SampleCascade(p + n * (cShadowB.y * cShadowN.x), cCasc[3], cCasc[4], cCasc[5], cAtlas.y, cShadowB.w,
-                            inside);
-    if (inside <= 0)
-        vis = 1;
+    bool two = cShadowN.y > 1.5;
+    float nearVis = 1, farVis = 1;
+    float farW = two ? 1 : 0;            // how much the far cascade counts
+    float inside = 0, edge = 0;
+    if (p.z < cShadow.x || !two) {
+        nearVis = SampleCascade(p + n * (cShadowB.x * cShadowN.x), cCasc[0], cCasc[1], cCasc[2], 0, cShadowB.z,
+                                inside, edge);
+        if (inside <= 0)
+            farW = 1;
+        else if (two)
+            farW = max(smoothstep(cShadowN.z, cShadow.x, p.z), 1 - saturate((edge - 2) / cShadowN.w));
+        else
+            farW = 0;
+    }
+    if (two && farW > 0) {
+        farVis = SampleCascade(p + n * (cShadowB.y * cShadowN.x), cCasc[3], cCasc[4], cCasc[5], cAtlas.y, cShadowB.w,
+                               inside, edge);
+        if (inside <= 0)
+            farVis = 1;
+    }
+    float vis = lerp(nearVis, farVis, farW);
     return lerp(vis, 1, smoothstep(cShadow.z, cShadow.y, p.z));
 }
 
