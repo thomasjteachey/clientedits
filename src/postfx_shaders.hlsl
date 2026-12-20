@@ -301,9 +301,12 @@ float4 PS_Adapt(float2 uv : TEXCOORD0) : COLOR
 
 // ---------------------------------------------------------------- the outline
 // The mask (outline.inl) is white, red = 0 where the target shows, green = 0
-// where the mouseover unit does. A pixel outside both, within cStep of one,
-// takes the line: warm gold for the target, pale blue-white for the mouseover.
-float4 cStep : register(c0);   // the line's width in uv
+// where the mouseover unit does. A pixel outside one, near it, takes the line
+// in that unit's reaction colour (outline.inl): the target's out to cStep at
+// full strength, the mouseover's half as wide and fainter (cMouse.a).
+float4 cStep   : register(c0);   // the target line's width in uv
+float4 cTarget : register(c1);   // rgb: the target's reaction colour, a: strength
+float4 cMouse  : register(c2);   // the same for the mouseover unit
 
 float4 PS_Outline(float2 uv : TEXCOORD0) : COLOR
 {
@@ -312,14 +315,14 @@ float4 PS_Outline(float2 uv : TEXCOORD0) : COLOR
         float2(0.707, 0.707), float2(-0.707, 0.707), float2(0.707, -0.707), float2(-0.707, -0.707),
     };
     float2 here = 1 - tex2Dlod(Frame, float4(uv, 0, 0)).rg;
-    float2 near_ = 0;
+    float2 wide = 0, thin = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
-        near_ = max(near_, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.xy, 0, 0)).rg);
-        near_ = max(near_, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.xy * 0.5, 0, 0)).rg);
+        wide = max(wide, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.xy, 0, 0)).rg);
+        thin = max(thin, 1 - tex2Dlod(Frame, float4(uv + kDirs[i] * cStep.xy * 0.5, 0, 0)).rg);
     }
-    float2 edge = saturate(near_ - here);
-    float3 col = edge.r >= edge.g ? float3(1.0, 0.78, 0.15) : float3(0.75, 0.9, 1.0);
-    return float4(col, max(edge.r, edge.g) * 0.95);
+    float t = saturate(max(wide.r, thin.r) - here.r) * cTarget.a;
+    float m = saturate(thin.g - here.g) * cMouse.a;
+    return t >= m ? float4(cTarget.rgb, t) : float4(cMouse.rgb, m);
 }
 
 // ---------------------------------------------------------------- render scale

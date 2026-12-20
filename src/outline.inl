@@ -15,7 +15,11 @@
 //      shaders, against the game's depth (no writes): only what can be seen is
 //      marked, so nothing is outlined through walls. Blended batches (glows,
 //      stealth) are left out.
-//   3. At the world's end PS_Outline draws a line around the covered pixels.
+//   3. At the world's end PS_Outline draws a line around the covered pixels,
+//      in the colour of the player's reaction to that unit (CGUnit_C::
+//      GetReaction, the test the client's own colours use: hostile red,
+//      unfriendly orange, neutral yellow, friendly green). The mouseover's
+//      line is thin and faint, the target's full width and strength.
 //   See docs/OUTLINE_RE.md.
 
 static const DWORD kSiteBatch      = 0x00823A83;   // call 0x8203B0: the scene's "Batch" element (type 0)
@@ -29,9 +33,15 @@ static const DWORD kMouseGuidAt    = 0x00BD07A0;
 static const int   kUnitModel      = 0xB4;         // unit -> its CM2Model
 static const int   kModelParent    = 0x48;         // CM2Model -> the model it is attached to
 static const int   kVtDrawIdx      = 82;
+static const DWORD kGetReaction    = 0x007251C0;   // thiscall(unit, other) -> 0 hated .. 7 exalted
+static const BYTE  kGetReactionSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x53, 0x57 };
+static const DWORD kGetActiveGuid  = 0x004D3790;   // cdecl () -> the active player's guid (edx:eax)
+static const BYTE  kGetActiveSig[] = { 0x64, 0x8B, 0x0D, 0x2C, 0x00, 0x00, 0x00, 0xA1 };
 
 typedef void    (__fastcall* BatchDraw_t)(void* state, void* edx);
 typedef void*   (__cdecl*    ObjectPtr_t)(DWORD lo, DWORD hi, DWORD mask, const char* file, int line);
+typedef int     (__thiscall* GetReaction_t)(void* unit, void* other);
+typedef unsigned __int64 (__cdecl* GetActiveGuid_t)();
 typedef HRESULT (__stdcall*  DrawIdx_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 
 static IDirect3DTexture9*      g_mask = NULL;
@@ -45,6 +55,11 @@ static int                     g_curClass = -1;
 static DrawIdx_t               g_nextDrawIdx = NULL;
 static bool                    g_outlineBroken = false;
 static bool                    g_saidOutline = false;
+static bool                    g_reactOk = false;       // GetReaction and the active guid found
+// the line of each (rgb, strength), PS_Outline's c1 (target) and c2 (mouseover);
+// yellow until the reaction is known
+static const float             kStrength[2] = { 1.0f, 0.45f };
+static float                   g_look[2][4] = { { 1.0f, 0.85f, 0.1f, 1.0f }, { 1.0f, 0.85f, 0.1f, 0.45f } };
 
 static void* ModelRoot(void* m)
 {
@@ -56,12 +71,44 @@ static void* ModelRoot(void* m)
     return m;
 }
 
-static void* UnitRoot(DWORD guidAt)
+static BYTE* UnitAt(DWORD lo, DWORD hi)
 {
-    DWORD lo = ((const DWORD*)guidAt)[0], hi = ((const DWORD*)guidAt)[1];
     if (!lo && !hi) return NULL;
-    BYTE* unit = (BYTE*)((ObjectPtr_t)kObjectPtr)(lo, hi, 8, __FILE__, __LINE__);
+    return (BYTE*)((ObjectPtr_t)kObjectPtr)(lo, hi, 8, __FILE__, __LINE__);
+}
+
+static void* UnitRoot(DWORD guidAt, BYTE** unitOut)
+{
+    BYTE* unit = UnitAt(((const DWORD*)guidAt)[0], ((const DWORD*)guidAt)[1]);
+    *unitOut = unit;
     return unit ? ModelRoot(*(void**)(unit + kUnitModel)) : NULL;
+}
+
+// The client's reaction colours, a little brighter for a thin line.
+static void ReactionColour(int reaction, float* rgb)
+{
+    static const float kCol[4][3] = {
+        { 1.00f, 0.18f, 0.12f },   // hated, hostile
+        { 1.00f, 0.50f, 0.08f },   // unfriendly
+        { 1.00f, 0.85f, 0.10f },   // neutral
+        { 0.25f, 1.00f, 0.30f },   // friendly and up
+    };
+    int k = reaction <= 1 ? 0 : reaction == 2 ? 1 : reaction == 3 ? 2 : 3;
+    rgb[0] = kCol[k][0]; rgb[1] = kCol[k][1]; rgb[2] = kCol[k][2];
+}
+
+// Each unit's line: its reaction colour, the target's strong, the mouseover's faint.
+static void OutlineLooks(BYTE* const units[2])
+{
+    BYTE* me = NULL;
+    if (g_reactOk) {
+        unsigned __int64 g = ((GetActiveGuid_t)kGetActiveGuid)();
+        me = UnitAt((DWORD)g, (DWORD)(g >> 32));
+    }
+    for (int i = 0; i < 2; ++i) {
+        ReactionColour(me && units[i] ? ((GetReaction_t)kGetReaction)(me, units[i]) : 3, g_look[i]);
+        g_look[i][3] = kStrength[i];
+    }
 }
 
 // Frame done (world end): the mask is spent and the units are looked up again.
@@ -149,9 +196,11 @@ static int OutlineClass(void* model)
 {
     if (!g_outline || !g_active || g_failed || g_outlineBroken || !model) return -1;
     if (!g_rootsKnown) {
-        g_root[0] = UnitRoot(kTargetGuidAt);
-        g_root[1] = UnitRoot(kMouseGuidAt);
+        BYTE* units[2];
+        g_root[0] = UnitRoot(kTargetGuidAt, &units[0]);
+        g_root[1] = UnitRoot(kMouseGuidAt, &units[1]);
         g_rootsKnown = true;
+        if (g_root[0] || g_root[1]) OutlineLooks(units);
     }
     if (!g_root[0] && !g_root[1]) return -1;
     void* r = ModelRoot(model);
@@ -235,6 +284,7 @@ static void OutlineComposite(IDirect3DDevice9* dev)
     if (radius < 1.0f) radius = 1.0f;
     const float c[4] = { radius / d.Width, radius / d.Height, 0, 0 };
     dev->SetPixelShaderConstantF(0, c, 1);
+    dev->SetPixelShaderConstantF(1, &g_look[0][0], 2);
     Sampler(dev, 0, g_mask, true);
     DrawFull(dev, rt, d.Width, d.Height);
     dev->SetTexture(0, NULL);
@@ -257,6 +307,9 @@ static void OutlineInstall()
     if (!Sig(kBatchDraw, kBatchDrawSig, sizeof(kBatchDrawSig), "M2 scene batch draw 0x8203B0") ||
         !Sig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr"))
         return;
+    // without them every line stays yellow
+    g_reactOk = Sig(kGetReaction, kGetReactionSig, sizeof(kGetReactionSig), "GetReaction") &&
+                Sig(kGetActiveGuid, kGetActiveSig, sizeof(kGetActiveSig), "active player guid");
     if (!CallTargets(kSiteBatch, kBatchDraw)) {
         Log("outline: 0x%08X is not `call 0x%08X`: off", kSiteBatch, kBatchDraw);
         return;

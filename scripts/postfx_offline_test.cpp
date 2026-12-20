@@ -565,8 +565,7 @@ int main()
     printf("outline: the mask draw and the line\n");
     {
         g_tone = g_grade = g_bloom = g_exposure = 0;
-        dev->BeginScene(); BeginScene(dev, 0.25f); dev->EndScene();   // background, no unit yet
-        Grab(dev, before);
+        float lineOf[2] = { 0, 0 };
         struct V { float x, y, z, rhw; DWORD c; };
         const V q[4] = { { 100, 50, 0.5f, 1, Grey(0.5f) }, { 156, 50, 0.5f, 1, Grey(0.5f) },
                          { 156, 110, 0.5f, 1, Grey(0.5f) }, { 100, 110, 0.5f, 1, Grey(0.5f) } };
@@ -576,6 +575,10 @@ int main()
         dev->CreateIndexBuffer(sizeof(idx), 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, NULL);
         vb->Lock(0, 0, &m, 0); memcpy(m, q, sizeof(q)); vb->Unlock();
         ib->Lock(0, 0, &m, 0); memcpy(m, idx, sizeof(idx)); ib->Unlock();
+        // the unit as the target, then as the mouseover
+        for (int cls = 0; cls < 2; ++cls) {
+        dev->BeginScene(); BeginScene(dev, 0.25f); dev->EndScene();   // background, no unit yet
+        Grab(dev, before);
         dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
         dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
         dev->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -586,7 +589,7 @@ int main()
         dev->SetStreamSource(0, vb, 0, sizeof(V));
         dev->SetIndices(ib);
         g_nextDrawIdx = (DrawIdx_t)(*(void***)dev)[kVtDrawIdx];
-        g_curClass = 0;
+        g_curClass = cls;
         dev->BeginScene();
         OutlineDraw(dev, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
         g_curClass = -1;
@@ -599,11 +602,15 @@ int main()
         OutlineComposite(dev);
         dev->EndScene();
         Grab(dev, after);
-        Check("line just outside the unit", after[80 * W + 99] > before[80 * W + 99] + 0.2f,
+        if (cls == 0) Check("line just outside the unit", after[80 * W + 99] > before[80 * W + 99] + 0.2f,
               after[80 * W + 99]);
         Check("unit itself not painted", fabs(after[80 * W + 128] - 0.5f) <= 2.0f / 255, after[80 * W + 128]);
         Check("nothing 6 px away", fabs(after[80 * W + 94] - before[80 * W + 94]) <= 1.0f / 255, after[80 * W + 94]);
+        lineOf[cls] = after[80 * W + 99] - before[80 * W + 99];
         OutlineEndFrame();
+        }
+        Check("the mouseover's line is fainter than the target's", lineOf[1] > 0.05f && lineOf[1] < lineOf[0] * 0.7f,
+              lineOf[1]);
         dev->SetStreamSource(0, NULL, 0, 0); dev->SetIndices(NULL);
         vb->Release(); ib->Release();
     }
