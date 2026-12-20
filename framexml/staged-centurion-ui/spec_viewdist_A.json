@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "view-distance",
+  "stage": "/tmp/centmode/viewdist/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "5268fcb245b6925ab91fbf778014c512"
+  }
+}
