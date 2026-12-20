@@ -3,11 +3,13 @@
 // the pass's device objects, DrawFull and Reset). [PostFX] Outline.
 //
 // HOW
-//   1. Every M2 batch is drawn by one call (0x829F13 -> 0x829BA0, the model in
-//      ecx). When the model belongs to the target or the mouseover unit (the
-//      root of its attach chain, model+0x48, is the unit model's root, so gear
-//      and mounts count), IDirect3DDevice9::DrawIndexedPrimitive is swapped for
-//      OutlineDraw for the length of that call, then put back.
+//   1. Every M2 batch of the scene is drawn by one call (0x823A83 -> 0x8203B0,
+//      the scene's draw state in ecx, the model at state+0x60; 0x829F13 is the
+//      sun-shadow casters only). When the model belongs to the target or the
+//      mouseover unit (the root of its attach chain, model+0x48, is the unit
+//      model's root, so gear and mounts count),
+//      IDirect3DDevice9::DrawIndexedPrimitive is swapped for OutlineDraw for
+//      the length of that call, then put back.
 //   2. OutlineDraw draws the game's triangles, then draws them once more into a
 //      mask (red: target, green: mouseover; 0 = covered), with the game's own
 //      shaders, against the game's depth (no writes): only what can be seen is
@@ -16,9 +18,10 @@
 //   3. At the world's end PS_Outline draws a line around the covered pixels.
 //   See docs/OUTLINE_RE.md.
 
-static const DWORD kSiteBatch      = 0x00829F13;   // call 0x829BA0 (thiscall, ret 0x18)
-static const DWORD kBatchDraw      = 0x00829BA0;
-static const BYTE  kBatchDrawSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24, 0x83, 0x7D };
+static const DWORD kSiteBatch      = 0x00823A83;   // call 0x8203B0: the scene's "Batch" element (type 0)
+static const DWORD kBatchDraw      = 0x008203B0;   // thiscall(draw state), plain ret
+static const BYTE  kBatchDrawSig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x56, 0x8B, 0xF1 };
+static const int   kStateModel     = 0x60;         // draw state -> the CM2Model being drawn
 static const DWORD kObjectPtr      = 0x004D4DB0;   // cdecl(lo, hi, typeMask, file, line)
 static const BYTE  kObjectPtrSig[] = { 0x55, 0x8B, 0xEC };
 static const DWORD kTargetGuidAt   = 0x00BD07B0;
@@ -27,7 +30,7 @@ static const int   kUnitModel      = 0xB4;         // unit -> its CM2Model
 static const int   kModelParent    = 0x48;         // CM2Model -> the model it is attached to
 static const int   kVtDrawIdx      = 82;
 
-typedef void    (__fastcall* BatchDraw_t)(void* model, void* edx, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD);
+typedef void    (__fastcall* BatchDraw_t)(void* state, void* edx);
 typedef void*   (__cdecl*    ObjectPtr_t)(DWORD lo, DWORD hi, DWORD mask, const char* file, int line);
 typedef HRESULT (__stdcall*  DrawIdx_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 
@@ -164,11 +167,12 @@ static bool SetSlot(void** slot, void* to)
     return true;
 }
 
-static void __fastcall BatchHook(void* model, void* edx, DWORD a, DWORD b, DWORD c, DWORD d, DWORD e, DWORD f)
+static void __fastcall BatchHook(void* state, void* edx)
 {
     int cls = -1;
     void** slot = NULL;
     __try {
+        void* model = state ? *(void**)((BYTE*)state + kStateModel) : NULL;
         // not inside the game's shadow scene: the mask draw would save and put back
         // the shadow map's states (colour writes off, the cascade's viewport), and
         // the scene's hold hands those to the game as its own: a black screen
@@ -187,7 +191,7 @@ static void __fastcall BatchHook(void* model, void* edx, DWORD a, DWORD b, DWORD
         g_outlineBroken = true;
         Log("outline: fault looking up the model (0x%08lX): outline off", GetExceptionCode());
     }
-    ((BatchDraw_t)kBatchDraw)(model, edx, a, b, c, d, e, f);
+    ((BatchDraw_t)kBatchDraw)(state, edx);
     if (slot) SetSlot(slot, (void*)g_nextDrawIdx);
     g_curClass = -1;
 }
@@ -250,7 +254,7 @@ static void OutlineComposite(IDirect3DDevice9* dev)
 
 static void OutlineInstall()
 {
-    if (!Sig(kBatchDraw, kBatchDrawSig, sizeof(kBatchDrawSig), "M2 batch draw 0x829BA0") ||
+    if (!Sig(kBatchDraw, kBatchDrawSig, sizeof(kBatchDrawSig), "M2 scene batch draw 0x8203B0") ||
         !Sig(kObjectPtr, kObjectPtrSig, sizeof(kObjectPtrSig), "ObjectPtr"))
         return;
     if (!CallTargets(kSiteBatch, kBatchDraw)) {

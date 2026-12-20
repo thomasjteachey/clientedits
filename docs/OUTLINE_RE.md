@@ -4,8 +4,11 @@ Verified 2026-12-20 by static disassembly (peexplore.py). Used by `src/outline.i
 
 | What | Address | Notes |
 |---|---|---|
-| M2 batch list draw | 0x829E40 | walks {model, batch, count} entries; callers 0x82DA8A, 0x82DAAD |
-| one batch | call at 0x829F13 -> 0x829BA0 | thiscall, ecx = CM2Model, 6 args (ret 0x18); the only caller |
+| scene element dispatch | 0x823A7A | `jmp [type*4 + 0x823C90]` on the element's type ([state+0x50]->+0) |
+| one scene batch ("Batch: model=%s index=%d") | call at 0x823A83 -> 0x8203B0 | type 0; thiscall, ecx = the scene's draw state, plain ret; the only caller. Hooked |
+| draw state's model | state+0x60 | the CM2Model (+0x2C its renderData, +0x98 its bone palette) |
+| other types | 0x820720 BatchProj, 0x820AE0 BatchDoodad, 0x820F40 ribbons, 0x8214E0 particles, 0x8230D0 | not hooked |
+| shadow casters only | 0x829F13 -> 0x829BA0 (in 0x829E40 <- 0x82DA40 <- 0x7BC3BA, the sun-shadow render) | the first outline hooked this: it never saw the scene, only the shadow pass (whose mask draw caused the black screen) |
 | model's parent | CM2Model+0x48 | set by the attach function 0x831630; gear, weapons, rider -> mount |
 | unit's model | unit+0xB4 | |
 | target guid | 0x00BD07B0 | (lo, hi) |
