@@ -1,0 +1,1 @@
+{"name":"patch-enUS-A","change":"pointmove","stage":"/tmp/pointmove/stage","backup_dir":"/home/brokilodeluxe/patch-backups","files":{"Interface\\FrameXML\\CenturionGraphics.lua":"8e4f5268c3ab853f61237a7dc25fa1dc","Interface\\FrameXML\\CenturionWorld.lua":"bd9f205fa285a767330c82b96c70904d"}}
