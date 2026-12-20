@@ -195,7 +195,8 @@ static HRESULT __stdcall OutlineDraw(IDirect3DDevice9* dev, D3DPRIMITIVETYPE p, 
 // Which unit (if any) this batch's model belongs to.
 static int OutlineClass(void* model)
 {
-    if (!g_outline || !g_active || g_failed || g_outlineBroken || !model) return -1;
+    // its own box only: not under the centurionGraphics master switch (owner, 2026-12-20)
+    if (!g_outline || g_failed || g_outlineBroken || !model) return -1;
     if (!g_rootsKnown) {
         BYTE* units[2];
         g_root[0] = UnitRoot(kTargetGuidAt, &units[0]);

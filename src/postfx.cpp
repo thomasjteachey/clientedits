@@ -940,7 +940,9 @@ static void __cdecl WorldEndHook()
     __try {
         Poll();
         bool scaled = RenderScale_Active();
-        if (!scaled && (!g_active || !AnyOn())) {
+        // The outline follows its own box only, not the master switch (owner,
+        // 2026-12-20): with Centurion graphics off it is the only thing drawn.
+        if (!scaled && (!g_active || !AnyOn()) && !g_outline) {
             OutlineEndFrame();
             return;
         }
@@ -955,7 +957,7 @@ static void __cdecl WorldEndHook()
             drew = Upscale(dev) || drew;
         // after the anti-aliasing: the line stays crisp. The device is taken
         // here too, so the outline works with every other part switched off.
-        if (g_active && g_outline && EnsureShaders(dev) && EnsureState(dev))
+        if (g_outline && EnsureShaders(dev) && EnsureState(dev))
             OutlineComposite(dev);
         FrameCheck_Leave(dev, kFcPostFx);
         OutlineEndFrame();

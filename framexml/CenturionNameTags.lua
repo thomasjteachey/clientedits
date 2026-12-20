@@ -144,8 +144,7 @@ panel:SetScript("OnShow", function()
 		outline:Enable();
 		CenturionOutlineCheckText:SetFontObject("GameFontHighlight");
 		outline:SetChecked(value ~= "0");
-		outlineNote:SetText("A thin line around them, on the parts you can see (never through walls). "..
-			"Needs Centurion graphics on (Video Options).");
+		outlineNote:SetText("A thin line around them, on the parts you can see (never through walls).");
 	end
 end);
 
