@@ -11,13 +11,17 @@
 //   off      the switch off: the frame is exactly the client's
 //   beach    pixels the liquid does not cover are untouched
 //   water    liquid pixels change
-//   shallow  just past the shore the floor shows through more than in stock
+//   shallow  just past the shore the floor shows through (no murkier than stock)
 //   deep     far out the client's own colour is kept (blue stays dominant)
 //   depth    the game's depth buffer is untouched (an object under the water
 //            drawn afterwards is still visible)
 //   state    render states, targets, viewport, shaders, FVF, texture 0 back
 //   mask     Debug 1: lake pixels come out pure red (the class mask)
 //   magma    a magma-class draw keeps the client's colour away from the shore
+//   forever  WoW Forever's water (docs/FOREVER_WATER.md): the water fades in at
+//            the waterline, its colour already over the shallows, grazing
+//            water keeps its own colour (reflections lean to it), a foam band
+//            along the shore and none in the deep
 //   reset    Reset works after a frame (targets released) and the pass runs again
 //
 // Build + run: scripts\water_offline_test.bat
@@ -83,7 +87,7 @@ static Vtx Project(float wx, float wy, float wz, DWORD col)
     return o;
 }
 
-static bool g_testLiquid = false, g_testFog = false;
+static bool g_testLiquid = false, g_testFog = false, g_testNoSun = false;
 static bool TestReadFrame(Frame& f)
 {
     memcpy(f.view, g_view, 64);
@@ -98,7 +102,7 @@ static bool TestReadFrame(Frame& f)
     float l = sqrtf(sunW[0] * sunW[0] + sunW[1] * sunW[1] + sunW[2] * sunW[2]);
     for (int j = 0; j < 3; ++j)
         f.sunV[j] = (sunW[0] * g_view[0 * 4 + j] + sunW[1] * g_view[1 * 4 + j] + sunW[2] * g_view[2 * 4 + j]) / l;
-    f.sunW = 1.0f;
+    f.sunW = g_testNoSun ? 0.0f : 1.0f;              // no sun: no glint moving with the waves
     f.sunCol[0] = 1.0f; f.sunCol[1] = 0.95f; f.sunCol[2] = 0.85f;
     f.amb[0] = 0.35f; f.amb[1] = 0.4f; f.amb[2] = 0.5f;
     f.murk[0] = 0.05f; f.murk[1] = 0.22f; f.murk[2] = 0.30f;
@@ -328,17 +332,26 @@ int main()
         for (UINT x = 0; x < W; ++x, ++n) changed += Dist(stock[y * W + x], out[y * W + x]);
     changed /= n > 0 ? n : 1;
     Check("water pixels change (mean diff >= 0.03)", changed >= 0.03, changed);
-    // shallow: the floor shows through more than in the client's water
+    // shallow: the floor shows through (measured with the sun down: its glint
+    // drifts with the waves)
     double shS = 0, shO = 0;
     {
+        static DWORD noSun[W * H];
+        g_testNoSun = true;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, noSun);
+        g_testNoSun = false;
         Frame_(dev, false, g_lakePs, 0x00000000, false);   // the floor alone (a fully clear liquid)
         Grab(dev, tmp);
         for (UINT x = 40; x < W - 40; ++x) {
             shS += Dist(stock[nearRow * W + x], tmp[nearRow * W + x]);
-            shO += Dist(out[nearRow * W + x], tmp[nearRow * W + x]);
+            shO += Dist(noSun[nearRow * W + x], tmp[nearRow * W + x]);
         }
     }
-    Check("shallow: closer to the floor than the client's water", shO < shS * 0.7, shO / (shS > 0 ? shS : 1));
+    // Forever lays the water's colour over the shallows at half opacity (the
+    // light's shallow alpha), so the floor shows through no less than in the
+    // client's own water, not much more
+    Check("shallow: no murkier than the client's water", shO < shS * 0.9, shO / (shS > 0 ? shS : 1));
     double blue = 0;
     for (UINT x = 40; x < W - 40; ++x) {
         DWORD c = out[farRow * W + x];
@@ -365,6 +378,42 @@ int main()
         Check("deep: toward the zone's deep colour, not the client's frame (distance ratio)", dOwn < dStock * 0.8,
               dOwn / (dStock > 0 ? dStock : 1));
         Check("shallow: still mostly the floor (mean diff to before <= 0.15)", shOwn <= 0.15, shOwn);
+
+        // Forever's water (docs/FOREVER_WATER.md)
+        static DWORD floorOnly[W * H], dbg[W * H];
+        Frame_(dev, false, g_lakePs, 0x00000000, false);
+        Grab(dev, floorOnly);
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, tmp);
+        double edgeD = 0, nearD = 0, redBlue = 0;
+        for (UINT x = 40; x < W - 40; ++x) {
+            edgeD += Dist(tmp[(shoreRow - 1) * W + x], floorOnly[(shoreRow - 1) * W + x]);
+            nearD += Dist(tmp[nearRow * W + x], floorOnly[nearRow * W + x]);
+            DWORD c = tmp[farRow * W + x];
+            redBlue += Ch(c, 0) - Ch(c, 2);
+        }
+        edgeD /= W - 80; nearD /= W - 80; redBlue /= W - 80;
+        Check("forever edge: at the waterline the floor, the water fading in (mean diff <= 0.08)", edgeD <= 0.08, edgeD);
+        Check("forever shallow opacity: the zone's colour already over the shallows (mean diff >= 0.04)",
+              nearD >= 0.04, nearD);
+        Check("forever reflections lean to the water's colour: grazing water stays purple, not sky blue (r - b > 0)",
+              redBlue > 0.0, redBlue);
+        g_debug = 2;
+        Frame_(dev, true, g_lakePs, lake, false);
+        Grab(dev, dbg);
+        g_debug = 0;
+        // the band is thin from this low camera: Forever counts the depth along the
+        // view, doubled looking down (2.5 (0.2 + 0.5 fr) yd of it), so it ends
+        // about 0.25 yd deep; the rows just off the waterline
+        double foamNear = 0, foamFar = 0;
+        for (int y = shoreRow - 4; y < shoreRow; ++y) {
+            double row = 0;
+            for (UINT x = 40; x < W - 40; ++x) row += Ch(dbg[y * W + x], 2);
+            foamNear = fmax(foamNear, row / (W - 80));
+        }
+        for (UINT x = 40; x < W - 40; ++x) foamFar = fmax(foamFar, Ch(dbg[farRow * W + x], 2));
+        Check("forever foam: a band along the shore (Debug 2 foam >= 0.3)", foamNear >= 0.3, foamNear);
+        Check("forever foam: none out in the deep (Debug 2 foam max <= 0.02)", foamFar <= 0.02, foamFar);
         g_testFog = true;
         Frame_(dev, true, g_lakePs, lake, false);
         Grab(dev, tmp);

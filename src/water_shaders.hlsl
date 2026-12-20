@@ -157,6 +157,21 @@ float4 Ripples(float3 rel)
     return float4(slope * 1.4, crest, saturate(foam));
 }
 
+// The water, after WoW Forever's own liquid shader (docs/FOREVER_WATER.md):
+//   normals    a fine pair of wave layers near the camera, a coarse pair far
+//              out (fine weight 1 - min(0.2 + d / 1000, 1)), squashed so big
+//              slopes level off;
+//   fresnel    fr = (1 - N.V)^2 drives everything below;
+//   colour     the zone's shallow -> deep colour (and the light's shallow ->
+//              deep opacity, 0.5 -> 1 river, 0.75 -> 1 ocean) lit by the
+//              ambient + the sun as far as it is up, laid over the refraction;
+//   refraction the floor, pushed by the normal as far as the water is deep
+//              relative to its distance;
+//   reflection 0.1 + 0.5 fr of a reflection that is itself 60 % water colour;
+//   highlight  pow(N.H, 90) plus a sheen on calm water, both times fr;
+//   foam       added along the shore where the water is shallower than
+//              2.5 (0.2 + 0.5 fr) yd, fading out by 150 yd;
+//   edge       the water fades in over the first 1.2 (0.2 + 0.5 fr) yd.
 float4 PS_Water(float2 vpos : VPOS) : COLOR
 {
     float2 px = vpos + 0.5;
@@ -175,61 +190,69 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
     bool skyBehind = IsSky(dO);
     float3 pO = ViewAt(px, dO);
     float3 upV = float3(cW2V[0].z, cW2V[1].z, cW2V[2].z);
-    float thick = skyBehind ? 1000.0 : max(length(pO) - length(pW), 0.0);    // along the view ray
+    float dz    = skyBehind ? 1000.0 : max(pO.z - pW.z, 0.0);              // view depth through the water
     float vert  = skyBehind ? 1000.0 : max(dot(upV, pW - pO), 0.0);         // straight down
-    float dist = pW.z;
+    float dist = length(pW);
+    float3 rel = float3(dot(cV2W[0].xyz, pW), dot(cV2W[1].xyz, pW), dot(cV2W[2].xyz, pW));
+    float3 Vw = rel / max(dist, 0.001);                                      // camera -> water, world
+    float sunUp = saturate(dot(cV2W[2].xyz, cSun.xyz));
 
-    // waves: three layers of the slope texture drifting apart, in world xy,
-    // each turned its own way and at lengths that never line up, so their sum
-    // does not repeat (one direction for all made the texture's tile a grid of
-    // sparkles); a very broad layer makes some stretches rougher than others
-    float3 wp = float3(dot(cV2W[0], float4(pW, 1)), dot(cV2W[1], float4(pW, 1)), dot(cV2W[2], float4(pW, 1)));
+    // waves: the slope texture in four layers, each turned its own way and at
+    // lengths that never line up (no grid of sparkles); a fine pair rules near
+    // the camera, a coarse pair far out, as Forever blends its two bump scales
+    float3 wp = rel + float3(cV2W[0].w, cV2W[1].w, cV2W[2].w);
     float t = cSunCol.w;
     float4 wa = tex2D(sWave, WaveA(wp.xy) * (1.0 / 14.0) + t * float2(0.020, 0.012));
     float4 wb = tex2D(sWave, WaveB(wp.xy) * (1.0 / 5.3) + t * float2(-0.031, 0.024));
     float4 wc = tex2D(sWave, WaveC(wp.xy) * (1.0 / 41.0) + t * float2(0.007, -0.009));
     float4 wm = tex2D(sWave, wp.xy * (1.0 / 211.0) + t * float2(0.0011, 0.0007));
-    float4 wf = tex2D(sWave, wp.xy * 0.45 + t * float2(0.045, 0.028));
     float rough = 0.8 + 0.4 * wm.b;
     float amp = cOpt.y * (ocean > 0.5 ? 1.25 : magma > 0.5 ? 0.25 : 0.9) * saturate(1.4 - dist / 350.0);
-    float2 slope = ((wa.xy * 2 - 1) * 0.5 * rough + (wb.xy * 2 - 1) * 0.35 * rough + (wc.xy * 2 - 1) * 0.15) * amp;
+    float2 fine   = ((wb.xy * 2 - 1) * 0.6 + (wa.xy * 2 - 1) * 0.4) * rough;
+    float2 coarse = (wa.xy * 2 - 1) * 0.5 + (wc.xy * 2 - 1) * 0.5;
+    float2 slope = lerp(fine * 0.7, coarse, min(0.2 + dist * 0.001, 1.0)) * amp;
     float4 rip = float4(0, 0, 0, 0);
     if (cCount.x > 0.5 && magma < 0.5)
-        rip = Ripples(float3(dot(cV2W[0].xyz, pW), dot(cV2W[1].xyz, pW), dot(cV2W[2].xyz, pW)));
+        rip = Ripples(rel);
     slope += rip.xy;
+    slope = normalize(float3(slope, 1)).xy;                                  // big slopes level off
     float3 nw = normalize(float3(-slope, 1));
     float3 n = normalize(float3(dot(cW2V[0].xyz, nw), dot(cW2V[1].xyz, nw), dot(cW2V[2].xyz, nw)));
     float3 V = normalize(-pW);
     if (dot(n, V) < 0.02) n = normalize(n + V * (0.02 - dot(n, V)));   // never face away
 
-    // refraction: what lies under the surface, bent by the waves (never
-    // something above the water: then straight through)
-    float2 bend = slope * 45.0 * (cSize.y / 1080.0) * saturate(vert / 1.5) / max(1.0, dist / 25.0);
-    float2 rp = px + bend * (1 - magma);
-    float zr = ViewZ(Opaque(rp));
-    rp = (zr > pW.z || IsSky(Opaque(rp))) ? rp : px;
-    float3 refr = Scene(rp);
+    // Forever's fresnel term (1 - N.V)^2, from a gentler copy of the waves:
+    // the full slopes swing it into big dark / light patches
+    float3 nwF = normalize(float3(-slope * 0.5, 1));
+    float3 nF = normalize(float3(dot(cW2V[0].xyz, nwF), dot(cW2V[1].xyz, nwF), dot(cW2V[2].xyz, nwF)));
+    float fr = 1 - saturate(dot(nF, V));
+    fr *= fr;
 
-    // depth colour: clear in the shallows, the zone's water colour in the deep
-    // (its shallow colour turning to its deep one). Not the client's frame:
-    // that carries its own texture and sun / moon highlight, a second kind of
-    // water wherever the floor drops away. Without the colours, the frame.
-    float absorb = ocean > 0.5 ? 0.09 : 0.2;
-    float deep = 1 - exp(-thick * absorb);
+    // the water's own colour: the zone's shallow colour turning to its deep
+    // one with depth, and the light's opacity with it; lit by the ambient and
+    // the sun as far as it is up. Without the zone's colours, the client's frame.
     float own = cLiquid[0].w;
+    float depthK = 1 - exp(-vert * (ocean > 0.5 ? 0.12 : 0.25));
     float3 shallowC = ocean > 0.5 ? cLiquid[0].rgb : cLiquid[2].rgb;
     float3 deepC    = ocean > 0.5 ? cLiquid[1].rgb : cLiquid[3].rgb;
-    // two thirds of the way to the deep colour: the client's water (its texture
-    // and highlights over it) reads lighter than the bare deep band
-    float3 waterC = lerp(shallowC, deepC, deep * 0.65);
-    float3 base = own > 0.5 ? waterC : stock;
-    float3 hue = own > 0.5 ? shallowC : stock;
-    float3 tint = lerp(float3(1, 1, 1), hue / max(Luma(hue), 0.04), 0.45);
-    float3 body = magma > 0.5 ? stock : lerp(refr * tint, base, saturate(deep * 1.08));
+    float3 lit = saturate(cAmb.rgb + cSunCol.rgb * sunUp);
+    float3 waterC = own > 0.5 ? lerp(shallowC, deepC, depthK) * lit : stock;
+    float opacity = lerp(ocean > 0.5 ? 0.75 : 0.5, 1.0, depthK);
+
+    // refraction: the floor, pushed by the normal as far as the water is deep
+    // for its distance (never to something above the water: then straight through)
+    float bendK = saturate(dz / max(pW.z, 0.1) * 100.0 * (1.2 - fr));
+    float2 rp = px + nw.xy * 0.1 * bendK * cViewport.w * (1 - magma);
+    float zr = ViewZ(Opaque(rp));
+    rp = (InViewport(rp) && (zr > pW.z || IsSky(Opaque(rp)))) ? rp : px;
+    float3 refr = Scene(rp);
+    float3 body = magma > 0.5 ? stock : lerp(refr, waterC, opacity * (1 - 0.1 * fr));
 
     // reflection: march the reflected ray through the depth buffer; off the
-    // screen or unfound, the sky
+    // screen, unfound or steeply up (Forever: only rays within 60 degrees of
+    // level), the sky
     float3 R = reflect(-V, n);
+    float Rup = dot(cV2W[2].xyz, R);
     float3 sky = SkyColour(stock);
     float3 refl = sky;
     if (cOpt.x > 0.5 && magma < 0.5 && R.z > -0.5) {
@@ -245,56 +268,57 @@ float4 PS_Water(float2 vpos : VPOS) : COLOR
             float zq = ViewZ(dq);
             if (!IsSky(dq) && q.z > zq && q.z - zq < s * 1.5 + 0.6) {
                 float2 e = min(qp - cViewport.xy, cViewport.xy + cViewport.zw - qp) / (0.08 * cViewport.zw);
-                refl = lerp(sky, Scene(qp), saturate(min(e.x, e.y)));
+                float level = saturate((0.75 - Rup * Rup) / 0.75);
+                refl = lerp(sky, Scene(qp), saturate(min(e.x, e.y)) * level);
                 break;
             }
             s *= 1.22;
         }
     }
-    // how much is reflected: from a gentler copy of the waves, or the slopes
-    // swing it between sky and deep water in big dark / light patches
-    float3 nwF = normalize(float3(-slope * 0.25, 1));
-    float3 nF = normalize(float3(dot(cW2V[0].xyz, nwF), dot(cW2V[1].xyz, nwF), dot(cW2V[2].xyz, nwF)));
-    float NdotV = saturate(dot(nF, V));
-    float F = 0.02 + 0.98 * pow(1 - NdotV, 5);
-    float reflW = magma > 0.5 ? F * 0.15 : F * (ocean > 0.5 ? 0.9 : 0.8);
-    float3 col = lerp(body, refl, reflW);
+    float3 col;
+    if (magma > 0.5) {
+        col = lerp(body, refl, fr * 0.1);
+    } else {
+        refl = lerp(refl, waterC, 0.6);                       // Forever: reflections lean to the water's colour
+        col = lerp(body, refl, 0.1 + 0.5 * fr);
+        col += saturate(dot(nw, float3(dot(cV2W[0].xyz, cSun.xyz), dot(cV2W[1].xyz, cSun.xyz), sunUp)))
+             * 0.2 * cSunCol.rgb * waterC * cSun.w;              // the sun on the water's own colour
+    }
 
-    // the sun's glint
+    // the sun's highlight: broad (power 90) and strongest at grazing angles,
+    // plus a sheen on calm stretches
     float3 H = normalize(cSun.xyz + V);
     float glint = magma > 0.5 ? pow(saturate(dot(n, H)), 60) * 0.25
-                              : pow(saturate(dot(n, H)), 450) * 2.2 * saturate(rough * 0.9);
+                              : (pow(saturate(dot(n, H)), 90) + max(nw.z - 0.8, 0)) * fr;
     col += glint * cSun.w * cSunCol.rgb;
 
-    // foam along the shore: a thin wash line hugging the edge that creeps in
-    // and out, broken up by two noise layers drifting across each other (one
-    // layer with a hard threshold made leopard spots), lit by the zone's light
-    // (the sun only as far as it is up), faded with distance
-    float4 wg = tex2D(sWave, wp.xy * 0.19 + t * float2(-0.017, 0.023));
-    float nz = wf.b * 0.55 + wg.b * 0.45;
-    float wash = 0.75 + 0.25 * sin(t * 0.8 + wg.b * 6.2832);
-    float shore = 1 - saturate(vert / ((ocean > 0.5 ? 0.8 : 0.4) * wash));
-    float foam = smoothstep(0.35, 0.9, shore * (0.45 + 0.75 * nz)) * (1 - magma)
-               * 0.5 * saturate(1.3 - dist / 90.0);
+    // foam along the shore, added: where the water is shallower than
+    // 2.5 (0.2 + 0.5 fr) yd along the view (more of it looking down), two
+    // drifting noise layers pushed by the waves, fading out by 150 yd
+    float4 wf = tex2D(sWave, wp.xy * 0.45 + t * float2(0.045, 0.028) - slope * 0.15);
+    float4 wg = tex2D(sWave, wp.xy * 0.19 + t * float2(-0.017, 0.023) + slope.yx * 0.2);
+    float band = 1 - smoothstep(0.0, 2.5 * (0.2 + 0.5 * fr), dz * (1 - Vw.z));
+    float foamTex = pow(wf.b, 2.2) + pow(wg.b, 2.2);
+    float foam = band * (ocean > 0.5 ? 1.0 : 0.5) * (1.1 - min(dist / 150.0, 1.0)) * nw.z * (1 - magma);
     float3 light = saturate(cAmb.rgb + cSunCol.rgb * 0.6 * cSun.w);
-    col = lerp(col, light * 0.8, foam);
+    col += light * foamTex * foam;
     // ripple crests catch the light; the churn right behind a swimmer is white
     col += light * saturate(rip.z) * 0.22;
     col = lerp(col, light * 0.95, rip.w * (0.35 + 0.5 * wf.b));
 
-    // a soft edge where the surface meets the shore
-    float edge = saturate(vert / (magma > 0.5 ? 0.12 : 0.2));
+    // the edge: the water fades in over the first 1.2 (0.2 + 0.5 fr) yd of depth
+    float edge = magma > 0.5 ? saturate(vert / 0.12) : smoothstep(0.0, 1.2 * (0.2 + 0.5 * fr), dz);
     col = lerp(under, col, edge);
 
     // the world's fog over our own colours (the client's frame has it already)
-    float fogK = saturate((length(pW) - cCount.z) / max(cCount.w - cCount.z, 1.0));
+    float fogK = saturate((dist - cCount.z) / max(cCount.w - cCount.z, 1.0));
     col = lerp(col, cMurk.rgb, fogK * own * (1 - magma));
 
     // far water goes back to the client's own (its fog is in it)
-    col = lerp(col, stock, smoothstep(cOpt.z, cOpt.w, dist));
+    col = lerp(col, stock, smoothstep(cOpt.z, cOpt.w, pW.z));
 
     if (cAmb.w > 0.5)
-        col = cAmb.w > 1.5 ? float3(saturate(thick / 10.0), saturate(vert / 3.0), foam)
+        col = cAmb.w > 1.5 ? float3(saturate(dz / 10.0), saturate(vert / 3.0), saturate(band * foam * 2.0))
                            : float3(lake, ocean, magma);
     return float4(col, 1);
 }

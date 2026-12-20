@@ -14,13 +14,16 @@
 //        (depth writes on, colour of the game's shader thrown away), so we get
 //        the nearest liquid surface per pixel without touching the game's depth;
 //     3. after the call: the frame (now with the client's water) is copied, and
-//        one full-screen draw rebuilds every liquid pixel (water_shaders.hlsl):
-//        refraction of the floor bent by waves, a depth colour that is clear in
-//        the shallows and the client's own liquid colour in the deep, screen-
-//        space reflections (the sky where the ray leaves the screen) weighted by
-//        Fresnel, the sun's glint, foam and a soft edge along the shore. Far
-//        water fades back to the client's own (its fog is in it). Magma and
-//        slime keep the client's look, with a soft edge and a dull glint.
+//        one full-screen draw rebuilds every liquid pixel (water_shaders.hlsl)
+//        the way WoW Forever's own liquid shader does (docs/FOREVER_WATER.md):
+//        refraction of the floor pushed by the waves, the zone's shallow ->
+//        deep colour lit by the ambient and the sun laid over it at the
+//        light's shallow -> deep opacity, screen-space reflections (the sky
+//        where the ray leaves the screen) leaning to the water's colour and
+//        weighted by 0.1 + 0.5 (1 - N.V)^2, a broad sun highlight, foam added
+//        along the shore and an edge that fades in with depth. Far water fades
+//        back to the client's own (its fog is in it). Magma and slime keep the
+//        client's look, with a soft edge and a dull glint.
 //   Fixed-function liquid (no pixel shader) is left stock.
 //
 // RIPPLES AND WAKES ([Water] Wakes, centurionWakes)
