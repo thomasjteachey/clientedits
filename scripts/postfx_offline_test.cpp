@@ -99,6 +99,23 @@ static void SceneDetail(IDirect3DDevice9* dev)
     dev->DrawPrimitiveUP(D3DPT_POINTLIST, n, pts, sizeof(Vtx));
 }
 
+// The same faint checker with 3 px cells: a game texture magnified 3x on a
+// big screen, where a 1-pixel mask finds nothing to sharpen.
+static void SceneDetailWide(IDirect3DDevice9* dev)
+{
+    BeginScene(dev, 0.2f);
+    Quad(dev, 0, 0, 120, (float)H, (float)H, 0, Grey(0.5f), Grey(0.5f));
+    Quad(dev, 180, 0, (float)W, (float)H, (float)H, 0, Grey(0.8f), Grey(0.8f));
+    static Vtx pts[60 * 80];
+    int n = 0;
+    for (int y = 40; y < 120; ++y)
+        for (int x = 40; x < 100; ++x, ++n) {
+            Vtx v = { (float)x, (float)y, 0.5f, 1, Grey(((x / 3 + y / 3) & 1) ? 0.55f : 0.45f) };
+            pts[n] = v;
+        }
+    dev->DrawPrimitiveUP(D3DPT_POINTLIST, n, pts, sizeof(Vtx));
+}
+
 static bool Grab(IDirect3DDevice9* dev, float* out)
 {
     IDirect3DSurface9* rt = NULL, *sys = NULL;
@@ -475,6 +492,33 @@ int main()
     double flat = fmax(fmax(MaxDiffRows(before, after, 0, H, 0, 30), MaxDiffRows(before, after, 0, H, 130, 170)),
                        MaxDiffRows(before, after, 0, H, 200, W));
     Check("flat areas unchanged (<= 1/255)", flat <= 1.01 / 255.0, flat);
+
+    printf("sharpen only (detail 3 px wide, a magnified texture)\n");
+    dev->BeginScene(); SceneDetailWide(dev); dev->EndScene();
+    Grab(dev, before);
+    drew = Pass(dev, false, true);
+    Grab(dev, after);
+    devB = 0; devA = 0;
+    for (UINT yy = 50; yy < 110; ++yy)
+        for (UINT x = 50; x < 90; ++x) {
+            devB += fabs(before[yy * W + x] - 0.5);
+            devA += fabs(after[yy * W + x] - 0.5);
+        }
+    devB /= 60 * 40; devA /= 60 * 40;
+    Check("pass drew", drew, drew);
+    Check("wide detail gains contrast (>= 1.3x)", devA >= devB * 1.3, devA / devB);
+
+    printf("anti-aliasing, then sharpening (both on)\n");
+    dev->BeginScene(); SceneDetailWide(dev); dev->EndScene();
+    Grab(dev, before);
+    drew = Pass(dev, true, true);
+    Grab(dev, after);
+    devA = 0;
+    for (UINT yy = 50; yy < 110; ++yy)
+        for (UINT x = 50; x < 90; ++x) devA += fabs(after[yy * W + x] - 0.5);
+    devA /= 60 * 40;
+    Check("pass drew", drew, drew);
+    Check("detail still gains contrast with the AA on (>= 1.15x)", devA >= devB * 1.15, devA / devB);
 
     printf("both off\n");
     dev->BeginScene(); SceneEdge(dev); dev->EndScene();

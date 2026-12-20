@@ -14,10 +14,12 @@
 //      step, i.e. how much of its partner's colour it should take.
 //   4. Lone bright/dark pixels (no long edge) get a 3x3 low-pass blend instead.
 //   5. One bilinear tap, shifted toward the partner by that fraction.
-// Sharpening: unsharp mask against the 4-neighbour average, full strength on
-// faint detail and fading to nothing as the local contrast nears 0.5, with any
-// overshoot held to half the local range (no halos); skipped on pixels the AA
-// just softened.
+// Sharpening: unsharp mask against a blur about 2 px wide (game textures are
+// magnified 2-4x on a big screen, so their detail spans several pixels and a
+// 1-pixel mask found nothing: the owner saw no difference, 2026-12-20). Full
+// strength on faint detail, fading to nothing as the contrast around the pixel
+// nears 0.5, with any overshoot held to half that range (no halos). With the AA
+// on, postfx.cpp runs it as a second draw over the anti-aliased picture.
 //
 // No `break` in the edge walk: fxc 10 cut the unrolled walk short with one
 // (every walk stopped after its first step); the done flags gate it instead.
@@ -61,14 +63,26 @@ float4 PS(float2 uv : TEXCOORD0) : COLOR
     float range = lMax - lMin;
 
     // ---- sharpening (also the result for every non-edge pixel): strongest
-    // on faint texture detail, fading out as the local contrast nears 0.5, and
-    // never more than half the local range past it - so no halos on edges.
-    float3 avg4 = (cN + cS + cW + cE) * 0.25;
-    float3 lo = min(min(min(cN, cS), min(cW, cE)), cM);
-    float3 hi = max(max(max(cN, cS), max(cW, cE)), cM);
-    float amp = cParams.y * saturate(1 - range * 2);
-    float3 over = (hi - lo) * 0.5;
-    float3 sharp = saturate(clamp(cM + (cM - avg4) * amp, lo - over, hi + over));
+    // on faint texture detail, fading out as the contrast around the pixel
+    // nears 0.5, and never more than half that range past it - so no halos.
+    float3 sharp = cM;
+    if (cParams.y > 0) {
+        // the blur: the cross 1 px out, bilinear taps 1.5 px out on the
+        // diagonals (each the average of a 2x2 block) and 2 px out on the axes
+        float2 d1 = px * 1.5, d2 = px * 2.0;
+        float3 w0 = Tap(uv + float2(-d1.x, -d1.y)), w1 = Tap(uv + float2(d1.x, -d1.y));
+        float3 w2 = Tap(uv + float2(-d1.x,  d1.y)), w3 = Tap(uv + float2(d1.x,  d1.y));
+        float3 w4 = Tap(uv + float2(0, -d2.y)), w5 = Tap(uv + float2(0, d2.y));
+        float3 w6 = Tap(uv + float2(-d2.x, 0)), w7 = Tap(uv + float2(d2.x, 0));
+        float3 blur = (cM * 2 + cN + cS + cW + cE + w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7) / 14;
+        float3 lo = min(min(min(min(cN, cS), min(cW, cE)), cM), min(min(min(w0, w1), min(w2, w3)), min(min(w4, w5), min(w6, w7))));
+        float3 hi = max(max(max(max(cN, cS), max(cW, cE)), cM), max(max(max(w0, w1), max(w2, w3)), max(max(w4, w5), max(w6, w7))));
+        float3 span = hi - lo;
+        float wide = max(range, max(span.r, max(span.g, span.b)));
+        float amp = cParams.y * 2 * saturate(1 - wide * 2);
+        float3 over = span * 0.5;
+        sharp = saturate(clamp(cM + (cM - blur) * amp, lo - over, hi + over));
+    }
 
     bool edge = cParams.x > 0.5 && range >= max(cParams.z, lMax * 0.125);
     if (!edge)
