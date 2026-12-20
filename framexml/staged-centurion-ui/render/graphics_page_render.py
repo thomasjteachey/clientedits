@@ -66,11 +66,12 @@ def page_main(c, on):
     gy = hy + 12 + 6
     for name, what in (('Lighting', 'ambient occlusion, sun and contact shadows'),
                        ('Image', 'anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom'),
-                       ('World', 'lights from torches, fires and spells; realistic water; height fog, soft particles')):
+                       ('World', 'lights from torches, fires and spells; realistic water; height fog, soft particles'),
+                       ('Sky', "a glowing sky in each zone's colors, clouds, distance haze")):
         w = c.text(name, x0 + 16, gy, 9, GOLD)
         c.wrap(what, x0 + 16 + w + 6, gy, 9, WHITE, PW - 56 - w)
         gy += 21
-    vy = hy + 12 + 6 + 64 + 10
+    vy = hy + 12 + 6 + 78 + 10
     section(c, x0 + 16, vy, 'View')
     # never greyed (it is the game's farclip)
     slider(c, x0 + 20, vy + 12 + 18 - 2, 'View distance', '2500 yd', 'Near', 'Far', enabled=True, w=160)

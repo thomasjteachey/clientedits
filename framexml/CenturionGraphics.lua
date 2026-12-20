@@ -5,7 +5,8 @@
 --   Centurion Graphics   the master switch, view distance, grass and detail
 --     Lighting           ambient occlusion, sun and contact shadows (src/lighting.cpp)
 --     Image              edges, render scale, the look of the frame and unit outlines (src/postfx.cpp)
---     World              lights, water, sky, fog (CenturionWorld.lua, loaded after this file)
+--     World              lights, water, fog, weather (CenturionWorld.lua, loaded after this file)
+--     Sky                sky, clouds, distance haze (CenturionSky.lua, loaded after World)
 --
 -- Each control is a CVar the DLL registers (centurionGraphics in lighting.cpp,
 -- the rest in gfxoptions.cpp) before FrameXML loads. The DLL reads them every
@@ -182,10 +183,11 @@ guide:SetPoint("TOPLEFT", pages, "BOTTOMLEFT", 0, -6);
 guide:SetPoint("RIGHT", main, "RIGHT", -24, 0);
 guide:SetJustifyH("LEFT");
 guide:SetJustifyV("TOP");
-guide:SetHeight(64);
+guide:SetHeight(78);
 guide:SetText("|cffffd100Lighting|r  ambient occlusion, sun and contact shadows\n"..
 	"|cffffd100Image|r  anti-aliasing, sharpening, tone mapping, color grading, exposure, bloom\n"..
-	"|cffffd100World|r  lights from torches, fires and spells; realistic water; height fog, soft particles");
+	"|cffffd100World|r  lights from torches, fires and spells; realistic water; height fog, soft particles\n"..
+	"|cffffd100Sky|r  a glowing sky in each zone's colors, clouds, distance haze");
 
 -- View distance: this slider IS the game's farclip (the same setting as
 -- Effects > View Distance), not a copy. The DLL raises the engine's cap
