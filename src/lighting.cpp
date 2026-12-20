@@ -91,6 +91,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <intrin.h>
 #include "lighting.h"
 #include "lighting_shaders.h"
 #include "atmosphere.h"
@@ -678,6 +679,17 @@ static bool  g_inPass     = false;    // our own device calls: never recorded
 static IDirect3DVertexShader9* g_curVs = NULL;
 static BYTE  g_curLayout  = kLayoutNone;
 static IDirect3DSurface9* g_curDepth = NULL;
+static void* g_curDepthFrom = NULL;   // return address of the call that bound g_curDepth
+// The INTZ surface the last Reset released (an address only, never touched).
+// gx keeps a raw, unreferenced copy of the bound depth at [0xC6033C] (saved by
+// 0x68E510, bound again by 0x68E540): the stock automatic depth surface keeps
+// its address across a Reset, ours is a new texture, so the saved copy would
+// point at freed memory and the world would draw with a dead depth buffer (the
+// see-through world with sun shadows on, after changing a Video setting).
+static IDirect3DSurface9* g_deadDepth = NULL;
+static bool g_saidDeadDepth = false;
+static IDirect3DSurface9** const kGxSavedDepth = (IDirect3DSurface9**)0x00C6033C;
+static void* const kGxRestoreDepthRet = (void*)0x0068E561;   // after 0x68E540's SetDepthStencilSurface
 static bool  g_layoutBad[3];          // its projection did not look like the client's: never replayed
 static bool  g_saidLayoutBad[3];
 
@@ -1008,6 +1020,11 @@ static bool AppendDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim,
     return true;
 }
 
+static void* SavedGxDepth()
+{
+    __try { return *(void**)kGxSavedDepth; } __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
+}
+
 static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim, INT base, UINT minIndex,
                         UINT numVerts, UINT start, UINT count)
 {
@@ -1016,9 +1033,11 @@ static void CaptureDraw(IDirect3DDevice9* d, bool indexed, D3DPRIMITIVETYPE prim
         // the world drawing with a depth buffer that is not ours: none of its
         // draws reach the shadow map (and its depth is not what the pass reads)
         g_saidWorldDepth = g_curDepth;
-        Log("frame %lu: the world draws with %s as its depth buffer (ours is %p); the shadow map skips its draws",
-            g_frameNo, !g_curDepth ? "no surface" : g_curDepth == g_smSurf ? "the shadow atlas" : "another surface",
-            (void*)g_depthSurf);
+        Log("frame %lu: the world draws with %s %p as its depth buffer (ours is %p, bound from %p, gx saved "
+            "%p); the shadow map skips its draws",
+            g_frameNo, !g_curDepth ? "no surface" : g_curDepth == g_smSurf ? "the shadow atlas" :
+            g_curDepth == g_deadDepth ? "the FREED pre-Reset depth" : "another surface",
+            (void*)g_curDepth, (void*)g_depthSurf, g_curDepthFrom, SavedGxDepth());
     }
     if (!layout || g_layoutBad[layout] || !g_curDepth || g_curDepth != g_depthSurf || !count)
         return;
@@ -1389,8 +1408,17 @@ static HRESULT __stdcall SetDSHook(IDirect3DDevice9* d, IDirect3DSurface9* s)
         g_saidAtlasAsDepth = true;
         s = g_depthSurf;
     }
+    // gx putting back a depth it saved before the last Reset: that surface is freed
+    if (s && s == g_deadDepth && g_depthSurf && s != g_depthSurf && _ReturnAddress() == kGxRestoreDepthRet) {
+        if (!g_saidDeadDepth)
+            Log("gx put back the depth buffer it saved before the Reset (%p, freed): ours (%p) is bound instead",
+                (void*)s, (void*)g_depthSurf);
+        g_saidDeadDepth = true;
+        s = g_depthSurf;
+    }
     // (render scale's stand-in for the depth counts as the client's own)
     g_curDepth = RenderScale_ClientDepth(s);
+    g_curDepthFrom = _ReturnAddress();
     if (g_ownHold && s != g_smSurf) {       // ours read back and set again is not the game's
         if (s) s->AddRef();
         if (g_game.ds) g_game.ds->Release();
@@ -2264,7 +2292,31 @@ static void ForgetBadProjections()
     g_saidWorldDepth = (void*)1;
 }
 
+static HRESULT ResetInner(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp);
+
 static HRESULT __stdcall ResetHook(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
+{
+    IDirect3DSurface9* before = g_ownDepth ? g_depthSurf : NULL;   // its address, for gx's saved copy
+    HRESULT hr = ResetInner(dev, pp);
+    if (SUCCEEDED(hr) && before && before != g_depthSurf) {
+        g_deadDepth = before;
+        g_saidDeadDepth = false;
+        // gx's saved copy of the bound depth: point it at what is bound now
+        IDirect3DSurface9* now = NULL;
+        HRESULT got = g_realGetDS ? g_realGetDS(dev, &now) : dev->GetDepthStencilSurface(&now);
+        if (FAILED(got)) now = NULL;
+        __try {
+            if (*kGxSavedDepth == before) {
+                *kGxSavedDepth = now;           // raw and unreferenced, as gx keeps it
+                Log("Reset: gx's saved depth pointed at the released depth %p; now %p", (void*)before, (void*)now);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (now) now->Release();
+    }
+    return hr;
+}
+
+static HRESULT ResetInner(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
     ReleaseFrameObjects();
     ForgetBadProjections();
