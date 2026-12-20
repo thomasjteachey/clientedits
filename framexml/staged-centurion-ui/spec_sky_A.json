@@ -1,0 +1,11 @@
+{
+  "name": "patch-enUS-A",
+  "change": "sky",
+  "stage": "/tmp/skypub/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "41b0f1c2629f0fca483f9cb804fde403",
+    "Interface\\FrameXML\\FrameXML.toc": "5a37d20485d247bb6a4d1952b786ceb8",
+    "Interface\\FrameXML\\CenturionSky.lua": null
+  }
+}
