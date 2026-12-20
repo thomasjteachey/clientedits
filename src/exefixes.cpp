@@ -87,7 +87,7 @@ static int  g_solidZoom   = 1;
 static int  g_iconSnap    = 1;
 static int  g_hdPortraits = 1;
 static int  g_portraitSize = 256;
-static int  g_hdFonts     = 0;        // off until tried in a real client (it loads during start-up)
+static int  g_hdFonts     = 1;        // on by default (owner, 2026-12-20)
 static char g_dir[MAX_PATH];
 static char g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -179,7 +179,7 @@ void ExeFixes_LoadSettings(const char* dir)
     g_hdPortraits = GetPrivateProfileIntA("ExeFixes", "HDPortraits", 1, g_ini) != 0;
     int size = GetPrivateProfileIntA("ExeFixes", "PortraitSize", 256, g_ini);
     g_portraitSize = size < 64 ? 64 : size > 512 ? 512 : size;
-    g_hdFonts = GetPrivateProfileIntA("ExeFixes", "HDFonts", 0, g_ini) != 0;
+    g_hdFonts = GetPrivateProfileIntA("ExeFixes", "HDFonts", 1, g_ini) != 0;
     IniTime(g_iniTime);
 }
 
