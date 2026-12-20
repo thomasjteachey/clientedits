@@ -1,7 +1,8 @@
 -- CenturionGraphics.lua: one switch for every Centurion graphics change, on the
 -- Video > Effects page (title row, right). Today it switches the client-tweaks
--- DLL's lighting (ambient occlusion + sun contact shadows); later graphics work
--- hangs off the same CVar.
+-- DLL's lighting (ambient occlusion + sun shadows, src/lighting.cpp) and its
+-- edge anti-aliasing + sharpening (src/postfx.cpp); later graphics work hangs off
+-- the same CVar.
 --
 -- centurionGraphics is registered by the DLL (src/lighting.cpp), which reads it
 -- every frame and saves it to AnimSpeedFix.ini [Lighting] Enabled. The box acts
@@ -24,7 +25,8 @@ if panel then
 	box:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -150, -12);
 	_G[box:GetName().."Text"]:SetText("Centurion graphics");
 	box.tooltipText = "Centurion's graphics: soft shadows where things meet (ambient "..
-		"occlusion) and sun shadows cast by nearby objects.\n\n"..
+		"occlusion), sun shadows cast by nearby objects, smooth edges instead of "..
+		"jagged ones (anti-aliasing) and sharper textures.\n\n"..
 		"Takes effect at once. Needs Direct3D 9 (not d3d9ex) and Multisampling off.";
 
 	box:SetScript("OnClick", function(self)
