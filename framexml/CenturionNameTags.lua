@@ -59,7 +59,7 @@ local FIXES = {
 	  "Takes effect the next time you start the game." },
 	{ "centurionHDFonts", "CenturionHDFontsCheck", "HD fonts",
 	  "All text (chat, tooltips, names, damage numbers) stays sharp at any size and interface scale. "..
-	  "Uses Lexara by Stormhand.\n\nTakes effect the next time you start the game." },
+	  "Uses Lexara by Stormhand." },
 	{ "centurionIconSnap", "CenturionIconSnapCheck", "Sharp icons in text",
 	  "Icons inside text (raid markers, coins, quest marks) sit on whole pixels, so they stay crisp "..
 	  "instead of blurring at some interface scales." },

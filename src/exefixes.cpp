@@ -46,7 +46,18 @@
 //   (0x6C3FC0..0x6C8CC0), the client's FreeType (0x991050..0x993370) and the
 //   device creation 0x682CB0, none of which this DLL touches. Not loaded when
 //   the font renderer is already hooked (a Lexara installed as dsound.dll or
-//   version.dll). Start-up only.
+//   version.dll).
+//   Live: Lexara has to be loaded at start-up (it learns each font when the
+//   game opens it), so it is loaded whether HDFonts is on or off ([ExeFixes]
+//   LoadLexara = 0 keeps it out entirely), and our build exports
+//   Lexara_SetEnabled: off, it answers "no HD font" for every face and the
+//   game draws its own glyphs. The centurionHDFonts CVar's change callback (a
+//   jmp in the int3 run after 0x6C5E51, see kHdThunk) flips it and then does
+//   what the game does when the window is resized (0x6BE1DD): CGxFont::Reset
+//   (0x6C3960) on every font in the list at [0xAD9AB4], which empties the
+//   glyph cache and lays every string out again. Each string's Lexara bits
+//   (m_flags +5Ch: 0x40000000 "needs HD geometry", top byte its atlas version)
+//   are cleared first and, when switching on, the "needs" bit set again.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -80,6 +91,14 @@ static const BYTE  kSiteMaskSig[]    = { 0xBF, 0x40, 0x00, 0x00, 0x00 };
 static const DWORD kMaskFn           = 0x006176A0;   // mask builder, size in eax
 static const BYTE  kMaskFnSig[]      = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x05, 0x00, 0x00 };
 static const DWORD kFontRenderBatch  = 0x006C53A0;   // CGxuFont render batch: Lexara's first detour
+static const DWORD kFontList         = 0x00AD9AB4;   // first CGxFont; next = [font+4]
+static const DWORD kFontReset        = 0x006C3960;   // CGxFont::Reset, thiscall
+static const BYTE  kFontResetSig[]   = { 0x53, 0x56, 0x8B, 0xF1, 0xE8 };
+// The HD fonts CVar callback must be inside Wow.exe's .text (fatal #134
+// otherwise, see nametag.cpp): a jmp in the int3 run after `ret 4` at
+// 0x6C5E51 (0x6C5E54..0x6C5E5F), which nothing else here uses.
+static const DWORD kHdThunk          = 0x006C5E54;
+static const BYTE  kHdThunkSig[]     = { 0xCC, 0xCC, 0xCC, 0xCC, 0xCC };
 
 // ------------------------------------------------------------------ settings
 static int  g_lightsStay  = 1;
@@ -88,6 +107,7 @@ static int  g_iconSnap    = 1;
 static int  g_hdPortraits = 1;
 static int  g_portraitSize = 256;
 static int  g_hdFonts     = 1;        // on by default (owner, 2026-12-20)
+static int  g_loadLexara  = 1;        // 0: never load Lexara (crash fallback)
 static char g_dir[MAX_PATH];
 static char g_ini[MAX_PATH];
 static FILETIME g_iniTime;
@@ -180,6 +200,7 @@ void ExeFixes_LoadSettings(const char* dir)
     int size = GetPrivateProfileIntA("ExeFixes", "PortraitSize", 256, g_ini);
     g_portraitSize = size < 64 ? 64 : size > 512 ? 512 : size;
     g_hdFonts = GetPrivateProfileIntA("ExeFixes", "HDFonts", 1, g_ini) != 0;
+    g_loadLexara = GetPrivateProfileIntA("ExeFixes", "LoadLexara", 1, g_ini) != 0;
     IniTime(g_iniTime);
 }
 
@@ -335,9 +356,61 @@ static bool InstallHdPortraits(int size)
 }
 
 // ------------------------------------------------------------------ HD fonts
+typedef void (__cdecl* LexSet_t)(int on);
+static LexSet_t g_lexSet = NULL;      // NULL: no switchable Lexara of ours
+static bool g_hdThunk = false;
+
+static bool FontLinkOk(DWORD p) { return p && !(p & 1); }
+
+// The game's own window-resize reset over every font, Lexara bits cleared.
+static int ResetAllFonts(bool hd)
+{
+    int fonts = 0;
+    __try {
+        for (DWORD f = *(DWORD*)kFontList; FontLinkOk(f); f = *(DWORD*)(f + 4)) {
+            const DWORD link = *(DWORD*)(f + 8);
+            for (DWORD s = *(DWORD*)(f + 0x10); FontLinkOk(s); s = *(DWORD*)(s + link + 4))
+                *(DWORD*)(s + 0x5C) &= 0x00FFFFFF;
+            ((void (__fastcall*)(DWORD, DWORD))kFontReset)(f, 0);
+            if (hd)
+                for (DWORD s = *(DWORD*)(f + 0x10); FontLinkOk(s); s = *(DWORD*)(s + link + 4))
+                    *(DWORD*)(s + 0x5C) |= 0x40000000;
+            ++fonts;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+    return fonts;
+}
+
+// centurionHDFonts' change callback (also called once when it is registered).
+// Returns true, "accept the value", like the client's own callbacks.
+static bool __cdecl HDFontsChanged(void* cvar, void* a, const char* newValue, int userArg)
+{
+    (void)cvar; (void)a; (void)userArg;
+    if (!newValue || !*newValue) return true;
+    const int on = newValue[0] != '0';
+    if (on == g_hdFonts) return true;
+    g_hdFonts = on;
+    if (!g_lexSet) {
+        Log("HD fonts -> %d (Lexara not switchable here; takes effect at the next start)", on);
+        return true;
+    }
+    g_lexSet(on);
+    const int n = ResetAllFonts(on != 0);
+    if (n < 0) Log("HD fonts -> %d: fault walking the font list; text may look odd until a restart", on);
+    else Log("HD fonts -> %d, %d fonts rebuilt", on, n);
+    return true;
+}
+
+void* ExeFixes_HDFontsCallback()
+{
+    return g_hdThunk ? (void*)kHdThunk : NULL;
+}
+
 static const char* LoadLexara()
 {
-    if (!g_hdFonts) return "off";
+    if (!g_loadLexara) return "not loaded (LoadLexara = 0)";
     if (Readable((const void*)kFontRenderBatch, 1) && *(const BYTE*)kFontRenderBatch == 0xE9)
         return "already hooked (another Lexara?), ours not loaded";
     char path[MAX_PATH];
@@ -349,7 +422,20 @@ static const char* LoadLexara()
         Log("HD fonts: LoadLibrary(%s) failed, error %lu", path, GetLastError());
         return "failed to load";
     }
-    return *(const BYTE*)kFontRenderBatch == 0xE9 ? "on" : "loaded, but the font code is not hooked";
+    if (*(const BYTE*)kFontRenderBatch != 0xE9) return "loaded, but the font code is not hooked";
+    g_lexSet = (LexSet_t)GetProcAddress(h, "Lexara_SetEnabled");
+    if (!g_lexSet) return g_hdFonts ? "on (an old lexara.dll: no live switch)" : "loaded, on (an old lexara.dll cannot be switched off)";
+    g_lexSet(g_hdFonts);
+    if (!Is(kFontReset, kFontResetSig, sizeof(kFontResetSig)))
+        Log("HD fonts: 0x%08X is not CGxFont::Reset; switching needs a restart", kFontReset);
+    else if (!Is(kHdThunk, kHdThunkSig, sizeof(kHdThunkSig)))
+        Log("HD fonts: 0x%08X is not int3 padding; switching needs a restart", kHdThunk);
+    else {
+        BYTE jmp[5] = { 0xE9 };
+        Rel32(jmp + 1, kHdThunk + 1, (DWORD)&HDFontsChanged);
+        g_hdThunk = Write(kHdThunk, jmp, 5);
+    }
+    return g_hdFonts ? (g_hdThunk ? "on (live switch)" : "on") : (g_hdThunk ? "off (live switch)" : "off");
 }
 
 // ------------------------------------------------------------------ install

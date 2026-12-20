@@ -291,7 +291,10 @@ void GfxOptions_WorldLuaReady()
     int done = 0;
     for (int i = 0; i < kOpts; ++i) {
         __try {
-            ((CVarRegister_t)kCVarRegister)(g_opts[i].cvar, 0, 0x10, g_opts[i].last, NULL, 4, 0, 1, 0);
+            ((CVarRegister_t)kCVarRegister)(g_opts[i].cvar, 0, 0x10, g_opts[i].last,
+                // HD fonts switch at once (exefixes.cpp); the rest are polled
+                strcmp(g_opts[i].cvar, "centurionHDFonts") == 0 ? ExeFixes_HDFontsCallback() : NULL,
+                4, 0, 1, 0);
             ++done;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             g_ok = false;
