@@ -1,0 +1,1 @@
+{"name": "patch-enUS-A", "change": "hdlive", "stage": "/tmp/hdlive/stage", "backup_dir": "/home/brokilodeluxe/patch-backups", "files": {"Interface\\FrameXML\\CenturionNameTags.lua": "4460a0446191aa7e23210b8d783cd03a"}}
