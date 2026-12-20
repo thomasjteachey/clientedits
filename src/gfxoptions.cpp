@@ -54,6 +54,7 @@ static Option g_opts[] = {
     { "centurionBloom",          "PostFX",   "Bloom",            "1",   0, 0 },
     { "centurionBloomAmount",    "PostFX",   "BloomAmount",      "0.5", 0.0f, 1.5f },
     { "centurionAutoExposure",   "PostFX",   "AutoExposure",     "1",   0, 0 },
+    { "centurionOutline",        "PostFX",   "Outline",          "1",   0, 0 },
     { "centurionBrightness",     "PostFX",   "Brightness",       "50",  0.0f, 100.0f },
     { "centurionContrast",       "PostFX",   "UserContrast",     "50",  0.0f, 100.0f },
     { "centurionHeightFog",      "Atmosphere", "HeightFog",      "1",   0, 0 },

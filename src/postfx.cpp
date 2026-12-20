@@ -41,7 +41,7 @@
 //   has its own [PostFX] key, set from Video > Effects > Centurion Graphics
 //   (gfxoptions.cpp writes the page's CVars to them; re-read when the ini
 //   changes): AntiAlias, Sharpen, SharpenAmount, ToneMap, ColorGrade, Bloom,
-//   BloomAmount, AutoExposure, Brightness, UserContrast; tuning keys under ReadSettings. On a multisampled back buffer the AA half
+//   BloomAmount, AutoExposure, Brightness, UserContrast, Outline (outline.inl); tuning keys under ReadSettings. On a multisampled back buffer the AA half
 //   stays off (the hardware already did it); sharpening still runs.
 //   [PostFX] Hooks = 0 leaves the call site alone.
 //
@@ -110,6 +110,7 @@ static int   g_tone         = 1;       // the filmic curve
 static int   g_grade        = 1;       // split toning from the zone's light
 static int   g_bloom        = 1;
 static int   g_exposure     = 1;
+static int   g_outline      = 1;       // the line around target and mouseover (outline.inl)
 static float g_brightness   = 50.0f;   // the page's sliders, 0..100, 50 = as drawn
 static float g_userContrast = 50.0f;
 static float g_bloomAmount  = 0.5f;    // the page's slider (0..1.5)
@@ -271,13 +272,14 @@ static void ReadSettings()
     g_expMax        = IniFloat("ExposureMax", 1.8f, 1.0f, 4.0f);
     g_expDarkSec    = IniFloat("ExposureDarkSeconds", 1.2f, 0.05f, 10.0f);
     g_expBrightSec  = IniFloat("ExposureBrightSeconds", 0.5f, 0.05f, 10.0f);
+    g_outline       = GetPrivateProfileIntA("PostFX", "Outline", 1, g_ini) != 0;
     g_brightness    = IniFloat("Brightness", 50.0f, 0.0f, 100.0f);
     g_userContrast  = IniFloat("UserContrast", 50.0f, 0.0f, 100.0f);
 }
 
 static bool AdjustOn()  { return g_brightness != 50.0f || g_userContrast != 50.0f; }
 static bool GradeOn()   { return g_tone || g_grade || (g_bloom && g_bloomAmount > 0) || g_exposure || AdjustOn(); }
-static bool AnyOn()     { return g_aa || g_sharpen || GradeOn(); }
+static bool AnyOn()     { return g_aa || g_sharpen || GradeOn() || g_outline; }
 
 void PostFx_LoadSettings(const char* dir)
 {
@@ -291,6 +293,11 @@ void PostFx_LoadSettings(const char* dir)
 }
 
 // ------------------------------------------------------------ device objects
+// outline.inl's hold on the device objects
+static void OutlineReleaseFrame();
+static void OutlineReleaseAll();
+static void OutlineForget();
+
 static void SafeRelease(IUnknown*& p)
 {
     if (p) { p->Release(); p = NULL; }
@@ -311,6 +318,7 @@ static void ReleaseFrameObjects()
     for (int i = 0; i < 2; ++i) { RELEASE(g_adS[i]); RELEASE(g_ad[i]); }
     g_adValid = false;
     RELEASE(g_state);
+    OutlineReleaseFrame();
     g_w = g_h = 0;
     g_fmt = D3DFMT_UNKNOWN;
 }
@@ -321,6 +329,7 @@ static void ReleaseAll()
     RELEASE(g_decl);
     RELEASE(g_vs);
     RELEASE(g_ps);
+    OutlineReleaseAll();
     RELEASE(g_psGrade); RELEASE(g_psPre); RELEASE(g_psDown); RELEASE(g_psUp);
     RELEASE(g_psLum); RELEASE(g_psAvg); RELEASE(g_psAdapt);
 }
@@ -388,6 +397,7 @@ static bool EnsureObjects(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d)
         g_ad[0] = g_ad[1] = NULL; g_adS[0] = g_adS[1] = NULL; g_adValid = false;
         g_psGrade = g_psPre = g_psDown = g_psUp = g_psLum = g_psAvg = g_psAdapt = NULL;
         g_blFmt = D3DFMT_UNKNOWN; g_lumFmt = D3DFMT_UNKNOWN;
+        OutlineForget();
         g_w = g_h = 0;
         g_fmt = D3DFMT_UNKNOWN;
         D3DDEVICE_CREATION_PARAMETERS cp;
@@ -702,6 +712,16 @@ static bool RunPass(IDirect3DDevice9* dev, bool aa, bool sharpen)
     return SUCCEEDED(hr);
 }
 
+#include "outline.inl"
+
+static void OutlineReleaseFrame()
+{
+    RELEASE(g_maskSurf); RELEASE(g_mask);
+    g_maskUsed = false;
+}
+static void OutlineReleaseAll() { RELEASE(g_psOutline); }
+static void OutlineForget() { g_maskSurf = NULL; g_mask = NULL; g_psOutline = NULL; g_maskUsed = false; }
+
 // ------------------------------------------------------------------ the switch
 static void Poll()
 {
@@ -743,13 +763,28 @@ static void __cdecl WorldEndHook()
         return;
     __try {
         Poll();
-        if (!g_active || !AnyOn())
+        if (!g_active || !AnyOn()) {
+            OutlineEndFrame();
             return;
+        }
         BYTE* gx = *(BYTE**)kGxDevicePtr;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
         if (!dev || dev->TestCooperativeLevel() != D3D_OK)
             return;
         bool drew = RunPass(dev, g_aa != 0, g_sharpen != 0);
+        // after the anti-aliasing: the line stays crisp. The device is taken
+        // here too, so the outline works with every other part switched off.
+        if (g_outline) {
+            IDirect3DSurface9* rt = NULL;
+            D3DSURFACE_DESC d = {};
+            if (dev != g_dev && SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt) {
+                rt->GetDesc(&d);
+                EnsureObjects(dev, d);
+                rt->Release();
+            }
+            OutlineComposite(dev);
+        }
+        OutlineEndFrame();
         if (drew && !g_saidRun) {
             g_saidRun = true;
             Log("first frame drawn: %ux%u, anti-aliasing %d, sharpening %d (%.2f), tone %d, grade %d, bloom %d "
@@ -785,4 +820,5 @@ void PostFx_Install()
     Log("installed at 0x%08X (follows %s, now %s; AntiAlias %d, Sharpen %d, ToneMap %d, ColorGrade %d, Bloom %d, "
         "AutoExposure %d)", kSiteWorldEnd, kCVarName, g_active ? "on" : "off", g_aa, g_sharpen, g_tone, g_grade,
         g_bloom, g_exposure);
+    OutlineInstall();
 }

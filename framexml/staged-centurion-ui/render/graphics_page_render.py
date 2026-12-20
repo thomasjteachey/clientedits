@@ -106,6 +106,8 @@ def page_image(c, on):
         checkbox(c, rx, y, label, True, enabled=on)
         y += 28
     slider(c, rx + 6, y + 16, 'Bloom strength', '', 'Low', 'High', enabled=on, w=160)
+    section(c, rx + 2, y + 64, 'Units')
+    checkbox(c, rx, y + 82, 'Outline target and mouseover', True, enabled=on)
 
 
 def page_world(c, on):

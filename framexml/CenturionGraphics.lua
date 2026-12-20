@@ -4,7 +4,7 @@
 --
 --   Centurion Graphics   the master switch, view distance, grass and detail
 --     Lighting           ambient occlusion, sun and contact shadows (src/lighting.cpp)
---     Image              edges and the look of the frame (src/postfx.cpp)
+--     Image              edges, the look of the frame and unit outlines (src/postfx.cpp)
 --     World              lights, water, sky, fog (CenturionWorld.lua, loaded after this file)
 --
 -- Each control is a CVar the DLL registers (centurionGraphics in lighting.cpp,
@@ -342,7 +342,7 @@ local image = CenturionGraphics_NewPage("VideoOptionsCenturionImagePanel", "Imag
 	{ centurionAntiAlias = "1", centurionSharpen = "1", centurionSharpenAmount = "0.60",
 	  centurionToneMap = "1", centurionColorGrade = "1", centurionAutoExposure = "1",
 	  centurionBloom = "1", centurionBloomAmount = "0.50",
-	  centurionBrightness = "50.00", centurionContrast = "50.00" });
+	  centurionBrightness = "50.00", centurionContrast = "50.00", centurionOutline = "1" });
 image.afterDefault = SyncGlow;
 
 -- Left column: edges
@@ -381,6 +381,11 @@ local bloom = image:Check("Bloom", "centurionBloom", "Bloom",
 	exposure, 0, -2, SyncGlow);
 image:Slider("BloomAmount", "centurionBloomAmount", "Bloom strength",
 	"How strongly bright light glows.", 0, 1.5, 0.05, bloom, 4, -18);
+
+local units = image:Header("Units", bloom, 2, -48);
+image:Check("Outline", "centurionOutline", "Outline target and mouseover",
+	"A thin line around your target and the unit under the cursor, on the parts you can see (never "..
+	"through walls).", units, -2, -6);
 
 -- Top level first (it lands right below Effects, the last stock entry), then its pages.
 OptionsFrame_AddCategory(VideoOptionsFrame, main);
