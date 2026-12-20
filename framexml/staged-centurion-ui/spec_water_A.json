@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "water",
+  "stage": "/tmp/centmode/water/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionWorld.lua": "818f5c0d55ae986055f4d3fb601d783e"
+  }
+}

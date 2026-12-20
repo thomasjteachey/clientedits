@@ -134,6 +134,12 @@ the pass running again after it.
   zones show un-fogged water nearer than that, lower `[Water] FadeStart`.
 - Cost: one extra draw per liquid draw, two frame copies, one full-screen pass.
 
+## Published
+
+client-tweaks 1.00093 (stealth-glide mirror 1.00059) from a2b2d16, and patch-enUS-A
+1.00412 (CenturionWorld.lua, `framexml/staged-centurion-ui/spec_water_A.json`),
+2026-12-19. Not yet seen in a client.
+
 ## Keys ([Water] in AnimSpeedFix.ini)
 
 `Enabled` (centurionWater), `Reflections` (centurionWaterReflections),
