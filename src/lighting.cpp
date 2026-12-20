@@ -1403,8 +1403,10 @@ static void PlHarvest()
 // emitter: the buffer is write-combined memory), and become lights at the draw
 // that follows, when that draw blends additively (DESTBLEND ONE): one light
 // per emitter at the brightness-weighted centre, in the particles' colour
-// times the texture's hue, reaching past their spread. Positions are in the
-// world (identity world matrix, the game's camera-relative frame). Particles
+// times the texture's hue, reaching past their spread. The written positions
+// are in VIEW space (the writer applies the view matrix, and 0x97A580 sets the
+// view to identity, vt+0xa4 = 0x689050), so they are taken back to the world
+// with the view in force at the write. Particles
 // draw after our pass, so a frame lights with the previous frame's emitters
 // (kept in the world-fixed frame, so a turning camera does not drag them).
 // [Lighting] SpellLights / SpellLightStrength; follows PointLights.
@@ -1440,6 +1442,7 @@ static SpFill    g_spFill[64];
 static int       g_spSampN = 0, g_spFillN = 0;
 static unsigned  g_spFills = 0, g_spSaid = 0;
 static float     g_spHue[3] = { 1, 1, 1 };   // the additive draw's texture
+static bool      CamNow(float* v2w, float* proj);   // the gx view in force, inverted
 static bool ReadMatrices(BYTE* gx, float* view, float* proj);
 
 // Called from the draw hooks while inside an emitter draw: how it blends.
@@ -1552,14 +1555,14 @@ static bool SpLightFrom(const BYTE* v, DWORD stride, DWORD colOff, int count, fl
     // colour: the particles' hue; brightness grows with how much glows (four
     // vertices a particle, the texture's mean about a quarter of full), easing
     // toward 1 so a big fire is bright but never blinding
-    double total = (sr + sg + sb) / 3.0 / 4.0 * 0.25 * countScale;
+    double total = (sr + sg + sb) / 3.0 / 4.0 * 0.5 * countScale;
     float bright = (float)(1.0 - exp(-total * 1.5)) * 1.4f * strength;
     double m = sr > sg ? sr : sg; if (sb > m) m = sb;
     if (!(m > 0) || !(bright > 0.02f)) return false;
     for (int k = 0; k < 3; ++k) L.w[k] = c3[k] + off[k];
     L.col[0] = (float)(sr / m) * bright; L.col[1] = (float)(sg / m) * bright; L.col[2] = (float)(sb / m) * bright;
-    float r = (float)spread * 1.5f + 3.0f;
-    L.r = r < 3.0f ? 3.0f : r > 14.0f ? 14.0f : r;
+    float r = (float)spread * 1.5f + 8.0f;      // a bolt at chest height reaches the ground
+    L.r = r > 14.0f ? 14.0f : r;
 
     return true;
 }
@@ -1597,11 +1600,7 @@ static void SpCollect()
         ++g_spOtherCam;
         return;
     }
-    // the camera-relative frame -> the world-fixed one (as ReadCamNow)
-    float off[3] = { 0, 0, 0 };
-    if (fabsf(view[12]) + fabsf(view[13]) + fabsf(view[14]) < 1.0f && Finite(kCameraPos, 3))
-        memcpy(off, kCameraPos, 12);
-
+    const float off[3] = { 0, 0, 0 };      // the samples are the world's already
     for (int i = 0; i < g_spFillN; ++i) {
         const SpFill& f = g_spFill[i];
         SpLight L;
@@ -1635,12 +1634,16 @@ static void SpSampleFill(const BYTE* pos, const BYTE* colour, DWORD posStride, D
     int particles = verts / perParticle;
     int n = particles < 16 ? particles : 16;
     if (g_spSampN + n > 1024) return;
+    float v2w[16], proj[16];
+    if (!CamNow(v2w, proj)) return;
     for (int i = 0; i < n; ++i) {
         int v = (int)((long long)i * particles / n) * perParticle;
         const float* a = (const float*)(pos + v * posStride);
         const float* b = (const float*)(pos + (v + perParticle / 2) * posStride);
         SpSample& s = g_spSamp[g_spSampN + i];
-        for (int k = 0; k < 3; ++k) s.p[k] = 0.5f * (a[k] + b[k]);
+        float e[3];
+        for (int k = 0; k < 3; ++k) e[k] = 0.5f * (a[k] + b[k]);
+        for (int k = 0; k < 3; ++k) s.p[k] = e[0] * v2w[k] + e[1] * v2w[4 + k] + e[2] * v2w[8 + k] + v2w[12 + k];
         s.c = *(const DWORD*)(colour + v * colStride);
     }
     SpFill& f = g_spFill[g_spFillN++];
@@ -2836,6 +2839,7 @@ static bool ReadCamNow(float* v2w, float* proj)
     return Finite(v2w, 16);
 }
 static bool (*g_readCamNow)(float*, float*) = ReadCamNow;
+static bool CamNow(float* v2w, float* proj) { return g_readCamNow(v2w, proj); }
 
 // The game's linear fog (the same globals atmosphere.cpp reads).
 static void ReadFog(float& start, float& end)

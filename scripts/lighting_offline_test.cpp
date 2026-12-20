@@ -202,6 +202,24 @@ int main(int argc, char** argv)
         Check("spell light: invisible particles light nothing",
               !SpLightFrom((const BYTE*)q, sizeof(PV), 12, 8, 1.0f, off, 1.0f, L), 0.0f);
 
+        // as the game writes them: view space, turned into the world's at the write
+        {
+            bool (*was)(float*, float*) = g_readCamNow;
+            g_readCamNow = [](float* v2w, float* proj) -> bool {
+                float rows[16] = { 1, 0, 0, 0,   0, 0, 1, 0,   0, 1, 0, 0,   100, 0, 0, 1 };
+                memcpy(v2w, rows, sizeof(rows)); memset(proj, 0, 64); return true;
+            };
+            float pos[4][3] = { { 9, 5, 20 }, { 10, 5, 20 }, { 11, 5, 20 }, { 10, 5, 20 } };
+            DWORD col[4] = { 0xFF40FF80, 0xFF40FF80, 0xFF40FF80, 0xFF40FF80 };
+            g_spFillN = g_spSampN = 0;
+            SpSampleFill((const BYTE*)pos, (const BYTE*)col, 12, 4, 4, 4);
+            const float* w = g_spSamp[0].p;       // the first and third corner: view (10, 5, 20)
+            Check("spell light: a written particle's view position becomes its world position",
+                  g_spFillN == 1 && fabsf(w[0] - 110) < 0.01f && fabsf(w[1] - 20) < 0.01f && fabsf(w[2] - 5) < 0.01f, w[1]);
+            g_spFillN = g_spSampN = 0;
+            g_readCamNow = was;
+        }
+
         // into a view: the world-fixed frame round a camera at the origin looking down +y
         FrameInputs fi = {};
         fi.proj[0] = fi.proj[5] = 1.0f; fi.proj[11] = 1.0f;
