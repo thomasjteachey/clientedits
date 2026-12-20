@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "bouncelight",
+  "stage": "/tmp/centmode/bouncelight/stage",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionGraphics.lua": "9fc66e4fb7600348d4157a5cd5ea38e6"
+  }
+}
