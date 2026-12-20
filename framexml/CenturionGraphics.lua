@@ -143,6 +143,56 @@ local bloom = Check("Bloom", "centurionBloom", "Bloom",
 local bloomAmount = Slider("BloomAmount", "centurionBloomAmount", "Bloom strength",
 	"How strongly bright light glows.", 0, 1.5, 0.05, bloom, 4, -18);
 
+-- View distance: this slider IS the game's farclip (the same setting as
+-- Effects > View Distance), not a copy. The DLL raises the engine's cap
+-- (gfxoptions.cpp, [View] MaxDistance), and GetCVarMax reports the raised cap,
+-- so the range follows whatever the DLL allows. Not part of the master switch:
+-- it is the game's own setting, only with a longer reach.
+local FARCLIP_MIN = 177;
+local function FarclipMax()
+	local ok, value = pcall(GetCVarMax, "farclip");
+	value = ok and tonumber(value) or nil;
+	if ( not value or value < 1277 ) then
+		value = 1277;
+	end
+	return value;
+end
+
+local view = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+view:SetPoint("TOPLEFT", bloomAmount, "BOTTOMLEFT", -2, -26);
+view:SetText("View");
+
+local distance = CreateFrame("Slider", "VideoOptionsCenturionGraphicsViewDistance", panel, "OptionsSliderTemplate");
+distance:SetWidth(160);
+distance:SetPoint("TOPLEFT", view, "BOTTOMLEFT", 2, -18);
+distance.tooltipText = "How far you can see. The same setting as Effects > View Distance, but it reaches "..
+	"twice as far.\n\nFarther costs frame rate and memory, most of all in big open zones.";
+_G[distance:GetName().."Low"]:SetText("Near");
+_G[distance:GetName().."High"]:SetText("Far");
+local distanceText = _G[distance:GetName().."Text"];
+local function DistanceLabel(value)
+	distanceText:SetText(format("View distance: %d yd", value));
+end
+distance:SetScript("OnValueChanged", function(self, value)
+	value = math.floor(value + 0.5);
+	DistanceLabel(value);
+	if ( not self.loading ) then
+		SetCVar("farclip", tostring(value));
+	end
+end);
+
+-- The game's own slider stops at 1277; give it the same reach, or pressing
+-- Okay on Effects would pull a longer distance back to 1277.
+local function WidenStockSlider()
+	local stock = VideoOptionsEffectsPanelViewDistance;
+	if ( stock ) then
+		local lo = stock:GetMinMaxValues();
+		local hi = FarclipMax();
+		stock:SetMinMaxValues(lo, hi);
+		stock:SetValueStep((hi - lo) / 10);
+	end
+end
+
 -- Everything but the master switch follows it; a slider follows its box too.
 local function Refresh(self)
 	local on = Get(MASTER) == "1";
@@ -167,6 +217,14 @@ local function Refresh(self)
 			BlizzardOptionsPanel_Slider_Disable(slider);
 		end
 	end
+	local hi = FarclipMax();
+	distance.loading = true;
+	distance:SetMinMaxValues(FARCLIP_MIN, hi);
+	distance:SetValueStep((hi - FARCLIP_MIN) / 20);
+	local value = tonumber(Get("farclip")) or FARCLIP_MIN;
+	distance:SetValue(value);
+	DistanceLabel(math.floor(math.min(math.max(value, FARCLIP_MIN), hi) + 0.5));
+	distance.loading = nil;
 end
 
 local DEFAULTS = {
@@ -208,6 +266,7 @@ local login = CreateFrame("Frame");
 login:RegisterEvent("PLAYER_ENTERING_WORLD");
 login:SetScript("OnEvent", function(self)
 	self:UnregisterAllEvents();
+	WidenStockSlider();
 	if ( Get(MASTER) == "1" and Get("centurionBloom") == "1" ) then
 		SetCVar("ffxGlow", "0");
 	end

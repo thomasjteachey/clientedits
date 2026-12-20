@@ -62,6 +62,11 @@ def page(c, on):
         checkbox(c, rx, y, label, True, enabled=on)
         y += 28
     slider(c, rx + 6, y + 16, 'Bloom strength', '', 'Low', 'High', enabled=on, w=160)
+    # View: header 26 under the Bloom bar (bar = baseline+2 .. +19), slider bar
+    # 18 under the 12-tall header; never greyed (it is the game's farclip).
+    vy = y + 16 + 19 + 26
+    section(c, rx, vy, 'View')
+    slider(c, rx + 6, vy + 12 + 18 - 2, 'View distance', '2500 yd', 'Near', 'Far', enabled=True, w=160)
 
 
 def render(out, on=True):

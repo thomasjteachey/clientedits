@@ -13,6 +13,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,59 @@ static Option g_opts[] = {
     { "centurionAutoExposure",   "PostFX",   "AutoExposure",     "1",   0, 0 },
 };
 static const int kOpts = sizeof(g_opts) / sizeof(g_opts[0]);
+
+// View distance: the page's slider is the game's own farclip CVar (the same one
+// Video > Effects > View Distance sets), so there is nothing to mirror. What the
+// DLL changes is how far it may go: the engine clamps farclip in 0x780770 to
+// 183.33 .. 1583.33 yd (791.67 on cards it thinks have under 1 GB unless
+// farClipOverride = 1), and GetCVarMax("farclip"), which sizes the stock slider,
+// answers a hard 1277 (0x514EFE in game, 0x4DE05A at the glue screens). All
+// three caps become [View] MaxDistance. Terrain streaming follows farclip
+// (0x7CC0B0 sizes the loaded tile box from it), so nothing else needs patching.
+// MaxDistance = 0 leaves the client stock.
+static const DWORD kFarclipCapLow   = 0x00A3E70C;   // float 791.6667
+static const DWORD kFarclipCapHigh  = 0x00A3E710;   // float 1583.3334
+static const DWORD kFarclipLuaMax   = 0x009F57D8;   // double 1277.0
+static const float kFarclipStockLow = 791.6667f, kFarclipStockHigh = 1583.3334f;
+static const float kFarclipMaxLimit = 5000.0f;
+static float g_maxDistance = 2500.0f;
+
+static void Log(const char* fmt, ...);
+
+static bool WriteConst(DWORD at, const void* value, size_t n)
+{
+    DWORD old;
+    if (!VirtualProtect((void*)at, n, PAGE_READWRITE, &old)) return false;
+    memcpy((void*)at, value, n);
+    VirtualProtect((void*)at, n, old, &old);
+    return true;
+}
+
+static void ApplyViewDistance()
+{
+    if (g_maxDistance <= 0.0f) {
+        Log("view distance: [View] MaxDistance = 0, engine caps left stock");
+        return;
+    }
+    // .rdata of Wow.exe: always mapped and readable.
+    float low = *(const float*)kFarclipCapLow;
+    float high = *(const float*)kFarclipCapHigh;
+    double luaMax = *(const double*)kFarclipLuaMax;
+    if (fabsf(low - kFarclipStockLow) > 0.01f || fabsf(high - kFarclipStockHigh) > 0.01f ||
+        luaMax != 1277.0) {
+        Log("view distance: caps not the stock values (%.2f, %.2f, %.1f); left alone", low, high, luaMax);
+        return;
+    }
+    float cap = g_maxDistance;
+    double capD = cap;
+    if (!WriteConst(kFarclipCapLow, &cap, sizeof(cap)) ||
+        !WriteConst(kFarclipCapHigh, &cap, sizeof(cap)) ||
+        !WriteConst(kFarclipLuaMax, &capD, sizeof(capD))) {
+        Log("view distance: VirtualProtect failed; caps left stock");
+        return;
+    }
+    Log("view distance: farclip may go to %.0f yd (stock 1583, slider 1277)", cap);
+}
 
 static char  g_dir[MAX_PATH];
 static char  g_ini[MAX_PATH];
@@ -111,6 +165,16 @@ void GfxOptions_LoadSettings(const char* dir)
         GetPrivateProfileStringA(g_opts[i].section, g_opts[i].key, g_opts[i].def, buf, sizeof(buf), g_ini);
         Normalise(g_opts[i], buf, g_opts[i].last, sizeof(g_opts[i].last));
     }
+    char buf[32];
+    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.0f", g_maxDistance);
+    GetPrivateProfileStringA("View", "MaxDistance", buf, buf, sizeof(buf), g_ini);
+    float maxDist = (float)atof(buf);
+    if (!(maxDist > 0.0f)) maxDist = 0.0f;
+    else if (maxDist < kFarclipStockHigh) maxDist = kFarclipStockHigh;
+    else if (maxDist > kFarclipMaxLimit) maxDist = kFarclipMaxLimit;
+    g_maxDistance = maxDist;
+    ApplyViewDistance();
+
     g_ok = Sig(kCVarRegister, kCVarRegisterSig, sizeof(kCVarRegisterSig)) &&
            Sig(kCVarLookup, kCVarLookupSig, sizeof(kCVarLookupSig));
     if (!g_ok)
