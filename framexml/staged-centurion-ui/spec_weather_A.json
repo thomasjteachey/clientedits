@@ -1,0 +1,9 @@
+{
+  "name": "patch-enUS-A",
+  "change": "weather",
+  "stage": "/tmp/fogw/weather/stageA",
+  "backup_dir": "/home/brokilodeluxe/patch-backups",
+  "files": {
+    "Interface\\FrameXML\\CenturionWorld.lua": "b6dc8d014f7d28e6f52a7c26369142a6"
+  }
+}
