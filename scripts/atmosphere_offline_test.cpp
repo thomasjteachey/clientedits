@@ -529,6 +529,150 @@ static void BaseTests()
     Check("fog base: a teleport resets it", fabsf(b3 - 94) < 0.01f, b3);
 }
 
+// ------------------------------------------------------------ weather
+// Camera level along world +x, 3 yd over a floor; a red wall 30 yd ahead fills
+// the upper left quarter, the upper right is sky.
+static void WeatherTests(IDirect3DDevice9* dev)
+{
+    IDirect3DTexture9* intz = NULL; IDirect3DSurface9* ds = NULL;
+    IDirect3DTexture9* rtTex = NULL; IDirect3DSurface9* rt = NULL;
+    dev->CreateTexture(W, H, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &intz, NULL);
+    dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtTex, NULL);
+    if (!intz || !rtTex) { Check("weather test textures", false, 0); return; }
+    intz->GetSurfaceLevel(0, &ds); rtTex->GetSurfaceLevel(0, &rt);
+
+    const float n = 0.5f, f = 1000.0f;
+    float proj[16] = {};
+    proj[0] = 1.0f; proj[5] = 2.0f; proj[10] = (f + n) / (f - n); proj[11] = 1; proj[14] = -2 * f * n / (f - n);
+    D3DVIEWPORT9 vp = { 0, 0, W, H, 0, 1 };
+    AtmosInputs in = {};
+    in.vp = vp;
+    memcpy(in.proj, proj, sizeof(proj));
+    in.depthA = (1 + proj[10]) * 0.5f;
+    in.depthB = proj[14] * 0.5f;
+    in.farLimit = 1e5f;
+    in.worldZ[1] = 1;
+    in.camZ = 100; in.fogColor = 0xFF8090A0; in.fogEnd = 800; in.outdoor = 1;
+    in.v2w[0][2] = 1; in.v2w[1][0] = -1; in.v2w[2][1] = 1; in.v2w[2][3] = 100;
+    in.light[0] = in.light[1] = in.light[2] = 0.8f;
+    D3DSURFACE_DESC dd;
+    ds->GetDesc(&dd);
+    g_fog = 0; g_volOn = 0; g_wetOn = 1;
+    auto win = [&](float vz) { return in.depthA + in.depthB / vz; };
+
+    struct CVtx { float x, y, z, rhw; DWORD c; };
+    auto quad = [&](float x0, float y0, float x1, float y1, float d0, float d1, DWORD c) {
+        CVtx q[4] = { { x0, y0, d0, 1, c }, { x1, y0, d0, 1, c }, { x0, y1, d1, 1, c }, { x1, y1, d1, 1, c } };
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(CVtx));
+    };
+    auto run = [&](float wallZ) {
+        dev->SetRenderTarget(0, rt);
+        dev->SetDepthStencilSurface(ds);
+        dev->SetViewport(&vp);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF404040, 1.0f, 0);
+        dev->SetVertexShader(NULL); dev->SetPixelShader(NULL);
+        dev->SetTexture(0, NULL);
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->BeginScene();
+        // floor: 1/vz is linear down the screen: vz = 3 * p5 / -ndc.y
+        float top = H * 0.525f;
+        float zTop = 3.0f * 2.0f / ((top / H) * 2 - 1), zBot = 3.0f * 2.0f;
+        quad(0, top, (float)W, (float)H, win(zTop), win(zBot), 0xFF606060);
+        if (wallZ > 0) quad(0, 0, W / 2.0f, H / 2.0f, win(wallZ), win(wallZ), 0xFFC02020);
+        RenderAtmosphere(dev, ds, intz, dd, rt, in, false, in.camZ - 6.0f);
+        dev->EndScene();
+    };
+
+    const int fx = W / 4, fy = H - 6;
+    const float floor0 = 0x60 / 255.0f, wall0 = 0xC0 / 255.0f, sky0 = 0x40 / 255.0f;
+    in.wet = 0; run(30);
+    Check("wet: dry world unchanged", fabsf(ReadPixel(dev, rt, fx, fy) - floor0) < 0.01f, ReadPixel(dev, rt, fx, fy));
+    in.wet = 1; in.rain = 0; run(30);
+    float fl = ReadPixel(dev, rt, fx, fy), wall = ReadPixel(dev, rt, W / 4, H / 4, 2);
+    float sky = ReadPixel(dev, rt, 3 * W / 4, H / 4);
+    Check("wet: the floor changes", fabsf(fl - floor0) > 0.04f, fl);
+    Check("wet: the wall darkens a little", wall < wall0 - 0.03f && wall > wall0 * 0.7f, wall);
+    Check("wet: the sky does not", fabsf(sky - sky0) < 0.01f, sky);
+    // how far the red wall shows up in the floor (reflections)
+    float red = 0;
+    for (int y = H / 2 + 3; y < (int)H; ++y)
+        for (int x = 8; x < (int)W / 2 - 8; ++x) {
+            float d = ReadPixel(dev, rt, x, y, 2) - ReadPixel(dev, rt, x, y, 1);
+            if (d > red) red = d;
+        }
+    Check("wet: the floor mirrors the red wall somewhere", red > 0.02f, red);
+    in.outdoor = 0; run(30);
+    Check("wet: nothing indoors", fabsf(ReadPixel(dev, rt, fx, fy) - floor0) < 0.01f, 0);
+    in.outdoor = 1; g_wetOn = 0; run(30);
+    Check("wet: switch off, unchanged", fabsf(ReadPixel(dev, rt, fx, fy) - floor0) < 0.01f, 0);
+    g_wetOn = 1; in.wet = 0;
+
+    // drops
+    run(-1);
+    g_frame += 1;
+    DropFrame df = {};
+    df.frame = g_frame; df.vp = vp;
+    df.proj[0] = 1; df.proj[1] = 2;
+    df.w2v[0][1] = -1; df.w2v[1][2] = 1; df.w2v[2][0] = 1;
+    df.cam[2] = 100; df.outdoor = 1;
+    df.light[0] = df.light[1] = df.light[2] = 0.9f;
+    g_precipDensity = 2.0f;
+    int lit = 0, drawn = 0;
+    auto drops = [&](int type, float intensity) {
+        dev->SetRenderTarget(0, rt);
+        dev->SetViewport(&vp);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);
+        WeatherNow w = { type, intensity };
+        dev->BeginScene();
+        drawn = RenderDrops(dev, df, w, 12.5f);
+        dev->EndScene();
+        lit = 0;
+        for (int y = 0; y < (int)H; y += 1)
+            for (int x = 0; x < (int)W; x += 1)
+                if (ReadPixel(dev, rt, x, y) > 0.03f) ++lit;
+    };
+    drops(1, 1.0f);
+    Check("rain: drops drawn and seen", drawn == 12000 && lit > 40, (float)lit);
+    int rain = lit;
+    drops(1, 0.2f);
+    Check("rain: lighter rain draws fewer", drawn == 2400 && lit < rain, (float)lit);
+    drops(2, 1.0f);
+    Check("snow: flakes drawn and seen", drawn == 9000 && lit > 40, (float)lit);
+    drops(3, 1.0f);
+    Check("sandstorm: none of ours", drawn == 0 && lit == 0, (float)lit);
+    drops(1, 0.0f);
+    Check("no weather: none", drawn == 0, (float)drawn);
+    DWORD blend = 1;
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+    Check("rain: state put back", blend == FALSE, (float)blend);
+    g_precipDensity = 1.0f;
+
+    // wetness over time: soaks in heavy rain, dries after, a teleport starts dry
+    float cam[2] = { 0, 0 };
+    DWORD t = 1000;
+    g_wet = 0; g_wetTick = 0; g_wetAt[0] = g_wetAt[1] = 0;
+    WeatherNow heavy = { 1, 1.0f }, none = { 0, 0.0f };
+    for (int i = 0; i < 40; ++i) UpdateWetness(heavy, cam, t += 1000);
+    Check("wetness: soaked after 40 s of heavy rain", g_wet > 0.95f, g_wet);
+    for (int i = 0; i < 80; ++i) UpdateWetness(none, cam, t += 1000);
+    Check("wetness: dry 80 s after", g_wet == 0.0f, g_wet);
+    for (int i = 0; i < 40; ++i) UpdateWetness(heavy, cam, t += 1000);
+    cam[0] = 5000;
+    UpdateWetness(none, cam, t += 16);
+    Check("wetness: a teleport starts dry", g_wet == 0.0f, g_wet);
+
+    dev->SetDepthStencilSurface(NULL);
+    rt->Release(); rtTex->Release(); ds->Release(); intz->Release();
+}
+
 int main(int argc, char** argv)
 {
     const char* dir = argc > 1 ? argv[1] : "fixtures";
@@ -554,6 +698,7 @@ int main(int argc, char** argv)
     DepthAndFog(dev, d3d);
     printf("volumetrics:\n");
     VolumeTests(dev);
+    WeatherTests(dev);
     printf("fog base height:\n");
     BaseTests();
     printf("reset:\n");

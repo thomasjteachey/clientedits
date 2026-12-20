@@ -15,6 +15,16 @@
 //   height) with a floor higher up; the shafts fade indoors, under water and at
 //   night, the glow does not.
 //
+// WEATHER ([Weather]; "Heavier rain and snow" and "Wet ground" on the page)
+//   The client's weather object says what falls and how hard. While it rains or
+//   snows we add our own streaks / flakes after the client's weather pass (a
+//   box of particles repeating round the camera in world space, hidden behind
+//   geometry by the depth copy). Rain also soaks the world: a wetness that
+//   builds up over ~half a minute and dries over ~a minute, drawn before the
+//   fog as darkening, puddles, reflections and drop rings on up-facing outdoor
+//   surfaces (PS_Wet). Both fade with the player indoors (there is no per-pixel
+//   roof test).
+//
 // HEIGHT FOG
 //   Once a frame, after the solid world (and lighting.cpp's AO / shadows) and
 //   before the water and particles: a full-screen pass over the world viewport
@@ -74,6 +84,14 @@
 //               particle pass around the original call.
 //   [0xC5DF88]  CGxDevice (+0x397C device, +0xF80 depth range, +0xF88
 //               projection, +0x1AF8 / +0x1B00 view stack): as lighting.cpp.
+//   0x004F9175  `call 0x77F030` in the world orchestrator: `mov ecx, [0xCD7544];
+//               jmp 0x78CA50`, the weather render (after the liquid). Re-pointed
+//               to WeatherThunk: the original, then our rain / snow. (The
+//               under-water order calls it from 0x4F91AB, left alone.)
+//   0x00CD7544  the weather object: +0x08 the current intensity 0..1 (eased
+//               toward +0x00 by its update 0x784870), +0x20 the type (Weather.dbc
+//               EffectType: 1 rain, 2 snow, 3 sand), set by 0x7846A0 from the
+//               SMSG_WEATHER handler 0x526A70.
 //   0x00CD8F5C  camera position; 0x004D3790 / 0x004D4DB0 / 0x0071B7F0 the
 //               player's outdoors test (as lighting.cpp).
 
@@ -95,6 +113,10 @@ static const DWORD kFrameStock       = 0x00780640;
 static const DWORD kSiteBatch        = 0x00821556;
 static const DWORD kBatchFn          = 0x00821100;
 static const BYTE  kBatchSig[]       = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x7C, 0x8B, 0x45, 0x10 };
+static const DWORD kSiteWeather      = 0x004F9175;
+static const DWORD kWeatherFn        = 0x0077F030;
+static const BYTE  kWeatherSig[]     = { 0x8B, 0x0D, 0x44, 0x75, 0xCD, 0x00, 0xE9 };
+#define kWeatherPtr  0x00CD7544
 static const DWORD kSiteRibbon       = 0x00823AAD;
 static const DWORD kRibbonFn         = 0x00820F40;
 static const BYTE  kRibbonSig[]      = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x50 };
@@ -186,6 +208,31 @@ static IDirect3DPixelShader9*       g_psFog   = NULL;
 static IDirect3DTexture9*           g_zTex    = NULL;   // linear view z, R32F (or R16F)
 static IDirect3DSurface9*           g_zSurf   = NULL;
 static IDirect3DStateBlock9*        g_state   = NULL;
+
+// weather ([Weather])
+static int   g_precip        = 1;      // Precipitation (centurionWeather)
+static int   g_wetOn         = 1;      // WetSurfaces (centurionWetSurfaces)
+static float g_precipDensity = 1.0f;   // Density (the page's slider)
+static IDirect3DPixelShader9*       g_psWet      = NULL;
+static IDirect3DVertexShader9*      g_vsPrecip   = NULL;
+static IDirect3DPixelShader9*       g_psPrecip   = NULL;
+static IDirect3DVertexDeclaration9* g_precipDecl = NULL;
+static IDirect3DVertexBuffer9*      g_precipVb   = NULL;   // managed: survive Reset
+static IDirect3DIndexBuffer9*       g_precipIb   = NULL;
+static IDirect3DTexture9*           g_copyTex    = NULL;   // the frame, for PS_Wet
+static IDirect3DSurface9*           g_copySurf   = NULL;
+static const int kDrops = 12000;       // at Density 2 in the heaviest rain
+static bool  g_weatherBad = false;
+static DWORD g_weatherOrig = kWeatherFn;
+static float g_wet = 0.0f;             // how soaked the world is, 0..1
+static DWORD g_wetTick = 0;
+static float g_wetAt[2] = {};
+static bool  g_saidRain = false;
+struct WeatherNow { int type; float intensity; };
+static WeatherNow g_weather = { 0, 0.0f };
+// what the weather site needs from this frame's pass
+struct DropFrame { DWORD frame; D3DVIEWPORT9 vp; float proj[4], w2v[3][4], cam[3], light[3], outdoor; };
+static DropFrame g_drop = {};
 static IDirect3DPixelShader9*       g_psVol     = NULL;
 static IDirect3DPixelShader9*       g_psVolComp = NULL;
 static IDirect3DTexture9*           g_volTex    = NULL;   // half size, A16B16G16R16F: light, view z
@@ -314,6 +361,13 @@ static void ReadSettings()
     g_volAniso    = IniFloat("VolumetricAnisotropy", 0.6f, 0.0f, 0.95f);
     g_volPhase    = IniFloat("VolumetricSun", 0.12f, 0.0f, 2.0f);
     g_volGlow     = IniFloat("VolumetricGlow", 0.035f, 0.0f, 1.0f);
+    g_precip      = GetPrivateProfileIntA("Weather", "Precipitation", 1, g_ini) != 0;
+    g_wetOn       = GetPrivateProfileIntA("Weather", "WetSurfaces", 1, g_ini) != 0;
+    char density[32];
+    GetPrivateProfileStringA("Weather", "Density", "1.0", density, sizeof(density), g_ini);
+    g_precipDensity = (float)atof(density);
+    if (!(g_precipDensity >= 0.0f)) g_precipDensity = 0.0f;
+    if (g_precipDensity > 2.0f) g_precipDensity = 2.0f;
 }
 
 void Atmosphere_LoadSettings(const char* dir)
@@ -806,6 +860,8 @@ static void ReleaseFrameObjects()
     RELEASE(g_zSurf);
     RELEASE(g_zTex);
     RELEASE(g_state);
+    RELEASE(g_copySurf);
+    RELEASE(g_copyTex);
     g_zW = g_zH = 0;
     g_zValid = false;
 }
@@ -836,6 +892,8 @@ static bool EnsureObjects(IDirect3DDevice9* dev, UINT w, UINT h)
     if (dev != g_dev) {
         g_zTex = NULL; g_zSurf = NULL; g_state = NULL; g_decl = NULL; g_vs = NULL;
         g_psDepth = NULL; g_psFog = NULL; g_zW = g_zH = 0; g_zValid = false;
+        g_psWet = NULL; g_vsPrecip = NULL; g_psPrecip = NULL; g_precipDecl = NULL; g_precipVb = NULL;
+        g_precipIb = NULL; g_copyTex = NULL; g_copySurf = NULL; g_weatherBad = false;
         g_psVol = NULL; g_psVolComp = NULL; g_volTex = NULL; g_volSurf = NULL; g_volBad = false;
         g_vsN = g_psN = 0;             // their device is gone
         D3DDEVICE_CREATION_PARAMETERS cp;
@@ -894,6 +952,9 @@ struct AtmosInputs {
     DWORD fogColor;
     float fogEnd;
     float outdoor;                     // 0..1
+    float v2w[3][4];                   // world.i = dot(row.xyz, view v); w = camera world position
+    float light[3];                    // the game's direct light colour
+    float wet, rain;                   // how soaked (0..1), rain falling now (0..1)
     const LightingVolume* vol;         // this frame's sun map and lights (NULL: no volumetrics)
 };
 
@@ -927,6 +988,194 @@ static void DrawFullScreen(IDirect3DDevice9* dev)
 {
     static const float tri[3][4] = { { -1, -1, 0.5f, 1 }, { -1, 3, 0.5f, 1 }, { 3, -1, 0.5f, 1 } };
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
+}
+
+// ------------------------------------------------- weather
+static bool EnsureWeather(IDirect3DDevice9* dev)
+{
+    if (g_weatherBad) return false;
+    if (g_precipIb) return true;
+    static const D3DVERTEXELEMENT9 el[] = {
+        { 0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 }, D3DDECL_END()
+    };
+    bool ok = SUCCEEDED(dev->CreatePixelShader((const DWORD*)kAtmosWetPS, &g_psWet)) &&
+              SUCCEEDED(dev->CreateVertexShader((const DWORD*)kAtmosPrecipVS, &g_vsPrecip)) &&
+              SUCCEEDED(dev->CreatePixelShader((const DWORD*)kAtmosPrecipPS, &g_psPrecip)) &&
+              SUCCEEDED(dev->CreateVertexDeclaration(el, &g_precipDecl)) &&
+              SUCCEEDED(dev->CreateVertexBuffer(kDrops * 4 * 16, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+                                                &g_precipVb, NULL)) &&
+              SUCCEEDED(dev->CreateIndexBuffer(kDrops * 6 * 2, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED,
+                                               &g_precipIb, NULL));
+    float* v = NULL;
+    WORD* ix = NULL;
+    if (ok && SUCCEEDED(g_precipVb->Lock(0, 0, (void**)&v, 0))) {
+        unsigned seed = 77u;
+        auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) * (1.0f / 16777216.0f); };
+        for (int i = 0; i < kDrops; ++i) {
+            float x = rnd(), y = rnd(), z = rnd();
+            for (int k = 0; k < 4; ++k, v += 4) { v[0] = x; v[1] = y; v[2] = z; v[3] = (float)k; }
+        }
+        g_precipVb->Unlock();
+    } else
+        ok = false;
+    if (ok && SUCCEEDED(g_precipIb->Lock(0, 0, (void**)&ix, 0))) {
+        static const WORD quad[6] = { 0, 1, 2, 2, 1, 3 };
+        for (int i = 0; i < kDrops; ++i)
+            for (int k = 0; k < 6; ++k) *ix++ = (WORD)(i * 4 + quad[k]);
+        g_precipIb->Unlock();
+    } else
+        ok = false;
+    if (!ok) {
+        RELEASE(g_precipIb); RELEASE(g_precipVb); RELEASE(g_precipDecl);
+        RELEASE(g_psWet); RELEASE(g_vsPrecip); RELEASE(g_psPrecip);
+        g_weatherBad = true;
+        Log("creating the weather shaders or buffers failed: no rain, snow or wet ground of ours");
+    }
+    return ok;
+}
+
+// Wet ground over the frame so far (the depth copy made, the pass states set).
+static void RenderWet(IDirect3DDevice9* dev, IDirect3DSurface9* rt, const AtmosInputs& in, float air)
+{
+    float strength = in.outdoor * air;
+    if (!g_wetOn || in.wet <= 0.01f || strength <= 0.01f || !EnsureWeather(dev))
+        return;
+    D3DSURFACE_DESC d;
+    if (FAILED(rt->GetDesc(&d)) || d.Width != g_zW || d.Height != g_zH || d.MultiSampleType != D3DMULTISAMPLE_NONE)
+        return;
+    if (!g_copyTex &&
+        (FAILED(dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT,
+                                   &g_copyTex, NULL)) || FAILED(g_copyTex->GetSurfaceLevel(0, &g_copySurf)))) {
+        RELEASE(g_copySurf); RELEASE(g_copyTex);
+        g_weatherBad = true;
+        return;
+    }
+    dev->SetTexture(1, NULL);
+    if (FAILED(dev->StretchRect(rt, NULL, g_copySurf, NULL, D3DTEXF_NONE)))
+        return;
+    float c[13][4] = {};
+    c[0][0] = (float)in.vp.X; c[0][1] = (float)in.vp.Y; c[0][2] = (float)in.vp.Width; c[0][3] = (float)in.vp.Height;
+    c[1][0] = 1.0f / g_zW; c[1][1] = 1.0f / g_zH;
+    c[2][0] = in.proj[0]; c[2][1] = in.proj[5]; c[2][2] = in.proj[8]; c[2][3] = in.proj[9];
+    memcpy(c[7], in.v2w, sizeof(in.v2w));
+    c[10][0] = in.wet; c[10][1] = in.rain; c[10][2] = (GetTickCount() % 3600000u) / 1000.0f;
+    c[10][3] = strength;
+    for (int i = 0; i < 3; ++i) {
+        float fog = ((in.fogColor >> (16 - 8 * i)) & 0xFF) / 255.0f;
+        float sky = fog * 0.75f + in.light[i] * 0.25f + 0.04f;
+        c[11][i] = sky > 1 ? 1 : sky;
+        c[12][i] = in.light[i];
+    }
+    dev->SetPixelShaderConstantF(0, c[0], 13);
+    dev->SetRenderTarget(0, rt);
+    dev->SetViewport(&in.vp);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    dev->SetSamplerState(1, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(1, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    dev->SetSamplerState(1, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(1, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    dev->SetSamplerState(1, D3DSAMP_SRGBTEXTURE, FALSE);
+    dev->SetTexture(0, g_zTex);
+    dev->SetTexture(1, g_copyTex);
+    dev->SetPixelShader(g_psWet);
+    DrawFullScreen(dev);
+    dev->SetTexture(1, NULL);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+}
+
+// Our rain streaks / snow flakes into the bound world target. Returns drops drawn.
+static int RenderDrops(IDirect3DDevice9* dev, const DropFrame& f, const WeatherNow& w, float seconds)
+{
+    bool snow = w.type == 2;
+    float amount = w.intensity > 1 ? 1 : w.intensity;
+    int n = (int)((snow ? 4500.0f : 6000.0f) * g_precipDensity * amount);
+    if (n > kDrops) n = kDrops;
+    if ((w.type != 1 && w.type != 2) || n < 8 || f.outdoor <= 0.01f || !g_zTex || !g_state || !EnsureWeather(dev))
+        return 0;
+    g_state->Capture();
+    float c[8][4] = {};
+    memcpy(c[0], f.w2v, sizeof(f.w2v));
+    memcpy(c[3], f.proj, sizeof(f.proj));
+    memcpy(c[4], f.cam, sizeof(f.cam));
+    c[4][3] = seconds;
+    const float box[4]  = { snow ? 30.0f : 36.0f, snow ? 30.0f : 36.0f, snow ? 18.0f : 26.0f, snow ? 1.0f : 0.0f };
+    const float vel[4]  = { snow ? 0.5f : 1.6f, snow ? 0.3f : 0.9f, snow ? -1.7f : -22.0f, 1.1f };
+    const float size[4] = { snow ? 0.035f : 0.009f, snow ? 0.0016f : 0.00075f, 0, 0 };
+    memcpy(c[5], box, 16); memcpy(c[6], vel, 16); memcpy(c[7], size, 16);
+    float ps[2][4] = {};
+    const float tint[3] = { snow ? 0.92f : 0.66f, snow ? 0.95f : 0.73f, snow ? 1.0f : 0.84f };
+    for (int i = 0; i < 3; ++i) {
+        float light = 0.35f + 0.65f * f.light[i];
+        ps[0][i] = tint[i] * (light > 1 ? 1 : light);
+    }
+    ps[0][3] = (snow ? 0.8f : 0.42f) * f.outdoor;
+    ps[1][0] = 1.0f / g_zW; ps[1][1] = 1.0f / g_zH; ps[1][2] = snow ? 1.0f : 0.0f;
+
+    SetPassStates(dev);
+    dev->SetViewport(&f.vp);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                D3DCOLORWRITEENABLE_BLUE);
+    dev->SetVertexDeclaration(g_precipDecl);
+    dev->SetVertexShader(g_vsPrecip);
+    dev->SetPixelShader(g_psPrecip);
+    dev->SetVertexShaderConstantF(0, c[0], 8);
+    dev->SetPixelShaderConstantF(0, ps[0], 2);
+    dev->SetTexture(0, g_zTex);
+    dev->SetStreamSource(0, g_precipVb, 0, 16);
+    dev->SetIndices(g_precipIb);
+    dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, n * 4, 0, n * 2);
+    dev->SetTexture(0, NULL);
+    g_state->Apply();
+    // set the game's shaders again through the device hooks, so their trackers match
+    IDirect3DVertexShader9* vs = NULL;
+    if (SUCCEEDED(dev->GetVertexShader(&vs))) { dev->SetVertexShader(vs); if (vs) vs->Release(); }
+    IDirect3DPixelShader9* cur = NULL;
+    if (SUCCEEDED(dev->GetPixelShader(&cur))) { dev->SetPixelShader(cur); if (cur) cur->Release(); }
+    return n;
+}
+
+// The client's weather as it stands.
+static bool ReadWeather(WeatherNow& w)
+{
+    w.type = 0; w.intensity = 0;
+    BYTE* o = Readable((const void*)kWeatherPtr, 4) ? *(BYTE**)kWeatherPtr : NULL;
+    if (!o || !Readable(o, 0x24)) return false;
+    float i = *(const float*)(o + 0x08);
+    int type = *(const int*)(o + 0x20);
+    if (!_finite(i) || type < 0 || type > 3) return false;
+    w.type = type;
+    w.intensity = i < 0 ? 0 : i > 1 ? 1 : i;
+    return true;
+}
+
+// Rain soaks the world over some 20-60 s and it dries over 70; a long jump of
+// the camera (teleport) starts dry.
+static void UpdateWetness(const WeatherNow& w, const float* cam, DWORD now)
+{
+    float dt = g_wetTick ? (now - g_wetTick) / 1000.0f : 0.0f;
+    g_wetTick = now;
+    if (dt > 1.0f) dt = 1.0f;
+    if (fabsf(cam[0] - g_wetAt[0]) + fabsf(cam[1] - g_wetAt[1]) > 300.0f) g_wet = 0.0f;
+    g_wetAt[0] = cam[0]; g_wetAt[1] = cam[1];
+    if (w.type == 1 && w.intensity > 0.05f) {
+        float top = 0.35f + w.intensity;
+        if (top > 1.0f) top = 1.0f;
+        if (g_wet < top) {
+            g_wet += dt * (0.4f + w.intensity) / 25.0f;
+            if (g_wet > top) g_wet = top;
+        } else
+            g_wet = g_wet - dt / 70.0f > top ? g_wet - dt / 70.0f : top;
+    } else {
+        g_wet -= dt / 70.0f;
+        if (g_wet < 0.0f) g_wet = 0.0f;
+    }
 }
 
 // The fog's base height this frame (follows the camera down at once, up slowly).
@@ -1072,6 +1321,9 @@ static bool RenderAtmosphere(IDirect3DDevice9* dev, IDirect3DSurface9* depth, ID
     float under = (in.fogEnd - 60.0f) / 80.0f;
     under = under < 0 ? 0 : under > 1 ? 1 : under;
 
+    // wet ground, under the fog
+    RenderWet(dev, rt, in, under);
+
     // the height fog
     g_lastFogA = 0;
     if (fog) {
@@ -1185,11 +1437,12 @@ static void Poll()
         FILETIME t;
         if (IniTime(t) && CompareFileTime(&t, &g_iniTime) != 0) {
             g_iniTime = t;
-            int fog = g_fog, soft = g_soft, vol = g_volOn;
+            int fog = g_fog, soft = g_soft, vol = g_volOn, precip = g_precip, wetOn = g_wetOn;
             ReadSettings();
-            if (fog != g_fog || soft != g_soft || vol != g_volOn)
-                Log("ini changed: HeightFog %d, SoftParticles %d, Volumetrics %d", g_fog, g_soft, g_volOn);
-            if (!g_fog && !g_soft && !g_volOn) ReleaseFrameObjects();
+            if (fog != g_fog || soft != g_soft || vol != g_volOn || precip != g_precip || wetOn != g_wetOn)
+                Log("ini changed: HeightFog %d, SoftParticles %d, Volumetrics %d, Precipitation %d, WetSurfaces %d",
+                    g_fog, g_soft, g_volOn, g_precip, g_wetOn);
+            if (!g_fog && !g_soft && !g_volOn && !g_precip && !g_wetOn) ReleaseFrameObjects();
         }
     }
 }
@@ -1254,6 +1507,29 @@ static void RunPass(IDirect3DDevice9* dev)
     static LightingVolume vol;
     in.vol = g_volOn && Lighting_TakeVolume(vol) ? &vol : NULL;
 
+    // weather: what falls, how soaked the world is, and the camera for the drops
+    float camW[3] = { 0, 0, 0 };
+    if (Finite(kCameraPos, 3)) memcpy(camW, kCameraPos, 12);
+    DWORD direct = Readable((const void*)0x00D38BD8, 4) ? *(const DWORD*)0x00D38BD8 : 0x00C0C0C0;
+    for (int i = 0; i < 3; ++i) {
+        in.light[i] = ((direct >> (16 - 8 * i)) & 255) / 255.0f;
+        for (int j = 0; j < 3; ++j) {
+            in.v2w[i][j] = view[i * 4 + j];
+            g_drop.w2v[i][j] = view[j * 4 + i];
+        }
+        in.v2w[i][3] = camW[i];
+    }
+    ReadWeather(g_weather);
+    UpdateWetness(g_weather, camW, GetTickCount());
+    in.wet = g_wet;
+    in.rain = g_weather.type == 1 ? g_weather.intensity : 0.0f;
+    g_drop.frame = g_frame;
+    g_drop.vp = vp;
+    g_drop.proj[0] = proj[0]; g_drop.proj[1] = proj[5]; g_drop.proj[2] = proj[8]; g_drop.proj[3] = proj[9];
+    memcpy(g_drop.cam, camW, 12);
+    memcpy(g_drop.light, in.light, 12);
+    g_drop.outdoor = g_outdoor;
+
     float base = FogBase(in.camZ, Finite(kCameraPos, 3) ? kCameraPos : NULL);
     if (!RenderAtmosphere(dev, depth, depthTex, dd, rt, in, g_fog != 0, base)) {
         if (!g_failed) Log("could not create the pass objects this frame");
@@ -1278,6 +1554,39 @@ static void RunPass(IDirect3DDevice9* dev)
     depth->Release();
 }
 
+// After the client's own weather pass (camera above water).
+static void __cdecl Atmos_Weather()
+{
+    if (g_failed || !g_active || !g_precip || g_drop.frame != g_frame || !g_zValid) return;
+    __try {
+        BYTE* gx = kGxDevice;
+        IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
+        if (!dev || dev != g_dev || dev->TestCooperativeLevel() != D3D_OK) return;
+        int n = RenderDrops(dev, g_drop, g_weather, (GetTickCount() % 600000u) / 1000.0f);
+        if (n && !g_saidRain) {
+            g_saidRain = true;
+            Log("weather: type %d intensity %.2f, wetness %.2f: %d of our own drops (density %.2f)", g_weather.type,
+                g_weather.intensity, g_wet, n, g_precipDensity);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_precip = 0;
+        Log("fault 0x%08lX drawing rain / snow: off for this session", GetExceptionCode());
+    }
+}
+
+static __declspec(naked) void WeatherThunk()
+{
+    __asm {
+        call dword ptr [g_weatherOrig]
+        pushad
+        pushfd
+        call Atmos_Weather
+        popfd
+        popad
+        ret
+    }
+}
+
 static void __cdecl Atmos_Frame()
 {
     ++g_frame;
@@ -1285,7 +1594,7 @@ static void __cdecl Atmos_Frame()
     if (g_failed) return;
     __try {
         Poll();
-        if (!g_active || (!g_fog && !g_soft && !g_volOn))
+        if (!g_active || (!g_fog && !g_soft && !g_volOn && !g_precip && !g_wetOn))
             return;
         BYTE* gx = kGxDevice;
         IDirect3DDevice9* dev = gx ? *(IDirect3DDevice9**)(gx + kGx_D3DDevice) : NULL;
@@ -1339,6 +1648,9 @@ void Atmosphere_Install()
         Log("disabled: could not patch 0x%08X", kSiteFrame);
         return;
     }
+    if (!Sig(kWeatherFn, kWeatherSig, sizeof(kWeatherSig), "weather pass") ||
+        CallTarget(kSiteWeather) != kWeatherFn || !WriteCall(kSiteWeather, (void*)&WeatherThunk))
+        Log("the weather pass is not hooked: no rain or snow of ours (wet ground unaffected)");
     g_partOk = Sig(kBatchFn, kBatchSig, sizeof(kBatchSig), "particle batch pass") &&
                Sig(kRibbonFn, kRibbonSig, sizeof(kRibbonSig), "ribbon pass") &&
                CallTarget(kSiteBatch) == kBatchFn && CallTarget(kSiteRibbon) == kRibbonFn &&

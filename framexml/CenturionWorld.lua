@@ -29,11 +29,12 @@ end
 local HAS_LIGHTS = Get("centurionPointLights") ~= nil;
 local HAS_WATER = Get("centurionWater") ~= nil;
 local HAS_UNDERWATER = HAS_WATER and Get("centurionUnderwater") ~= nil;
+local HAS_WEATHER = Get("centurionWeather") ~= nil;
 local HAS_AIR = Get("centurionHeightFog") ~= nil;
 local HAS_VOLUMETRICS = HAS_AIR and Get("centurionVolumetrics") ~= nil;
 
 if ( not VideoOptionsFrame or not VideoOptionsCenturionGraphicsPanel or Get(MASTER) == nil
-	or not (HAS_LIGHTS or HAS_WATER or HAS_AIR) ) then
+	or not (HAS_LIGHTS or HAS_WATER or HAS_AIR or HAS_WEATHER) ) then
 	return;
 end
 
@@ -169,6 +170,29 @@ if ( HAS_WATER ) then
 	end
 end
 
+-- Right column, below the water: weather (src/atmosphere.cpp)
+if ( HAS_WEATHER ) then
+	local weather = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal");
+	local below = _G["VideoOptionsCenturionWorldUnderwater"] or _G["VideoOptionsCenturionWorldWaterWaves"];
+	if ( below ) then
+		weather:SetPoint("TOP", below, "BOTTOM", 0, -14);
+		weather:SetPoint("LEFT", lights, "LEFT", 200, 0);
+	else
+		weather:SetPoint("TOPLEFT", lights, "TOPLEFT", 200, 0);
+	end
+	weather:SetText("Weather");
+
+	local precip = Check("Weather", "centurionWeather", "Heavier rain and snow",
+		"More rain and snow, drawn as streaks and flakes all around you, on top of the game's own.",
+		weather, -2, -6);
+	local density = Slider("WeatherDensity", "centurionWeatherDensity", "Rain and snow amount",
+		"How thickly our rain and snow fall.", 0, 2, 0.05, precip, 4, -18);
+	owners[density] = precip;
+	Check("WetSurfaces", "centurionWetSurfaces", "Wet ground",
+		"Rain darkens the ground, gathers in puddles that mirror the world, and splashes where it lands.",
+		density, -4, -18);
+end
+
 local function Refresh(self)
 	local on = Get(MASTER) == "1";
 	for _, check in ipairs(checks) do
@@ -212,6 +236,12 @@ end
 if ( HAS_VOLUMETRICS ) then
 	DEFAULTS.centurionVolumetrics = "1";
 	DEFAULTS.centurionVolumetricStrength = "1.00";
+end
+
+if ( HAS_WEATHER ) then
+	DEFAULTS.centurionWeather = "1";
+	DEFAULTS.centurionWeatherDensity = "1.00";
+	DEFAULTS.centurionWetSurfaces = "1";
 end
 
 -- Changes apply at once, so Okay and Cancel have nothing to do; Defaults puts

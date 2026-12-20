@@ -38,7 +38,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Particle density | Slider | `particleDensity` | STOCK |
 | Spell density | Hides others' effects | none | MISSING (gameplay, not rendering) |
 | Projected textures | On/off | `projectedTextures` | STOCK |
-| Weather | More and better rain, density | `weatherDensity`, stock particles, dry surfaces | MISSING |
+| Weather | More and better rain, density | Our own rain streaks and snow flakes round the camera, wet ground with puddles, reflections and drop rings (`centurionWeather`, `centurionWetSurfaces`; docs/WEATHER_RE.md). No per-pixel roof test | LIVE |
 | Bloom | On, with user multiplier | Dual-filter bloom + strength | LIVE |
 | Tone mapping, grading, exposure | Part of the look | Filmic curve, zone split toning, auto exposure | LIVE |
 | Sharpening | Image-based sharpening | Clamped unsharp mask + strength | LIVE |
@@ -60,7 +60,7 @@ STALLED = a session exists, nothing committed. MISSING = not started.
 | Bounce light beyond the screen | Probe GI needs world data we do not have. | L | No (screen-space bounce shipped) |
 | Shadow check in a real client | Range, softness and cost are only tested offline. | S | Yes |
 | Volumetric fog + god rays | Half-res ray march through the existing sun shadow atlas in `atmosphere.cpp`, plus point lights as fog glow; god rays fall out of it | M | Yes |
-| Weather | RE the weather renderer; denser streaked rain/snow (soft-particle path), splashes, wet darkening and reflection on up-facing outdoor pixels (needs reconstructed normals) | M-L | Yes |
+| Weather | Done (docs/WEATHER_RE.md); left: per-pixel roof test, sandstorm, weather-reactive fog | M-L | Yes |
 | Underwater and wakes | Hook the underwater path at `0x4F91B0` (fog by depth, caustics on the floor, surface from below); ripple texture fed by unit positions | M | Yes |
 | Ground clutter and LOD distance | Raise the CVar clamps and `GetCVarMax` as `gfxoptions.cpp` did for `farclip`; check the engine's doodad buffers hold up | S | Yes, cheapest visible gain |
 | Render scale + FSR 1.0 | World colour and depth into our own sized targets from world start to `0x4F9281`, then EASU/RCAS before the UI. Every pass that assumes back-buffer size changes. | L | Yes, low priority (supersampling and weak PCs) |

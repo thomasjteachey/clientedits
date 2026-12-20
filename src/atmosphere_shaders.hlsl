@@ -172,3 +172,190 @@ float4 PS_VolComposite(float2 vpos : VPOS) : COLOR
     }
     return float4(saturate(sum / weight * cLow.z), 1);
 }
+
+// ------------------------------------------------------------------ weather
+// PS_Wet      over the solid world before the fog, while or shortly after it
+//             rains: up-facing outdoor surfaces (normal from the depth)
+//             darken, gather puddles, mirror the sky and what stands by them
+//             (a short march through the depth), and rain drops ring on them.
+// VS_Precip / PS_Precip  our own rain streaks and snow flakes, on top of the
+//             client's: a box of particles that repeats around the camera in
+//             world space, hidden behind geometry by the depth copy.
+sampler2D sScene : register(s1);    // PS_Wet: the frame so far, linear
+
+float4 cWetV2W[3] : register(c7);   // PS_Wet: world.i = dot(row.xyz, view); w = camera world position
+float4 cWet       : register(c10);  // wetness 0..1, rain intensity now, time (s), strength
+float4 cSkyCol    : register(c11);  // what puddles mirror where the screen has nothing
+float4 cSunLight  : register(c12);  // direct light colour
+
+float3 WetViewAt(float2 px)
+{
+    float z = tex2Dlod(sDepth, float4(px * cTarget.xy, 0, 0)).r;
+    float2 ndc = float2((px.x - cViewport.x) / cViewport.z * 2.0 - 1.0,
+                        1.0 - (px.y - cViewport.y) / cViewport.w * 2.0);
+    return float3((ndc.x - cProj.z) / cProj.x * z, (ndc.y - cProj.w) / cProj.y * z, z);
+}
+
+float Hash(float2 p)
+{
+    p = frac(p * float2(0.1031, 0.1137));
+    p += dot(p, p.yx + 19.19);
+    return frac((p.x + p.y) * p.x);
+}
+
+float Noise(float2 p)
+{
+    float2 i = floor(p), f = p - i;
+    f = f * f * (3 - 2 * f);
+    return lerp(lerp(Hash(i), Hash(i + float2(1, 0)), f.x),
+                lerp(Hash(i + float2(0, 1)), Hash(i + float2(1, 1)), f.x), f.y);
+}
+
+// One layer of drop rings on the ground: a drop per cell, each cell on its own
+// clock. Returns the ring's slope (xy) and its bright crest (z).
+float3 Drops(float2 wp, float t, float cell, float seed)
+{
+    float2 q = wp / cell;
+    float2 id = floor(q) + seed;
+    float phase = t * 1.6 + Hash(id) * 7.0;
+    float cycle = floor(phase), age = phase - cycle;
+    float keep = step(Hash(id + cycle * 0.31), cWet.y);     // fewer drops in light rain
+    float2 centre = 0.25 + 0.5 * float2(Hash(id + cycle), Hash(id.yx + cycle * 1.7));
+    float2 d = frac(q) - centre;
+    float len = length(d);
+    float x = (len - age * 0.24) * cell;
+    float ring = sin(x * 60.0) * exp(-x * x * 500.0) * (1 - age) * (1 - age);
+    float splash = saturate(1.0 - len * cell / 0.035) * saturate(1.0 - age * 6.0);
+    return float3(d / max(len, 0.001) * ring, saturate(ring) * 0.5 + splash) * keep;
+}
+
+float4 PS_Wet(float2 vpos : VPOS) : COLOR
+{
+    float2 px = vpos + 0.5;
+    float3 p = WetViewAt(px);
+    float3 base = tex2Dlod(sScene, float4(px * cTarget.xy, 0, 0)).rgb;
+    if (p.z >= 150.0)
+        return float4(base, 1);
+    float3 xa = WetViewAt(px + float2(1, 0)) - p, xb = p - WetViewAt(px - float2(1, 0));
+    float3 ya = WetViewAt(px + float2(0, 1)) - p, yb = p - WetViewAt(px - float2(0, 1));
+    float3 n = normalize(cross(abs(xa.z) < abs(xb.z) ? xa : xb, abs(ya.z) < abs(yb.z) ? ya : yb));
+    if (dot(n, p) > 0)
+        n = -n;
+    float3 nw = float3(dot(cWetV2W[0].xyz, n), dot(cWetV2W[1].xyz, n), dot(cWetV2W[2].xyz, n));
+    float3 rel = float3(dot(cWetV2W[0].xyz, p), dot(cWetV2W[1].xyz, p), dot(cWetV2W[2].xyz, p));
+    float2 wp = rel.xy + float2(cWetV2W[0].w, cWetV2W[1].w);
+    float up = smoothstep(0.75, 0.95, nw.z);
+    float wet = cWet.x * cWet.w * saturate((150.0 - p.z) / 60.0);
+    float dist = length(p);
+
+    // puddles: the low spots of a slow noise, spreading as it keeps raining
+    float low = Noise(wp * 0.17) * 0.65 + Noise(wp * 0.53) * 0.35;
+    float puddle = smoothstep(0.72 - 0.2 * cWet.x, 0.80 - 0.2 * cWet.x, low) * smoothstep(0.93, 0.99, nw.z);
+
+    float2 slope = 0;
+    float crest = 0;
+    if (cWet.y > 0.02 && up > 0 && dist < 40.0) {
+        float3 a = Drops(wp, cWet.z, 0.55, 0.0), b = Drops(wp + 0.31, cWet.z + 0.43, 0.83, 17.0);
+        float fade = saturate((40.0 - dist) / 15.0) * up;
+        slope = (a.xy + b.xy) * fade;
+        crest = (a.z + b.z) * fade;
+    }
+
+    // wet things are darker and a little richer
+    float soak = saturate(wet * (0.45 + 0.55 * up));
+    float lum = dot(base, float3(0.299, 0.587, 0.114));
+    float3 col = lerp(float3(lum, lum, lum), base, 1.0 + 0.25 * soak) * (1.0 - 0.32 * soak);
+
+    float shine = wet * up * (0.25 + 0.75 * puddle);
+    if (shine > 0.005) {
+        // the reflecting normal: flat in a puddle, the ground's own elsewhere
+        float3 rw = normalize(lerp(nw, float3(0, 0, 1), puddle) + float3(slope * 0.7, 0));
+        float3 rn = cWetV2W[0].xyz * rw.x + cWetV2W[1].xyz * rw.y + cWetV2W[2].xyz * rw.z;
+        float3 V = -p / max(dist, 0.001);
+        float3 R = reflect(-V, rn);
+        float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(rn, V)), 5);
+        float3 refl = cSkyCol.rgb;
+        float s = 0.3 + dist * 0.02, travelled = 0;
+        [loop] for (int i = 0; i < 16; ++i) {
+            travelled += s;
+            float3 q = p + R * travelled;
+            if (q.z < 0.3)
+                break;
+            float2 ndc = float2(q.x / q.z * cProj.x + cProj.z, q.y / q.z * cProj.y + cProj.w);
+            if (any(abs(ndc) > 1))
+                break;
+            float2 qp = float2((ndc.x * 0.5 + 0.5) * cViewport.z + cViewport.x,
+                               (0.5 - ndc.y * 0.5) * cViewport.w + cViewport.y);
+            float zq = tex2Dlod(sDepth, float4(qp * cTarget.xy, 0, 0)).r;
+            if (zq < 1.0e5 && q.z > zq && q.z - zq < s * 1.5 + 0.6) {
+                refl = lerp(refl, tex2Dlod(sScene, float4(qp * cTarget.xy, 0, 0)).rgb,
+                            saturate((1.0 - max(abs(ndc.x), abs(ndc.y))) * 6.0));
+                break;
+            }
+            s *= 1.25;
+        }
+        col = lerp(col, refl, saturate(F + 0.06 * puddle) * shine);
+    }
+    col += crest * wet * (cSkyCol.rgb * 0.5 + cSunLight.rgb * 0.2);
+    return float4(col, 1);
+}
+
+// --- falling rain and snow. Vertex shader registers:
+float4 cPW2V[3]  : register(c0);    // view.i = dot(cPW2V[i].xyz, world position relative to the camera)
+float4 cPProj    : register(c3);    // p0, p5, p8, p9
+float4 cPCam     : register(c4);    // camera world position, time (s)
+float4 cPBox     : register(c5);    // the repeating box (yards), 1 = snow
+float4 cPVel     : register(c6);    // velocity (yd/s), streak length (yards)
+float4 cPSize    : register(c7);    // half width (yards), least half width per yard of distance
+// pixel shader registers:
+float4 cDropCol  : register(c0);    // colour, opacity
+float4 cDropTgt  : register(c1);    // 1/w, 1/h of the depth copy, 1 = snow
+
+struct PrecipOut { float4 pos : POSITION; float4 uv : TEXCOORD0; };
+
+PrecipOut VS_Precip(float4 v : POSITION)        // xyz = seed 0..1, w = corner 0..3
+{
+    float2 corner = float2(fmod(v.w, 2.0), floor(v.w * 0.5)) * 2.0 - 1.0;
+    float snow = cPBox.w, t = cPCam.w;
+    float speed = 0.85 + 0.3 * frac(v.x * 13.7 + v.y * 7.1);
+    float3 p = v.xyz * cPBox.xyz + cPVel.xyz * t * speed;
+    if (snow > 0.5)
+        p.xy += float2(sin(t * 1.3 + v.x * 40.0), cos(t * 1.1 + v.y * 40.0)) * 0.45;
+    // wrap into the box centred on the camera (world-anchored: moving through it)
+    float3 rel = (frac((p - cPCam.xyz) / cPBox.xyz + 0.5) - 0.5) * cPBox.xyz;
+    float dist = max(length(rel), 0.01);
+    float width = max(cPSize.x, dist * cPSize.y);
+    float3 along, side;
+    float halfLen;
+    if (snow > 0.5) {
+        float3 toCam = -rel / dist;
+        side = normalize(cross(toCam, float3(0, 0, 1)) + float3(0.0001, 0, 0));
+        along = cross(side, toCam);
+        halfLen = width;
+    } else {
+        along = normalize(cPVel.xyz);
+        side = normalize(cross(along, rel) + float3(0.0001, 0, 0));
+        halfLen = cPVel.w * 0.5 * speed;
+    }
+    float3 w = rel + side * corner.x * width + along * corner.y * halfLen;
+    float3 vp = float3(dot(cPW2V[0].xyz, w), dot(cPW2V[1].xyz, w), dot(cPW2V[2].xyz, w));
+    PrecipOut o;
+    o.pos = float4(vp.x * cPProj.x + vp.z * cPProj.z, vp.y * cPProj.y + vp.z * cPProj.w, vp.z * 0.5, vp.z);
+    // fade out toward the box's sides and right at the lens
+    float edge = saturate((1.0 - length(rel.xy) / (cPBox.x * 0.5)) * 3.0) * saturate((dist - 0.8) / 1.5);
+    // wider than asked for, to stay a pixel wide far away: fainter instead
+    float thin = saturate(cPSize.x / width * 1.6 + 0.35);
+    o.uv = float4(corner, vp.z, edge * thin);
+    return o;
+}
+
+float4 PS_Precip(float4 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR
+{
+    float scene = tex2Dlod(sDepth, float4((vpos + 0.5) * cDropTgt.xy, 0, 0)).r;
+    float soft = saturate((scene - uv.z) * 2.0);
+    float shape = cDropTgt.z > 0.5 ? saturate((1.0 - length(uv.xy)) * 2.0)
+                                   : saturate(1.0 - uv.x * uv.x) * saturate((1.0 - abs(uv.y)) * 2.0);
+    float a = cDropCol.a * soft * shape * uv.w;
+    clip(a - 0.004);
+    return float4(cDropCol.rgb, a);
+}

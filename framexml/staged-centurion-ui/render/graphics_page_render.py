@@ -140,6 +140,15 @@ def page_world(c, on):
     for label in ('Ripples and wakes', 'Underwater view'):
         checkbox(c, rx, y, label, True, enabled=on)
         y += 28
+    y += 12
+    section(c, rx + 2, y, 'Weather')
+    y += 18
+    checkbox(c, rx, y, 'Heavier rain and snow', True, enabled=on)
+    y += 28
+    slider(c, rx + 6, y + 16, 'Rain and snow amount', '', 'Low', 'High', enabled=on, w=160)
+    y += 16 + 17 + 14
+    checkbox(c, rx, y, 'Wet ground', True, enabled=on)
+    assert y + 28 <= PY + PH, 'right column runs off the panel: %d > %d' % (y + 28, PY + PH)
 
 
 PAGES = {'Centurion Graphics': page_main, 'Lighting': page_lighting, 'Image': page_image, 'World': page_world}
