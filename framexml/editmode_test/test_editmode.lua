@@ -169,6 +169,40 @@ for _, info in ipairs(menu) do
 end
 PressPopup("CENTURION_EDITMODE_DELETE_LAYOUT", 1)
 check(not db.layouts.Mine and near(left(PlayerFrame), stock.player), "deleting the layout returns to Classic")
+
+-- the Modern preset (WoW Forever's) -----------------------------------------------
+local stockChat = { w = ChatFrame1.w, h = ChatFrame1.h }
+local function screen(f) local l, b, r, t = f:ScreenRect() return { l = l, b = b, r = r, t = t } end
+local function hasEntry(pattern)
+	for _, info in ipairs(CenturionEditModeLayoutDropDown.menu) do
+		if info.text and info.text:find(pattern) then return true end
+	end
+end
+pick(CenturionEditModeLayoutDropDown, "Modern")
+check(db.active["Centurion-Tester"] == "Modern" and not db.layouts.Modern, "Modern is a preset a character can pick")
+local pf, tf, ff = screen(PlayerFrame), screen(TargetFrame), screen(FocusFrame)
+check(near(pf.r, SCREEN_W / 2 - 300) and near(pf.b, 250), "Modern: player frame ends 300 left of centre, 250 up")
+check(near(tf.l, SCREEN_W / 2 + 300) and near(tf.b, 250), "Modern: target frame starts 300 right of centre")
+check(near(ff.l, SCREEN_W / 2 + 520) and near(ff.b, 265), "Modern: focus frame right of the target")
+check(ChatFrame1.w == 430 and ChatFrame1.h == 170, "Modern: chat 430x170")
+check(MainMenuBarTexture0.alpha == 1 and ActionButton1.points[1][2] == MainMenuBarArtFrame, "Modern keeps the bar row and its art, as Forever does")
+check(hasEntry("Modern") and not hasEntry("Delete") and not hasEntry("Rename"), "a preset can't be renamed or deleted")
+drag("FocusFrame", 0, 50)
+check(FocusFrame.points[1][1] == FocusFrame.points[1][3] and not db.layouts.Modern, "a dragged frame anchors point to point; the preset is untouched")
+CenturionEditModeSave.scripts.OnClick(CenturionEditModeSave)
+check(MOCK.popups.CENTURION_EDITMODE_NEW_LAYOUT, "saving Modern asks for a name")
+PressPopup("CENTURION_EDITMODE_NEW_LAYOUT", 1, "modern")
+check(MOCK.popups.CENTURION_EDITMODE_NEW_LAYOUT and not db.layouts.modern, "the name modern is refused")
+PressPopup("CENTURION_EDITMODE_NEW_LAYOUT", 1, "Forever")
+local saved = db.layouts.Forever
+check(saved and saved.PlayerFrame.relativePoint == "BOTTOM" and saved.Chat.height == 170
+	and not saved.FocusFrame.relativePoint and db.active["Centurion-Tester"] == "Forever", "saved as Forever: a copy of Modern plus the drag")
+pick(CenturionEditModeLayoutDropDown, "Classic")
+check(near(left(PlayerFrame), stock.player) and ChatFrame1.w == stockChat.w and ChatFrame1.h == stockChat.h,
+	"Classic gives back the player frame and the chat size")
+pick(CenturionEditModeLayoutDropDown, "Forever")
+check(ChatFrame1.h == 170 and near(screen(PlayerFrame).b, 250), "the saved copy applies like the preset")
+pick(CenturionEditModeLayoutDropDown, "Classic")
 CenturionEditModeManager:Hide()
 check(not CenturionEditModeOverlays:IsShown(), "closes without asking when nothing changed")
 

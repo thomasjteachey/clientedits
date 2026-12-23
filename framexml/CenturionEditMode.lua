@@ -5,8 +5,9 @@
 -- and to the other frames), click it to open its settings (size, and for the
 -- action bars orientation, rows, icons, padding and when the bar shows).
 -- Layouts are saved account-wide in CENTURION_EDIT_MODE (RegisterForSave);
--- each character remembers which layout it uses. "Classic" is the stock
--- 3.3.5 layout and cannot be changed: saving it asks for a new name.
+-- each character remembers which layout it uses. Two preset layouts come
+-- built in and cannot be changed (saving one asks for a new name): "Classic"
+-- is the stock 3.3.5 layout, "Modern" is WoW Forever's Modern preset.
 --
 -- How frames are moved without fighting the stock UI:
 --   * Action buttons are never reparented (multi-bar buttons take their page
@@ -24,6 +25,25 @@
 -- (see the bottom of this file).
 
 local CLASSIC = "Classic";
+local MODERN = "Modern";
+
+-- Preset layouts, in menu order. Modern is WoW Forever's Modern preset
+-- (Blizzard_EditMode Mainline\EditModePresetLayouts.lua, loaded by Forever's
+-- "camelot" game type): its bars, micro menu, bags, buffs, minimap and
+-- tracker sit where Classic has them, which is where 3.3.5 has them too.
+-- What Modern changes: player, target and focus frames go to the bottom
+-- centre, and the chat frame is 430x170 instead of 430x120.
+local PRESETS = {
+	[CLASSIC] = {},
+	[MODERN] = {
+		PlayerFrame = { point = "BOTTOMRIGHT", relativePoint = "BOTTOM", x = -300, y = 250 },
+		TargetFrame = { point = "BOTTOMLEFT", relativePoint = "BOTTOM", x = 300, y = 250 },
+		FocusFrame = { point = "BOTTOMLEFT", relativePoint = "BOTTOM", x = 520, y = 265 },
+		Chat = { width = 430, height = 170 },
+	},
+};
+local PRESET_ORDER = { CLASSIC, MODERN };
+
 local SNAP_DISTANCE = 8;
 local DRAG_THRESHOLD = 4;
 
@@ -107,12 +127,19 @@ local function AnchorFromRect(left, bottom, width, height)
 	return point, floor(x * 10 + 0.5) / 10, floor(y * 10 + 0.5) / 10;
 end
 
-local function PlaceFrame(frame, point, x, y)
+-- relativePoint is only set by presets (Forever anchors the player frame's
+-- BOTTOMRIGHT to the screen's BOTTOM); a dragged frame anchors point to point
+local function PlaceFrame(frame, point, x, y, relativePoint)
 	local scale = RelativeScale(frame);
 	placing = true;
 	frame:ClearAllPoints();
-	frame:SetPoint(point, UIParent, point, x / scale, y / scale);
+	frame:SetPoint(point, UIParent, relativePoint or point, x / scale, y / scale);
 	placing = false;
+end
+
+local function SetAnchor(data, point, x, y)
+	data.point, data.x, data.y = point, x, y;
+	data.relativePoint = nil;
 end
 
 local function SavePoints(frame)
@@ -242,7 +269,7 @@ local function PlaceSystem(sys, data)
 		if ( sys.managed ) then
 			sys.frame.ignoreFramePositionManager = true;
 		end
-		PlaceFrame(sys.frame, data.point, data.x, data.y);
+		PlaceFrame(sys.frame, data.point, data.x, data.y, data.relativePoint);
 	else
 		if ( sys.managed ) then
 			sys.frame.ignoreFramePositionManager = nil;
@@ -296,7 +323,7 @@ local function Reassert(sys)
 		pendingApply = true;
 		return;
 	end
-	PlaceFrame(sys.frame, data.point, data.x, data.y);
+	PlaceFrame(sys.frame, data.point, data.x, data.y, data.relativePoint);
 	if ( sys.OnApply ) then
 		sys:OnApply(data);
 	end
@@ -861,13 +888,32 @@ local function RegisterBuiltins()
 		reassert = true,
 		settings = { SIZE, { type = "slider", key = "height", label = "Height", min = 150, max = 800,
 			step = 10, format = "%d", default = function() return floor(WatchFrame:GetHeight() + 0.5); end } } });
+	-- the size a layout changed goes back when the layout stops using it
+	local function KeepSize(sys, frame)
+		if ( not sys.stockSize ) then
+			sys.stockSize = { frame:GetWidth(), frame:GetHeight() };
+		end
+	end
+	local function GiveSizeBack(sys, frame)
+		if ( sys.stockSize ) then
+			placing = true;
+			frame:SetWidth(sys.stockSize[1]);
+			frame:SetHeight(sys.stockSize[2]);
+			placing = false;
+			sys.stockSize = nil;
+		end
+	end
 	watch.OnApply = function(sys, data)
 		if ( data.height ) then
+			KeepSize(sys, WatchFrame);
 			placing = true;
 			WatchFrame:SetHeight(data.height);
 			placing = false;
+		else
+			GiveSizeBack(sys, WatchFrame);
 		end
 	end;
+	watch.Restore = function(sys) GiveSizeBack(sys, WatchFrame); end;
 	local chat = RegisterSystem({ key = "Chat", name = "Chat Frame", frame = ChatFrame1,
 		managed = true, reassert = true,
 		settings = { SIZE,
@@ -876,10 +922,20 @@ local function RegisterBuiltins()
 			{ type = "slider", key = "height", label = "Height", min = 120, max = 600, step = 2, format = "%d",
 				default = function() return floor(ChatFrame1:GetHeight() + 0.5); end } } });
 	chat.OnApply = function(sys, data)
-		placing = true;
-		if ( data.width ) then ChatFrame1:SetWidth(data.width); end
-		if ( data.height ) then ChatFrame1:SetHeight(data.height); end
-		placing = false;
+		if ( data.width or data.height ) then
+			KeepSize(sys, ChatFrame1);
+			placing = true;
+			ChatFrame1:SetWidth(data.width or sys.stockSize[1]);
+			ChatFrame1:SetHeight(data.height or sys.stockSize[2]);
+			placing = false;
+		else
+			-- the last layout sized it, this one doesn't
+			GiveSizeBack(sys, ChatFrame1);
+		end
+		FCF_DockUpdate();
+	end;
+	chat.Restore = function(sys)
+		GiveSizeBack(sys, ChatFrame1);
 		FCF_DockUpdate();
 	end;
 
@@ -898,9 +954,13 @@ end
 -- layouts
 -- ====================================================================
 
+local function IsPreset(name)
+	return PRESETS[name] ~= nil;
+end
+
 local function ActiveName()
 	local name = db.active[CharacterKey()];
-	if ( name and db.layouts[name] ) then
+	if ( name and (db.layouts[name] or IsPreset(name)) ) then
 		return name;
 	end
 	return CLASSIC;
@@ -908,12 +968,37 @@ end
 
 local function LoadWorking()
 	local name = ActiveName();
-	if ( name == CLASSIC ) then
-		working = {};
-	else
-		working = CopyTable(db.layouts[name]);
-	end
+	working = CopyTable(PRESETS[name] or db.layouts[name]);
 	dirty = false;
+end
+
+local function LayoutLabel(name)
+	if ( name == CLASSIC ) then
+		return CLASSIC.." |cff808080(default)|r";
+	elseif ( IsPreset(name) ) then
+		return name.." |cff808080(preset)|r";
+	end
+	return name;
+end
+
+-- a layout saved under a preset's name before that preset existed
+local function MovePresetNamedLayouts()
+	for name in pairs(PRESETS) do
+		if ( db.layouts[name] ) then
+			local new, n = name.." (mine)", 1;
+			while ( db.layouts[new] or IsPreset(new) ) do
+				n = n + 1;
+				new = name.." (mine "..n..")";
+			end
+			db.layouts[new] = db.layouts[name];
+			db.layouts[name] = nil;
+			for character, layout in pairs(db.active) do
+				if ( layout == name ) then
+					db.active[character] = new;
+				end
+			end
+		end
+	end
 end
 
 local function SetActive(name)
@@ -937,8 +1022,13 @@ end
 
 local function ValidName(name)
 	name = strtrim(name or "");
-	if ( name == "" or name == CLASSIC or db.layouts[name] ) then
+	if ( name == "" or db.layouts[name] ) then
 		return nil;
+	end
+	for preset in pairs(PRESETS) do
+		if ( strlower(name) == strlower(preset) ) then
+			return nil;
+		end
 	end
 	return name;
 end
@@ -951,7 +1041,7 @@ end
 
 local function SaveWorking()
 	local name = ActiveName();
-	if ( name == CLASSIC ) then
+	if ( IsPreset(name) ) then
 		StaticPopup_Show("CENTURION_EDITMODE_NEW_LAYOUT", nil, nil, { copy = true });
 		return false;
 	end
@@ -1128,7 +1218,7 @@ local function Overlay_OnUpdate(self)
 			-- first move: take it over where it stands (bars get their holder
 			-- layout here), then measure again
 			local data = DataFor(sys);
-			data.point, data.x, data.y = AnchorFromRect(unpack(self.frameRect));
+			SetAnchor(data, AnchorFromRect(unpack(self.frameRect)));
 			PlaceSystem(sys, data);
 			self.boxRect = { RectOf(self) };
 			self.frameRect = { RectOf(sys.frame) };
@@ -1147,7 +1237,7 @@ local function Overlay_OnUpdate(self)
 	end
 	local frameRect = self.frameRect;
 	local data = DataFor(sys);
-	data.point, data.x, data.y = AnchorFromRect(frameRect[1] + dx, frameRect[2] + dy, frameRect[3], frameRect[4]);
+	SetAnchor(data, AnchorFromRect(frameRect[1] + dx, frameRect[2] + dy, frameRect[3], frameRect[4]));
 	if ( sys.managed ) then
 		sys.frame.ignoreFramePositionManager = true;
 	end
@@ -1549,12 +1639,15 @@ end
 
 local function LayoutMenu(self, level)
 	local active = ActiveName();
-	local info = UIDropDownMenu_CreateInfo();
-	info.text = CLASSIC.." |cff808080(default)|r";
-	info.arg1 = CLASSIC;
-	info.func = SwitchLayout;
-	info.checked = (active == CLASSIC);
-	UIDropDownMenu_AddButton(info);
+	local info;
+	for _, name in ipairs(PRESET_ORDER) do
+		info = UIDropDownMenu_CreateInfo();
+		info.text = LayoutLabel(name);
+		info.arg1 = name;
+		info.func = SwitchLayout;
+		info.checked = (active == name);
+		UIDropDownMenu_AddButton(info);
+	end
 	for _, name in ipairs(SortedLayoutNames()) do
 		info = UIDropDownMenu_CreateInfo();
 		info.text = name;
@@ -1578,7 +1671,7 @@ local function LayoutMenu(self, level)
 	info.notCheckable = true;
 	info.func = function() StaticPopup_Show("CENTURION_EDITMODE_NEW_LAYOUT", nil, nil, { copy = true }); end;
 	UIDropDownMenu_AddButton(info);
-	if ( active ~= CLASSIC ) then
+	if ( not IsPreset(active) ) then
 		info = UIDropDownMenu_CreateInfo();
 		info.text = "Rename this layout...";
 		info.notCheckable = true;
@@ -1672,7 +1765,7 @@ function Manager.Refresh()
 	end
 	local active = ActiveName();
 	UIDropDownMenu_Initialize(layoutDropDown, LayoutMenu);
-	UIDropDownMenu_SetText(layoutDropDown, active == CLASSIC and (CLASSIC.." |cff808080(default)|r") or active);
+	UIDropDownMenu_SetText(layoutDropDown, LayoutLabel(active));
 	gridCheck:SetChecked(db.showGrid);
 	snapCheck:SetChecked(db.snap);
 	spacingSlider.loading = true;
@@ -1693,6 +1786,8 @@ function Manager.Refresh()
 		revertButton:Disable();
 		if ( active == CLASSIC ) then
 			statusText:SetText("Classic is the standard layout. Change anything and save it under a new name.");
+		elseif ( active == MODERN ) then
+			statusText:SetText("Modern is WoW Forever's preset. Change anything and save it under a new name.");
 		else
 			statusText:SetText("All changes saved. Every character can pick this layout.");
 		end
@@ -1753,8 +1848,8 @@ StaticPopupDialogs["CENTURION_EDITMODE_UNSAVED"] = {
 	button1 = SAVE,
 	button2 = "Discard",
 	OnAccept = function(self, data)
-		if ( ActiveName() == CLASSIC ) then
-			-- saving Classic needs a name; the layout switch waits for it
+		if ( IsPreset(ActiveName()) ) then
+			-- saving a preset needs a name; the layout switch waits for it
 			StaticPopup_Show("CENTURION_EDITMODE_NEW_LAYOUT", nil, nil, { copy = true, after = data });
 			return;
 		end
@@ -1774,7 +1869,7 @@ StaticPopupDialogs["CENTURION_EDITMODE_UNSAVED"] = {
 local function NewLayoutAccept(self, data)
 	local name = ValidName(self.editBox:GetText());
 	if ( not name ) then
-		Print("Pick a name that isn't Classic or already used.");
+		Print("Pick a name that isn't Classic, Modern or already used.");
 		return true;   -- keep the popup open
 	end
 	if ( not data.copy ) then
@@ -1820,7 +1915,7 @@ local function RenameAccept(self)
 	local old = ActiveName();
 	local name = ValidName(self.editBox:GetText());
 	if ( not name ) then
-		Print("Pick a name that isn't Classic or already used.");
+		Print("Pick a name that isn't Classic, Modern or already used.");
 		return true;
 	end
 	db.layouts[name] = db.layouts[old];
@@ -1915,6 +2010,7 @@ events:SetScript("OnEvent", function(self, event)
 		db.version = 1;
 		db.layouts = db.layouts or {};
 		db.active = db.active or {};
+		MovePresetNamedLayouts();
 		if ( db.showGrid == nil ) then db.showGrid = true; end
 		if ( db.snap == nil ) then db.snap = true; end
 		db.gridSpacing = db.gridSpacing or 40;
