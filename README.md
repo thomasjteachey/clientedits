@@ -54,6 +54,12 @@ proves both the original and patched behaviour without the game.
 `package.ps1` produces the distributable zip; `deploy.ps1` copies the built DLL
 into a client (and archives the log rather than deleting it).
 
+**Frozen 2026-12-24.** Players run the Mados client, so this DLL and the old
+client's FrameXML are no longer published. `package.ps1` needs `-OldClient` and
+`framexml/staged-centurion-ui/publish_files.py` needs
+`CENTURION_PUBLISH_OLD_CLIENT=1`; use them only when the owner asks for an
+old-client release. Client changes go into the Mados source (`centurion-mados`).
+
 ## Player collision
 
 Movement in 3.3.5 is client-authoritative: each client runs collision every frame

@@ -21,6 +21,12 @@ import sys
 import zipfile
 
 PATCHES = '/var/www/html/downloads/patches'
+# The 3.3.5 client is frozen (owner, 2026-12-24): nothing under downloads/patches is
+# published any more. Mados packages go through ~/wow/tools/mados-release/publish-mados-patch.py.
+if os.environ.get('CENTURION_PUBLISH_OLD_CLIENT') != '1':
+    sys.exit('The old 3.3.5 client is frozen (2026-12-24): its patches are no longer published. '
+             'Publish Mados packages with publish-mados-patch.py. Set CENTURION_PUBLISH_OLD_CLIENT=1 '
+             'only if the owner asks for an old-client publish.')
 spec = json.load(open(sys.argv[1]))
 NAME, CHANGE, STAGE = spec['name'], spec['change'], spec['stage']
 FILES = spec['files']

@@ -16,10 +16,19 @@
 
 param(
     [string]$Name = 'client-tweaks',   # was 'stealth-glide' before it grew
-    [string]$Version
+    [string]$Version,
+    [switch]$OldClient
 )
 
 $ErrorActionPreference = 'Stop'
+
+# The 3.3.5 client is frozen (owner, 2026-12-24): players run the Mados client,
+# and this DLL is no longer published. Nothing was deleted, so a package can
+# still be made by asking for the old client by name.
+if (-not $OldClient) {
+    Write-Error ("The old 3.3.5 client is frozen (2026-12-24): client-tweaks is no longer packaged or published. " +
+        "Client changes go into the Mados client (centurion-mados). Pass -OldClient only if the owner asks for an old-client build.")
+}
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $out  = Join-Path $root 'out'
 $dist = Join-Path $root 'dist'
